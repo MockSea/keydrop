@@ -38,19 +38,27 @@ and upgrading are the same steps: fetch, read what changed, then install
 exactly the commit you read.
 
     mkdir -p ~/.local/bin
-    git -C ~/src/keydrop fetch -q origin
-    sha=$(git -C ~/src/keydrop rev-parse origin/main) && echo "$sha"
-    git -C ~/src/keydrop diff --text --no-textconv --no-ext-diff --no-renames HEAD "$sha" | LC_ALL=C cat -v | less
-    t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && rm -f "$t"
+    sha= && git -C ~/src/keydrop fetch -q origin && sha=$(git -C ~/src/keydrop rev-parse --verify -q 'origin/main^{commit}') && echo "$sha"
+    d=$(mktemp) && git -C ~/src/keydrop diff --text --no-textconv --no-ext-diff --no-renames HEAD "$sha" > "$d" && LC_ALL=C cat -vt "$d" | fold -w 80 | less; rm -f "$d"
+    test -n "$sha" && t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && rm -f "$t"
 
-The `diff` line is the review: every file that differs between the commit
-your checkout is on and `$sha`, including `keydrop`, `contrib/` and
-top-level files such as `.npmrc` or `package.json` that npm and Node read.
-The flags print every file as text, so a `.gitattributes` in the commit
-can't reduce a file to "Binary files differ", and print a renamed file as a
-deletion and an addition, so its content shows. `cat -v` prints control
-and non-ASCII bytes as visible `^[` and `M-` sequences, so an escape code in
-a file can't hide a line from you in the terminal. The diff shows each file as
+The first line leaves `$sha` empty unless the fetch and the lookup both
+succeed, and the last line installs nothing when it's empty. The `diff`
+line is the review: the net change between the commit your checkout is on
+and `$sha`, as changed lines with some context, in every file that differs,
+including `keydrop`, `contrib/` and top-level files such as `.npmrc` or
+`package.json` that npm and Node read. It writes the diff to a temporary
+file first, so if git fails you get its error and no pager, rather than an
+empty pager that looks like "nothing changed". The flags print every file
+as text, so a `.gitattributes` in the commit can't reduce a file to "Binary
+files differ", and print a renamed file as a deletion and an addition, so
+its content shows. `cat -vt` prints control and non-ASCII bytes, tabs
+included, as visible `^[`, `^I` and `M-` sequences, so an escape code in a
+file can't hide a line from you in the terminal. `fold -w 80` breaks every
+line at 80 columns, so a line padded out past the edge of the screen can't
+hide its end, whatever your `LESS` setting or pager says about wrapping;
+`less -+S` would only override the setting less starts with, not `-S`
+typed while reading. The diff shows each file as
 git stores it, which is not always the bytes a checkout writes: a
 `.gitattributes` rule (such as `working-tree-encoding`, `eol`, `ident` or an
 lfs filter) changes them on checkout. keydrop tracks no `.gitattributes`, so
@@ -60,9 +68,8 @@ commits, so it shows only what changed between them: it says nothing about
 local edits or a commit HEAD moved to without this review. If you finished these
 steps last time, the checkout is on the commit you installed then. On a
 first install the diff shows at most what landed since you cloned, so read
-the whole tree instead: `git -C ~/src/keydrop diff --text --no-textconv
---no-ext-diff --no-renames 4b825dc642cb6eb9a060e54bf8d69288fbee4904 "$sha" |
-LC_ALL=C cat -v | less` (that hash is git's empty tree). The last line installs `$sha`, the commit you read, not whatever
+the whole tree instead, as additions: replace `HEAD` in the `diff` line with
+`4b825dc642cb6eb9a060e54bf8d69288fbee4904`, git's empty tree. The last line installs `$sha`, the commit you read, not whatever
 `origin/main` points at by then, and never the working tree, so a branch, an
 uncommitted edit or a push that lands while you're reading can't end up
 installed. `~/.local/bin` needs to be on your PATH.
@@ -71,24 +78,27 @@ Then move the checkout to `$sha` and check it, so the next review starts
 from what's installed:
 
     git -C ~/src/keydrop merge --ff-only "$sha"
-    test "$(git -C ~/src/keydrop rev-parse HEAD)" = "$sha" && s=$(git -C ~/src/keydrop status --porcelain) && test -z "$s"
+    test "$(git -C ~/src/keydrop rev-parse HEAD)" = "$sha" && s=$(git -C ~/src/keydrop status --porcelain --untracked-files=all) && test -z "$s"
 
-The `merge` moves the checkout forward to `$sha`. It fails if the checkout
-has diverged from `$sha`, and does nothing if the checkout already contains
-`$sha`. The `test` line then fails unless HEAD is exactly `$sha`, `git
-status` succeeds, and it prints nothing: no staged change, no tracked file
-that git sees as edited, and no untracked file that `.gitignore` doesn't
-cover. git compares a file after its own checkout conversions, so it can
-call a file clean whose bytes on disk differ from the index; the filler
+The `merge` is a one-time step: it moves the checkout forward to `$sha`,
+fails if the checkout has diverged from `$sha`, and does nothing if the
+checkout already contains `$sha`. The `test` line is the check to repeat:
+it fails unless HEAD is exactly `$sha`, `git status` succeeds, and it prints
+nothing: no staged change, no tracked file that git sees as edited, and no
+untracked file outside git's excludes (`.gitignore`, `.git/info/exclude` and
+your global excludes file). `--untracked-files=all` overrides a
+`status.showUntrackedFiles=no` setting. git compares a file after its own
+checkout conversions, so it can call a file clean whose bytes on disk differ from the index; the filler
 checks its own bytes without conversions. Ignored files (`node_modules/`,
 `package.json`, `package-lock.json`, `__pycache__/`) don't show there,
-whoever wrote them; a fetch or merge doesn't create them. If either line
-fails, the installed `keydrop` is whatever the `install` line wrote; move
+whoever wrote them, and the filler allows them too; a fetch or merge doesn't
+create them, so delete any you didn't make before installing Playwright. If
+either line fails, the installed `keydrop` is whatever the `install` line wrote; move
 the checkout to `$sha` and clear the local changes before using the filler
 from it.
 
 That matters for `contrib/fill-login.mjs`, which runs from this checkout,
-not from an installed copy: use it only while both lines pass, and don't
+not from an installed copy: use it only while the `test` line passes, and don't
 edit or switch branches in the checkout afterwards. The filler doesn't run
 these checks itself, since it can't know which commit you reviewed. Before
 it reads the credential, it refuses to start if its own file holds a byte
@@ -100,7 +110,9 @@ anywhere, a `node_modules` entry anywhere, or a `package.json`,
 the top, in any letter case. The review diff shows a change committed
 between the two commits it compares; the byte check catches a difference
 between the filler on disk and the index, if the filler reaches the check,
-which a changed filler with new code above the check doesn't. The non-ASCII rule
+which a changed filler with new code above the check doesn't. The content
+check has the same limit: both run in `main()`, after any top-level code in
+the file has already run. The non-ASCII rule
 is there because macOS's case-insensitive filesystem also folds some
 non-ASCII letters: it serves `package.jſon` (a long s) to a lookup for
 `package.json`. The filler's path checks skip untracked and ignored files.
@@ -343,15 +355,19 @@ check can confirm the profile is signed in:
 **The credential.** The example passes a username and a password, for a
 conventional form with both, plus the website stored in the `url` field,
 passed on with `--field url`; without the website the filler refuses. The
-filler needs `url` and at least one of the other two. Given only a username,
+filler needs `url` and at least one of the other two; `run` stops before
+starting it if a `--field` you name isn't stored, so for an item with only
+one of them, name only that one and `url`. Given only a username,
 it fills the first visible input matching its username selectors and submits. Given only a
 password, it fills the first visible password input and submits. Given both
 when the page has a password input but no input its username selectors
 recognise, it fills the password alone. Field detection is a fixed list of
 selectors (autocomplete, type, name and id); pass `--user-selector` or
-`--pass-selector` when a form doesn't match it. Policy has to allow
-credentials, and the `url` field if `credential_fields_enabled` is set (see
-"Credentials and other typed items"). For an existing account, ask the owner
+`--pass-selector` when a form doesn't match it. Storing the credential
+needs policy to allow credentials, and the `url` field if
+`credential_fields_enabled` is set (see "Credentials and other typed
+items"); `run` and the filler read an item already stored whatever the
+policy says now. For an existing account, ask the owner
 for it on a page with `keydrop request example-site --type credential
 --fields url`, and tell them to fill in Website, which the page shows as
 optional; or have them run `keydrop put example-site --stdin --username
@@ -374,7 +390,7 @@ origin as the credential's website and pass a `--url` on it; changing only
 
 **What it does.** It opens `--url` in a Chromium window using the persistent
 profile in `--profile` and looks for the inputs. The password input is the
-first visible match for `--pass-selector` (default `input type=password`),
+first visible match for `--pass-selector` (default `input[type="password"]`),
 waited for up to ten seconds. The username input is the first visible match
 for `--user-selector`, or for the first selector in its fixed list that has
 a visible match; it waits up to ten seconds for one only when it found no
@@ -399,23 +415,27 @@ environment, and never prints it or its length. The page it fills receives
 the username and password, as any login form does, and the profile directory
 keeps whatever the site stores there, such as session cookies.
 
-**What it reports.** Operational outcomes are status lines on stdout, with an
-empty stderr:
+**What it reports.** Operational outcomes are status lines on stdout. The
+filler writes nothing to stderr for them, but Node and Playwright share its
+output streams and can write warnings there:
 
 - exit 0: `filled`, then `signed in`. This means two checks passed: the
   page's URL differs from the URL it had once `--url` finished loading
   (before any step of a two-step form), and neither the first
-  `input type=password` nor the first `autocomplete=one-time-code` input on
-  the page is visible. It is a heuristic. A redirect to an error
-  page passes it, and a site that signs you in without changing the URL
-  times out instead. Check the session in the profile before relying on it,
+  `input[type="password"]` nor the first `autocomplete=one-time-code` input
+  on the page is visible. It is a heuristic, and it doesn't check the
+  origin. A redirect to an error page, on any site, passes it when that page
+  shows no password or code input, and a site that signs you in without
+  changing the URL times out instead. Check the session in the profile before relying on it,
   and expect it to carry over only if the site keeps it in the profile.
 - exit 1: `filled` then `timed out waiting for the sign-in to finish` or
   `browser closed`, or a single line when it didn't finish filling: `no
   login form found`, `no password field found`, `page moved to another
-  site; not filling` and similar. `stopped` follows any of these when
-  SIGINT, SIGTERM or SIGHUP arrives once the browser is up; another signal
-  that kills the filler shows as exit 128 plus its number from `run`. A single line doesn't mean nothing was typed: on a two-step form
+  site; not filling` and similar. Once the browser is up, SIGINT, SIGTERM
+  or SIGHUP prints `stopped` and exits 1, so `stopped` can be the only line,
+  or follow any of the others; before that, or for another signal that
+  kills the filler, `run` reports exit 128 plus the signal's number. A
+  single line doesn't mean nothing was typed: on a two-step form
   the username may already be filled and submitted when `no password field
   found` is printed. `browser closed` is also what it prints for any other
   error after `filled`, such as the page going away during the two-second
@@ -424,14 +444,17 @@ empty stderr:
 
 Usage and setup failures go to stderr as a line starting `fill-login: `,
 with nothing on stdout. An unexpected or missing argument adds the usage, a
-missing Playwright points to the "Playwright" paragraph below, and a browser that won't start
-adds the first line of Playwright's error; the others are one fixed line.
+missing Playwright points to the "Playwright" paragraph below, and a browser
+that won't start adds the first line of Playwright's error; each of the
+others is one fixed line.
 Exit 2 is bad arguments or input: an unexpected or missing argument, a
 `--timeout` that isn't a positive number, a selector with `>>` or
 `internal:`, a `--url` that isn't https (or local http with
-`--allow-http-localhost`), bad stdin, or a `--url` that isn't the
-credential's site. Exit 3 is setup: the filler holds a byte other than
-printable ASCII and newline or isn't inside a git checkout, git can't list
+`--allow-http-localhost`), stdin that can't be read or isn't a JSON
+object with the fields above, or a `--url` that isn't the
+credential's site. Exit 3 is setup: the filler can't read its own file,
+holds a byte other than printable ASCII and newline, or isn't inside a git
+checkout, git can't list
 the checkout's tracked files, the filler differs from its index blob or isn't in the index, the
 checkout tracks a non-ASCII path, a `.gitattributes`, a `node_modules`
 entry or npm files (see "Reviewing and starting it"), Playwright is missing or fails to load, the `--profile` directory
@@ -442,7 +465,7 @@ stderr for a `keydrop: ` or `fill-login: ` line.
 
 **Reviewing and starting it.** The filler is code that receives the
 credential, and it runs from the checkout, so review it with `keydrop` and
-use it only while the checkout passes the two checks in Install (at `$sha`,
+use it only while the checkout passes the `test` line in Install (at `$sha`,
 nothing in `git status`). Don't edit or switch branches in that checkout
 afterwards. Before reading stdin, the filler exits 3 if its own file holds a
 byte other than printable ASCII and newline, or if no git checkout is above

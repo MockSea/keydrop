@@ -985,3 +985,95 @@ Tests on this round, each at umask 022 and 077, load average 19 to 29 throughout
 - `tests/keydrop-home-test`: exit 1 in all four runs: `nonnumeric port: 'None'` (home didn't
   register within the test's 10 s), `KeyError: 'Web'` and `TimeoutError: timed out`. This
   suite is unchanged and doesn't run the filler. Both suites need a rerun on a quiet host.
+
+## Fix round 1125j: long lines in the review pager, Sol cold read of 0694cb3
+
+Base 0694cb3 on card/key-7. Input: one Low from the security re-review of 0694cb3, and the
+seven wrong claims and nine misleading passages in Sol's cold read of 0694cb3 (cited by
+number from that read).
+
+### Low: a long printable line could hide its end in the pager
+
+Fixed in the docs. `cat -v` passes tabs raw, so a comment padded with spaces and tabs could
+push a top-level `await import(...)` past the right edge when the reviewer's `less` runs with
+`-S`.
+
+- Every review command now runs the diff into a temporary file and pages it with
+  `LC_ALL=C cat -vt "$d" | fold -w 80 | less`: the README install block, its empty-tree form
+  (now described as "replace `HEAD` with the empty tree") and SKILL step 2.
+- `fold` was picked over `less -+S` because it holds whatever the pager does, including `-S`
+  typed while reading, which `-+S` doesn't cover. The width is 80 rather than the suggested
+  120: with `-S` on an 80-column terminal, a 120-column line still hides columns 81 to 120.
+- README now says the content check has the same limit as the index check: both run in
+  `main()`, after any top-level code has run.
+
+Repro in a throwaway repo, a commit adding `// harmless comment`, 150 spaces, 30 tabs, then
+`await import("data:text/javascript,PAYLOAD_MARKER");`. Run in a pseudo-terminal with `script`,
+`LESS=-S`, quitting with `q`, then counting `PAYLOAD` in the captured screen:
+
+- old pipeline (`| LC_ALL=C cat -v | less`), 120 columns: the line shows as `+// harmless
+  comment` and blanks, `PAYLOAD` count 0 (hidden). The `cat -v` output line is 252 bytes.
+- new pipeline, 80 and 120 columns: count 1 in each. The tail shows as a run of `^I` then
+  `await impo` / `rt("data:text/javascript,PAYLOAD_MARKER");` on the folded line.
+
+### Sol wrong claims
+
+All seven checked against 0694cb3; all seven hold.
+
+- **1, fixed (doc command).** The review pipeline returned `less`'s status, and a failed
+  lookup left `$sha` set. Repro in a repo with no `origin`: `sha=$(git rev-parse origin/main)`
+  exits 128 and leaves `sha='origin/main'` (rev-parse echoes its argument); the old diff
+  pipeline exits 0 with an empty pager. With `sha` empty, `git show "$sha":keydrop` reads
+  `:keydrop`, the index blob. Now: the first line is `sha= && git fetch ... && sha=$(git
+  rev-parse --verify -q 'origin/main^{commit}') && echo "$sha"` (same repro: exit 128,
+  `sha=''`); the review line writes the diff to a temp file and pages it only if git succeeded
+  (same repro: exit 128, no pager); the install line starts `test -n "$sha" &&` (exit 1,
+  nothing installed). `keydrop-home-test`'s install-block test runs the new block.
+- **2, fixed (doc command).** `status.showUntrackedFiles=no` hid an untracked file. Repro with
+  an untracked `stray.mjs` and that setting: old test line exit 0; with `--untracked-files=all`,
+  exit 1 and `?? stray.mjs`. README now lists `.gitignore`, `.git/info/exclude` and the global
+  excludes file as what hides an untracked file. SKILL step 2 matches.
+- **3, fixed.** `check_policy` runs in `submitted_item` when storing; `run` and the filler
+  never check it. README now says storing the credential needs the policy, and that `run` and
+  the filler read an item already stored whatever the policy says now.
+- **4, fixed.** README gives the default selector as `input[type="password"]`, in both places.
+- **5, fixed.** README says the heuristic doesn't check the origin, and that an error page on
+  any site passes it when that page shows no password or code input.
+- **6, fixed.** Handlers are installed after the browser starts and before `goto`, so `stopped`
+  can be the only line. README now says that, and that before then (or for another signal)
+  `run` reports 128 plus the signal's number. The exit-code comment says the same. Not
+  changed: a signal during the shutdown after `signed in` still prints `stopped` with exit 0;
+  the README wording ("or follow any of the others") covers it.
+- **7, fixed.** README says the filler writes nothing to stderr for operational outcomes but
+  Node and Playwright can. "the others are one fixed line" is now "each of the others is one
+  fixed line". `couldn't read this file` is in the exit-3 list in README and the comment. The
+  stdin loop is now inside a `try`, failing with `fill-login: couldn't read stdin`, exit 2;
+  README's exit 2 now says "stdin that can't be read". Not reproduced: a directory on stdin
+  (`< /` in bash) reads as empty and gets the existing `not a JSON object` line, exit 2, and
+  no other way to make the read throw was found. The guard only changes what an exception
+  would print.
+
+### Sol misleading passages
+
+- **1, fixed.** README calls the diff the net change between the two commits, as changed lines
+  with context, and the empty-tree form a diff of additions. SKILL step 2 now has the agent
+  write out both the base (`git rev-parse HEAD`) and the target SHA.
+- **2, fixed.** README and SKILL call the `merge` a one-time step and the `test` line the check
+  to repeat; "both lines/checks pass" is now "the `test` line passes". Not changed: the filler
+  checks the index, so a staged byte-identical edit passes it; README already says no check
+  compares the checkout with the reviewed commit.
+- **3, fixed.** README says `run` stops before starting the filler if a named `--field` isn't
+  stored, so a one-field item needs only that field and `url`.
+- **8, fixed.** README says ignored `package.json`, lockfile and `node_modules` don't show in
+  `git status`, the filler allows them, and to delete any you didn't make before installing
+  Playwright.
+- **4, not fixed, non-blocking.** The http rule is already in "The site"; repeating it in the
+  storage instructions adds a cross-reference for a test-only flag.
+- **5, not fixed, non-blocking.** The search order is described; the gap between the element
+  check and the Playwright fill is an implementation detail with the origin rechecked first.
+- **6, not fixed, non-blocking.** README says the timeout starts after the two-second wait and
+  excludes loading; browser shutdown is short and not a promise anyone relies on.
+- **7, not fixed, non-blocking.** "skipped" versus "moves to the next base" is a wording
+  difference with the same outcome for anyone installing Playwright.
+- **9, not fixed, non-blocking.** Sol calls the existing `status` text accurate shorthand; the
+  reap is internal.

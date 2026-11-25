@@ -76,11 +76,11 @@ const DEFAULT_TIMEOUT_S = 300;    // long enough for a person to find their phon
 const STDIN_MAX = 64 * 1024;
 
 // Exit codes: 0 looked signed in; 1 didn't, or SIGINT, SIGTERM or SIGHUP
-// arrived after the browser started (any other signal that kills it shows as
-// 128 plus its number from keydrop run); 2 usage or input; 3 setup: this file
-// holds a control or non-ASCII byte or isn't in a git checkout, git can't list
-// the checkout's tracked files, this file differs from its index blob or isn't
-// tracked, the checkout tracks a non-ASCII path, a .gitattributes, or
+// arrived after the browser started (before that, or any other signal that
+// kills it, shows as 128 plus its number from keydrop run); 2 usage or input;
+// 3 setup: this file can't be read, holds a control or non-ASCII byte or
+// isn't in a git checkout, git can't list the checkout's tracked files, this
+// file differs from its index blob or isn't tracked, the checkout tracks a non-ASCII path, a .gitattributes, or
 // node_modules or npm files, Playwright missing or failing to load, the
 // profile directory can't be made, or the browser won't start.
 const EXIT = { ok: 0, failed: 1, usage: 2, setup: 3 };
@@ -158,10 +158,14 @@ async function readCredential() {
   if (process.stdin.isTTY) fail("pipe the credential in, e.g. with keydrop run", EXIT.usage);
   const chunks = [];
   let size = 0;
-  for await (const chunk of process.stdin) {
-    size += chunk.length;
-    if (size > STDIN_MAX) fail("stdin is too large", EXIT.usage);
-    chunks.push(chunk);
+  try {
+    for await (const chunk of process.stdin) {
+      size += chunk.length;
+      if (size > STDIN_MAX) fail("stdin is too large", EXIT.usage);
+      chunks.push(chunk);
+    }
+  } catch {
+    fail("couldn't read stdin", EXIT.usage);
   }
   let data;
   try { data = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { data = null; }

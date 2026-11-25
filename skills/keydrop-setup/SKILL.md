@@ -106,26 +106,32 @@ and why. Get a yes before building anything.
 implementation:
 
 1. Clone the repo, for example to `~/src/keydrop`.
-2. Install with the README's steps, into `~/.local/bin/keydrop`. Fetch and
-   resolve `$sha`, then give the user the review command to run in their own
-   terminal and read there, with the resolved SHA written out in place of
-   `$sha` (your shell variable doesn't exist in their terminal): `git -C
-   ~/src/keydrop diff --text --no-textconv --no-ext-diff --no-renames HEAD
-   "$sha" | LC_ALL=C cat -v | less`, or the README's empty-tree form on a
-   first install. The `cat -v` shows escape codes as visible text, so none
-   can hide a line. Don't run it yourself and don't relay or summarise the
-   diff. Tell them the diff shows files as git stores them, and a
-   `.gitattributes` rule can change the bytes a checkout writes; keydrop
-   tracks none, so a diff that adds one is a reason not to install. The diff
-   shows what was committed between the two commits; the filler's own check
-   compares its file on disk with git's index, refuses a tracked
-   `.gitattributes`, and can't see a change placed above that check. Wait for
-   their yes, then install only that `$sha`, never the working tree. Check
-   that `~/.local/bin` is on PATH. Then
-   run the README's `merge --ff-only` and its `test` line (HEAD is exactly
-   `$sha`, and `git status --porcelain` succeeds and prints nothing). If either fails,
-   stop and tell the user; `contrib/fill-login.mjs` runs from the checkout
-   and receives the credential, so don't use it until both pass. Install
+2. Install with the README's steps, into `~/.local/bin/keydrop`. Run its
+   first line to fetch and resolve `$sha`, and stop if it prints nothing.
+   Then give the user the review command to run in their own terminal and
+   read there, with the checkout's current commit (`git -C ~/src/keydrop
+   rev-parse HEAD`) in place of `<base>` and the resolved SHA in place of
+   `<sha>`, both written out, since your shell variables don't exist in
+   their terminal: `d=$(mktemp) && git -C ~/src/keydrop diff --text
+   --no-textconv --no-ext-diff --no-renames <base> <sha> > "$d" && LC_ALL=C
+   cat -vt "$d" | fold -w 80 | less; rm -f "$d"`. On a first install, use
+   git's empty tree `4b825dc642cb6eb9a060e54bf8d69288fbee4904` as `<base>`.
+   `cat -vt` shows escape codes and tabs as visible text and `fold` keeps
+   every line on screen, so nothing can hide a line or the end of one, and
+   if git fails they see its error rather than an empty pager. Don't run it
+   yourself and don't relay or summarise the diff. Tell them the diff shows
+   files as git stores them, and a `.gitattributes` rule can change the
+   bytes a checkout writes; keydrop tracks none, so a diff that adds one is a
+   reason not to install. The diff shows the net change between the two
+   commits; the filler's own checks compare its file on disk with git's
+   index and refuse a tracked `.gitattributes`, and can't see a change
+   placed above them. Wait for their yes, then install only that `$sha`,
+   never the working tree. Check that `~/.local/bin` is on PATH. Then run
+   the README's `merge --ff-only` once and its `test` line (HEAD is exactly
+   `$sha`, and `git status --porcelain --untracked-files=all` succeeds and
+   prints nothing). If either fails, stop and tell the user;
+   `contrib/fill-login.mjs` runs from the checkout and receives the
+   credential, so don't use it until the `test` line passes. Install
    Playwright for it only after that, with the README's command.
 3. Write `~/.config/keydrop/config.json` with at least
    `{"owner_login": "<the login the user confirmed>"}`. `config.example.json`
@@ -258,8 +264,8 @@ When a task needs a secret you don't have:
    the absolute path of the keydrop checkout the user told you about
    (`~/src/keydrop` is the README's example), never a relative `contrib/...`,
    and if you don't know where the checkout is, ask; never work it out from
-   the current directory. Run it only while the Install checks in step 2 of
-   "Get an implementation in place" still pass; the filler doesn't recheck
+   the current directory. Run it only while the README's `test` line from step 2 of
+   "Get an implementation in place" still passes; the filler doesn't recheck
    HEAD or `git status`. The README's "Filling a login
    form with fill-login.mjs" covers the rest: the credential it needs, what
    its `signed in` does and doesn't prove, and where it finds Playwright.
