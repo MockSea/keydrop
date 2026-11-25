@@ -29,16 +29,16 @@
 // URL differs from the one it had once --url loaded, and neither the first
 // password input nor the first one-time-code input on it is visible. That is
 // a heuristic, reported as "signed in" with exit 0; it doesn't prove the site
-// accepted the login. An error during the waits is reported as "browser
-// closed".
+// accepted the login. An error that ends the run after "filled" is reported
+// as "browser closed", and one before it as "couldn't fill the form".
 //
 // Playwright isn't bundled. Where it is looked for, and why NODE_PATH should
-// be unset or absolute, is in the README's "Playwright" paragraph; the lookup
-// bases are this file and node's global folders, and the current directory
-// is searched only when it is one of the directories Node walks or a
-// relative NODE_PATH entry names it. Before loading it, trackedModuleSource()
-// checks the index of the nearest git checkout above this file and refuses
-// tracked node_modules entries and npm files (details at the function).
+// be unset or absolute, is in the README's "Playwright" paragraph and at
+// loadPlaywright(). The current directory is searched only when it is one of
+// the directories Node walks or a relative NODE_PATH entry names it. Before
+// loading it, trackedModuleSource() checks the index of the nearest git
+// checkout above this file and refuses non-ASCII paths, tracked
+// node_modules entries and npm files (details at the function).
 
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -174,13 +174,16 @@ async function readCredential() {
 const NPM_FILES = ["package.json", "package-lock.json", "npm-shrinkwrap.json", ".npmrc"];
 
 // Why this checkout can't be trusted to supply Playwright, or null. Checks the
-// index of the nearest git checkout above this file: a tracked path with a
-// node_modules component anywhere, or a tracked NPM_FILES entry in this
-// file's directory or any directory up to the checkout's top. Paths compare
-// case-folded, because a case-insensitive filesystem (the macOS default)
-// serves Node_Modules or Package.json to the same lookups. Untracked files
-// are allowed. Outside a git checkout it returns null; when git can't list
-// the index it refuses.
+// index of the nearest git checkout above this file and refuses:
+// - any tracked path with a non-ASCII character, because a case-insensitive
+//   filesystem (the macOS default) folds some non-ASCII letters to ASCII
+//   ones: it serves a tracked node_moduleſ (long s) as node_modules;
+// - a tracked path with a node_modules component anywhere;
+// - a tracked NPM_FILES entry in this file's directory or any directory up
+//   to the checkout's top.
+// The last two compare ASCII-lowercased, for Node_Modules or Package.json.
+// Untracked files are allowed. Outside a git checkout it returns null; when
+// git can't list the index it refuses.
 function trackedModuleSource() {
   const here = path.dirname(fileURLToPath(import.meta.url));
   let top = null;
@@ -204,11 +207,15 @@ function trackedModuleSource() {
     }
     if (d === top) break;
   }
-  const tracked = listing.split("\0").filter(Boolean).map((f) => f.toLowerCase());
-  if (tracked.some((f) => f.split("/").includes("node_modules"))) {
+  const tracked = listing.split("\0").filter(Boolean);
+  if (tracked.some((f) => /[^\x00-\x7f]/.test(f))) {
+    return "the checkout tracks a path with a non-ASCII character";
+  }
+  const folded = tracked.map((f) => f.toLowerCase());
+  if (folded.some((f) => f.split("/").includes("node_modules"))) {
     return "the checkout tracks a node_modules entry";
   }
-  if (tracked.some((f) => watched.has(f))) {
+  if (folded.some((f) => watched.has(f))) {
     return "the checkout tracks an npm file (package.json, package-lock.json, npm-shrinkwrap.json"
       + " or .npmrc) in contrib/ or above it";
   }
@@ -321,9 +328,9 @@ async function main() {
   if (untrusted) fail(`${untrusted}; not loading Playwright from it`, EXIT.setup);
   const chromium = await loadPlaywright();
   if (!chromium) {
-    fail("Playwright isn't installed. Install it in the keydrop checkout, e.g.\n"
-      + "  npm install playwright && npx playwright install chromium\n"
-      + "or globally, or point NODE_PATH at an install. The current directory isn't searched.", EXIT.setup);
+    fail("Playwright isn't installed where this script looks. The README's \"Playwright\""
+      + " paragraph gives the install command and the places searched;"
+      + " the current directory isn't one of them.", EXIT.setup);
   }
   try {
     mkdirSync(opts.profile, { recursive: true, mode: 0o700 });   // it will hold session cookies

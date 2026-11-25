@@ -631,3 +631,159 @@ Tests on this round, each at umask 022 and 077:
 - `tests/fill-login-test`: `all passed`, exit 0, both umasks, browser cases skipped
   (Playwright isn't installed where the filler looks). The new tracked-file fixtures don't
   need a browser and ran.
+
+## Fix round 1125g: non-ASCII paths, review diff flags, pinned Playwright, cold read
+
+Base ffa20e9 on card/key-7. Inputs: the security re-review of c5c676a..ffa20e9 and a cold
+read of the docs at ffa20e9 (59 items, 19 marked wrong).
+
+### Security Medium: non-ASCII letters folded to ASCII got past the check
+
+Fixed. `trackedModuleSource()` in `contrib/fill-login.mjs` now refuses any tracked path with
+a non-ASCII character before the node_modules and npm-file checks, with exit 3 and
+`the checkout tracks a path with a non-ASCII character; not loading Playwright from it`. I
+picked the refusal over NFKC plus a case round trip: keydrop tracks no non-ASCII path
+(`git ls-files -z` has none), and the refusal also covers folds nobody has listed. With
+non-ASCII refused first, the remaining checks only ever lowercase ASCII.
+
+Checked on this volume which lookalikes APFS folds: `node_moduleſ` (U+017F) and `pacKage.json`
+(U+212A, Kelvin sign) resolve as `node_modules` and `package.json`. A zero-width joiner and a
+fullwidth `ｓ` do not.
+
+New fixtures in `tests/fill-login-test`, each expecting exit 3 and that message:
+`node_moduleſ/playwright`, a top-level `package.jſon` (self-reference), and `contrib/pacKage.json`
+with the Kelvin sign. Run against the ffa20e9 filler, the new test exits 1 with
+`FAILED 3`. The first two load the planted module there. The Kelvin one already exited 3 at
+ffa20e9 (JavaScript's `toLowerCase` maps U+212A to `k`) and fails only on the message.
+
+Repro by hand: a git checkout tracking `node_moduleſ/playwright` with a fake module that
+writes a marker file when imported, filler run with `--url https://127.0.0.1:9/login` and a
+dummy credential on stdin.
+
+- ffa20e9 filler: `fill-login: couldn't start the browser: fake playwright`, exit 3, marker
+  written (the planted module was imported).
+- This round's filler: `fill-login: the checkout tracks a path with a non-ASCII character;
+  not loading Playwright from it`, exit 3, no marker.
+
+README "Install" and "Reviewing and starting it" now say what the code does: refused for any
+non-ASCII path, and node_modules and the npm files in any letter case.
+
+### Security Lows
+
+- Playwright-missing error printed the old install command: fixed. It now points at the
+  README "Playwright" paragraph and gives no command, so there is one install command to keep
+  current. README's stderr description says the same.
+- `.gitattributes` could hide contents from the review diff: fixed. README's review line, its
+  empty-tree variant and skills/keydrop-setup step 2 use `git diff --text --no-textconv
+  --no-ext-diff`.
+- Playwright installed unpinned: fixed. The README command installs `playwright@1.64.1`
+  (`playwright` pins its `playwright-core` exactly). It is a stable release installed
+  elsewhere on this machine (1.65.1 is too); no registry was queried, so bumping it is a
+  one-line change in README whenever the owner picks a newer one.
+
+### SKILL step 2: the human runs the review
+
+Fixed. The agent resolves `$sha`, gives the user the diff command to run in their own
+terminal, doesn't run, relay or summarise it, and installs only after their yes.
+
+### Cold read: the 19 items marked wrong
+
+3. README `merge --ff-only` wording: right. Rewritten: it fails if the checkout diverged, does
+   nothing if the checkout already contains `$sha`, and the `test` line catches both a wrong
+   commit and local changes.
+4. Status check misses ignored files: right about the doc. Decided doc side: ignored files
+   (`node_modules/`, `package.json`, `package-lock.json`, `__pycache__/`) can't arrive by fetch
+   or merge, only from a command run in the checkout, so they aren't part of what a review
+   covers. README says that, and no longer claims npm reads only reviewed files ("any tracked
+   npm file there is one you reviewed").
+7. Request caps: right. README says requests for another host name aren't counted, and adds
+   route loss to both lists and `cancel vault` to the vault list.
+11. `--note` over 200 exits 1: right. README names it as the exception to "bad arguments exit 2".
+20. Two-step needs a password: right. README says so, and that a username-only credential is
+    filled and submitted once.
+22. A single failure line doesn't mean nothing was filled: right. README rewritten;
+    `stopped` is said to apply once the browser is up.
+23. Playwright search order: right. README describes the three starting points, each a full
+    Node resolution, the skip for a package without `chromium` and the stop on a load failure.
+29. Verification inside the adapter: right. §12 "Partial adapter seam" says `store` reads back,
+    compares digests and checks the label itself.
+30. No route read-back before listening: right. New §12 bullet "Route start".
+35. §8.1 promised a file within `max_bytes` always fits: right. 8.1 now says the whole-item
+    check (I13) can still refuse it.
+40. `put` audit on a discovery failure: right, and the README line was wrong too. Login-keychain
+    discovery is cached after the first call, and the size check makes it first, so a discovery
+    failure always shows as "too long for the keychain", exit 2, no log line. Fixed in §12
+    `put` audit and README (also covers item 10).
+41. Stale-form rules: right. §12 "Strikes and limits" adds home's bare 404 for a bad token on a
+    request that isn't strike-eligible, home's pre-start token treated as aged out, and the
+    fixed per-page token on one-shot and vault pages.
+43. Route refusal and I10: right on both. 7.2 "Bad requests" excludes a lost route (it ends the
+    page), and §12 points at 7.2 instead of I10. The prefix point (`/favicon` matches more than
+    `/favicon.ico`) is not changed: the spec's three paths are what a browser fetches.
+44. `type="password"` on file inputs: right. 7.3 says every typed input for a `secret` field.
+47. Smoke test: right. SPEC 10.3 and SKILL 4.2 say a string without surrounding spaces, delete
+    with the implementation's own delete (the reference: the vault page, no CLI), and
+    `get --field` per credential field.
+48. `run` and `Couldn't read the keychain.`: partly false. `run` can print it: `item_typed()`
+    calls `STORE.list()`, and `keychain_entries()` raises that message when `dump-keychain`
+    fails. What was wrong is the parenthetical "(no login keychain found)"; §12 now names both
+    causes.
+49. `reference/page.html` "every screen": right. SKILL says the request page's screens except
+    S-TOO-LONG and S-TOO-BIG, and not the vault or home pages.
+54. `$(...)` drops trailing newlines: right. SKILL says so and sends such values through `run`.
+58. Filler header on errors: right. Header says errors after `filled` print `browser closed`
+    and before it `couldn't fill the form`.
+
+Item 51 (filler doesn't recheck HEAD equals `$sha`): doc side. The filler has no record of which
+commit was reviewed, so it can't check it. README and SKILL now say the checks must still pass
+when the filler is used, and the filler doesn't recheck them.
+
+### Cold read: misleading and unclear items
+
+Fixed, cheap or in a paragraph already being edited: 2 (first clone: the diff shows at most what
+landed since cloning), 9 (README says a credential's username is printed), 10 (with 40), 25
+("the serving process exits 0"), 42 (`Link ends` only on a surface with a deadline), 45 (C-02
+names the fake `security`), 50 (the "same rule as step 4.1" sentence removed), 51, 52 (`select`
+fields), 53 (SKILL: a name shown as `teardown failed` has ended), 55 (`put` never prints it,
+instead of "never touches stdout"), 56 (fake `security`, "checking" not "prove"), 59 (header points
+at `loadPlaywright()` for the bases and names the non-ASCII refusal).
+
+Not fixed, non-blocking. Each is a real edge Sol found; the reason is why the doc stays as is:
+
+- 1: the intro is a two-line summary; the file picker and the form returning on a bad submit are
+  in the request section.
+- 5: the loader lowercasing `owner_login` makes "exactly as" stricter than needed, not wrong;
+  which `home` subcommands skip the owner check is in the `home` paragraph.
+- 6, 14, 36: how `--type`, `--template`, `--schema` and `--fields` combine, and the schema
+  limits, come back as error messages; listing them would double the synopsis.
+- 8, 13, 16, 17, 18: ordering and boundary edges (note write after store, an earlier config
+  failure exiting 1, the two size limits, a repeated `--field value`, non-OSError startup
+  failures). Each fails with a plain message, and the docs give the rule a caller relies on.
+- 12, 15, 37: field policy reaching custom names and `put --url`, and where the type is
+  stored, matter to an implementer of another vault adapter; worth a §12 pass of their own,
+  not a line each here.
+- 19: "with `--replace`" already means a new write; adding that it replaces the whole item
+  would restate it.
+- 21: the completion check is documented as a heuristic that doesn't prove the login worked.
+- 24: true that the plist only lacks an environment block; the effect for a launchd job is
+  the same, since launchd gives it no keydrop overrides.
+- 26, 31, 43 (prefixes): the full screening order is a §12 rewrite; the docs give the order
+  that decides an outcome a reader sees.
+- 27, 28, 32, 34: reap, watchdog and deadline internals; §12 "Deadlines and teardown" holds the
+  guarantees and these are implementation detail below them.
+- 33: optional surfaces' writes keep the listener up by design (3, "Optional surfaces"); I7's
+  store trigger is read with that section.
+- 38, 39: `status` running reap first and stdin trimming are both in README.
+- 46: C-17's citation is incomplete (the request and vault `--http` tests aren't named); fixing
+  it means checking test names against the conformance list, left for the next renumbering.
+- 57: the filler reports each bad input with its own line; the header names the keys.
+
+Tests on this round, each at umask 022 and 077:
+
+- `tests/keydrop-test`: `all passed`, exit 0, both umasks.
+- `tests/keydrop-home-test`: `all passed (0 failed)`, exit 0, both umasks.
+- `tests/keydrop-management-test`: `Ran 52 tests`, `OK`, exit 0, both umasks.
+- `tests/keydrop-review-test`: `Ran 40 tests`, `OK`, exit 0, both umasks.
+- `tests/fill-login-test`: `all passed`, exit 0, both umasks, browser cases skipped
+  (Playwright isn't installed where the filler looks). The new non-ASCII fixtures need no
+  browser and ran.

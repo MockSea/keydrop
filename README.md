@@ -40,17 +40,19 @@ exactly the commit you read.
     mkdir -p ~/.local/bin
     git -C ~/src/keydrop fetch -q origin
     sha=$(git -C ~/src/keydrop rev-parse origin/main) && echo "$sha"
-    git -C ~/src/keydrop diff HEAD "$sha"
+    git -C ~/src/keydrop diff --text --no-textconv --no-ext-diff HEAD "$sha"
     t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && rm -f "$t"
 
 The `diff` line is the review: every file that differs between the commit
 your checkout is on and `$sha`, including `keydrop`, `contrib/` and
 top-level files such as `.npmrc` or `package.json` that npm and Node read.
-If you finished these steps last time, the checkout is on the commit you
-installed then. On a first install the clone is already at `$sha` and the
-diff is empty, so read the whole tree instead: `git -C ~/src/keydrop diff
-4b825dc642cb6eb9a060e54bf8d69288fbee4904 "$sha"` (that hash is git's empty
-tree). The last line installs `$sha`, the commit you read, not whatever
+The three flags print every file as text, so a `.gitattributes` in the
+commit can't reduce a file to "Binary files differ". If you finished these
+steps last time, the checkout is on the commit you installed then. On a
+first install the diff shows at most what landed since you cloned, so read
+the whole tree instead: `git -C ~/src/keydrop diff --text --no-textconv
+--no-ext-diff 4b825dc642cb6eb9a060e54bf8d69288fbee4904 "$sha"` (that hash
+is git's empty tree). The last line installs `$sha`, the commit you read, not whatever
 `origin/main` points at by then, and never the working tree, so a branch, an
 uncommitted edit or a push that lands while you're reading can't end up
 installed. `~/.local/bin` needs to be on your PATH.
@@ -61,22 +63,28 @@ from what's installed:
     git -C ~/src/keydrop merge --ff-only "$sha"
     test "$(git -C ~/src/keydrop rev-parse HEAD)" = "$sha" && test -z "$(git -C ~/src/keydrop status --porcelain)"
 
-The `merge` fails if the checkout has commits `$sha` doesn't. The `test`
-line fails unless the checkout is at `$sha` and `git status` reports
-nothing: no edit to a tracked file and no untracked file that `.gitignore`
-doesn't cover. Files it covers (`node_modules/`, `package.json`,
-`package-lock.json`, `__pycache__/`) don't show there. If either line fails,
-the installed `keydrop` is `$sha` but the checkout isn't; fix the checkout
-before relying on it.
+The `merge` moves the checkout forward to `$sha`. It fails if the checkout
+has diverged from `$sha`, and does nothing if the checkout already contains
+`$sha`. The `test` line then fails unless HEAD is exactly `$sha` and `git
+status` reports nothing: no edit to a tracked file and no untracked file
+that `.gitignore` doesn't cover. Ignored files (`node_modules/`,
+`package.json`, `package-lock.json`, `__pycache__/`) don't show there; a
+fetch or merge never creates them, only a command run in the checkout, such
+as the Playwright install below. If either line fails, the installed
+`keydrop` is still `$sha`; move the checkout to `$sha` and clear the local
+changes before using the filler from it.
 
 That matters for `contrib/fill-login.mjs`, which runs from this checkout,
 not from an installed copy: use it only while both lines pass, and don't
-edit or switch branches in the checkout afterwards. Before it loads
-Playwright, the filler also reads git's index and refuses to start if the
-checkout tracks a `node_modules` entry anywhere, or a `package.json`,
-`package-lock.json`, `npm-shrinkwrap.json` or `.npmrc` in `contrib/` or at
-the top, whatever the letter case. It can't see untracked files, which the
-`status` check covers, and it can't know which commit you reviewed.
+edit or switch branches in the checkout afterwards. The filler doesn't run
+these checks itself, since it can't know which commit you reviewed. Before
+it loads Playwright, it reads git's index and refuses to start if the
+checkout tracks any path with a non-ASCII character, a `node_modules` entry
+anywhere, or a `package.json`, `package-lock.json`, `npm-shrinkwrap.json` or
+`.npmrc` in `contrib/` or at the top, in any letter case. The non-ASCII rule
+is there because macOS's case-insensitive filesystem also folds some
+non-ASCII letters: it serves `package.jſon` (a long s) to a lookup for
+`package.json`. The filler doesn't look at untracked or ignored files.
 
 ## Configure
 
@@ -129,7 +137,8 @@ Asking for a key:
 `request` prints the link and returns; the page runs in the background. It
 stops after one good submit, after a store that fails, after the TTL (15
 minutes by default, an hour at most), after five bad requests or 50 requests
-in all, or on `keydrop cancel <name>`. `keydrop status` lists what's still
+(requests for another host name aren't counted), when its serve route
+disappears, or on `keydrop cancel <name>`. `keydrop status` lists what's still
 pending, plus ended requests whose route teardown failed and is retried on
 every reap. A name gone from `status` means the request ended, for any of
 those reasons, not that a value was stored. The page says "Stored" only
@@ -148,7 +157,8 @@ newline. `$(...)` drops trailing newlines, so read a value that needs them
 `keydrop vault` prints a session link to a page that lists names, notes and
 times and lets you add, replace and delete entries under the service prefix.
 It never shows a stored value. A session ends at its TTL, on its Done
-button, after five bad requests or after 400 requests.
+button, on `keydrop cancel vault`, after five bad requests or 400 requests
+(counted as for `request`), or when its serve route disappears.
 
 ### Storing a value from this machine
 
@@ -167,7 +177,8 @@ the default) of letters, digits and `-_.!@#%+=`, with at least one of each.
 terminal. From a pipe, one trailing newline is dropped, as `echo` adds one;
 a plain secret then also loses any leading and trailing whitespace, as the
 page's form does. A value that must end in a newline (some PEM files) loses
-it. Neither ever takes the value as an argument, and `put` never prints it:
+it. Neither ever takes the value as an argument, and `put` never prints it
+(a credential's username is printed on success):
 read it back with `get`. `--username` stores a credential exactly as the
 form would, so policy has to allow credentials. `--url <site>` (only with
 `--username`) adds the credential's website, which `contrib/fill-login.mjs`
@@ -186,9 +197,11 @@ given.
 `put` writes a line to the request log and to `home-audit.log` when it
 stores, replaces or fails to store, when checking whether the name exists
 errors or times out, and when the name exists but `put` didn't make it
-(checked before `--replace`, so this applies with or without it). A failure
-finding the login keychain at that check exits 1 with no log line. Its other
-refusals are only the error message: bad arguments, policy, an item too big
+(checked before `--replace`, so this applies with or without it). If it
+can't find the login keychain, the size check fails first: it says the item
+is too long for the keychain, exits 2 and writes no log line. Its other
+refusals are only the error message: bad arguments (except a `--note` over
+200 characters, which exits 1), policy, an item too big
 for the keychain, piped input over 8192 bytes, a pending request, and a name
 `put` made that exists without `--replace` exit 2. A value the form would
 reject (an empty value or username, a username or website over its field's
@@ -346,9 +359,11 @@ first visible match for `--pass-selector` (default `input type=password`),
 waited for up to ten seconds. The username input is the first visible match
 for `--user-selector`, or for the first selector in its fixed list that has
 a visible match; it waits up to ten seconds for one only when it found no
-password input, and otherwise looks once. When the page has a username
-input but no password input, it fills the username, submits, and waits up to
-ten seconds for the password input of a two-step form. To submit, it clicks
+password input, and otherwise looks once. When the credential has a
+password and the page has a username input but no password input, it fills
+the username, submits, and waits up to ten seconds for the password input of
+a two-step form. A credential with only a username gets it filled and
+submitted once. To submit, it clicks
 the first submit button in the field's form if that is visible, and
 otherwise presses Enter in the field. The password only goes into an `input
 type=password`, whatever `--pass-selector` matches, and both fields have to
@@ -377,16 +392,19 @@ empty stderr:
   times out instead. Check the session in the profile before relying on it,
   and expect it to carry over only if the site keeps it in the profile.
 - exit 1: `filled` then `timed out waiting for the sign-in to finish` or
-  `browser closed`, or a single line when it didn't fill: `no login form
-  found`, `no password field found`, `page moved to another site; not
-  filling` and similar, or `stopped` on a signal. `browser closed` is also
-  what it prints for any other error after `filled`, such as the page going
-  away during the two-second wait; it doesn't check that the window closed.
-  An error before anything is filled prints `couldn't fill the form`.
+  `browser closed`, or a single line when it didn't finish filling: `no
+  login form found`, `no password field found`, `page moved to another
+  site; not filling` and similar, or `stopped` on a signal once the browser
+  is up. A single line doesn't mean nothing was typed: on a two-step form
+  the username may already be filled and submitted when `no password field
+  found` is printed. `browser closed` is also what it prints for any other
+  error after `filled`, such as the page going away during the two-second
+  wait; it doesn't check that the window closed. An error before `filled`
+  prints `couldn't fill the form`, whatever was typed by then.
 
 Usage and setup failures go to stderr as a line starting `fill-login: `,
 with nothing on stdout. An unexpected or missing argument adds the usage, a
-missing Playwright adds install instructions, and a browser that won't start
+missing Playwright points to the "Playwright" paragraph below, and a browser that won't start
 adds the first line of Playwright's error; the others are one fixed line.
 Exit 2 is bad arguments or input: an unexpected or missing argument, a
 `--timeout` that isn't a positive number, a selector with `>>` or
@@ -406,9 +424,9 @@ use it only while the checkout passes the two checks in Install (at `$sha`,
 nothing in `git status`). Don't edit or switch branches in that checkout
 afterwards. Before loading Playwright, the filler reads the index of the
 nearest git checkout above it and exits 3 if git can't list it, or if it
-tracks a `node_modules` entry anywhere, or a `package.json`,
-`package-lock.json`, `npm-shrinkwrap.json` or `.npmrc` in `contrib/` or at
-the top, compared case-insensitively. Node could load a tracked
+tracks any path with a non-ASCII character, a `node_modules` entry
+anywhere, or a `package.json`, `package-lock.json`, `npm-shrinkwrap.json` or
+`.npmrc` in `contrib/` or at the top, in any letter case. Node could load a tracked
 `node_modules` or `package.json` as `playwright`, and npm reads the other
 files when you install it. Files you made yourself with `npm install` are
 untracked and allowed. Outside a git checkout the filler skips this check.
@@ -422,31 +440,37 @@ the path you were told, ask the person who cloned it where it is. Never work
 it out from the current directory.
 
 **Playwright.** The filler needs Node and Playwright, which isn't bundled.
-Install it in the keydrop checkout after the Install checks pass, so the
-`.npmrc` and other npm files npm reads there are ones you reviewed
-(`.gitignore` covers the `node_modules/` and `package*.json` it leaves):
+Install it in the keydrop checkout after the Install checks pass, so any
+tracked npm file there, such as `.npmrc`, is one you reviewed (`.gitignore`
+covers the `node_modules/` and `package*.json` it leaves):
 
-    cd ~/src/keydrop && npm install --prefix . playwright && ./node_modules/.bin/playwright install chromium
+    cd ~/src/keydrop && npm install --prefix . playwright@1.64.1 && ./node_modules/.bin/playwright install chromium
 
-`--prefix .` keeps npm from installing into a parent directory that already
+The version is exact so the install can't pick up a newer release than the
+one you chose, and `playwright` pins its `playwright-core` the same way;
+change it deliberately to upgrade. `--prefix .` keeps npm from installing into a parent directory that already
 has a `node_modules` or `package.json`. npm also reads your own `~/.npmrc`.
 The checkout is the recommended place because the filler finds Playwright
 there without `NODE_PATH`.
 
-The lookup is anchored to the filler's own file and Node's module paths,
-not to the directory you start it from. For `playwright`, then
-`playwright-core`, Node first checks the nearest `package.json` above the
-filler: if it names itself that package and has `exports`, Node loads it
-(package self-reference). Then it searches `node_modules` directories in
-`contrib/` and every directory above it, including the checkout's parents
-(so a directory above the checkout, such as your home folder, can supply
-one), then node's global folders: every entry in `NODE_PATH`,
-`~/.node_modules`, `~/.node_libraries` and `<prefix>/lib/node`, then
-`<prefix>/lib/node_modules` (`npm install -g playwright`; on Windows,
-`node_modules` beside `node.exe`), where `<prefix>` is the directory holding
-the running `node` binary's `bin` directory. The current directory is
-searched only when it is one of those directories, or through a relative
-`NODE_PATH` entry (such as `.`), which resolves against it. Leave
+The lookup is anchored to the filler's own file and Node's install, not to
+the directory you start it from. The filler asks Node to resolve
+`playwright`, then `playwright-core`, from three starting points in turn:
+its own file, then `<prefix>/lib/node_modules` (where `npm install -g
+playwright` puts it), then `node_modules` beside the `node` binary (Windows
+global installs). `<prefix>` is the directory holding the running `node`
+binary's `bin` directory. Each resolution is Node's own: the nearest
+`package.json` above the starting point, if it names itself that package
+and has `exports` (package self-reference); then `node_modules` in that
+directory and every directory above it (from the filler, that is
+`contrib/`, the checkout and its parents, so a directory above the
+checkout, such as your home folder, can supply one); then node's global
+folders: every entry in `NODE_PATH`, `~/.node_modules`, `~/.node_libraries`
+and `<prefix>/lib/node`. The first package found that has `chromium` is
+used. One without it is skipped, and one that fails to load stops the
+search with exit 3. The current directory is searched only when it is one
+of those directories, or through a relative `NODE_PATH` entry (such as
+`.`), which resolves against it. Leave
 `NODE_PATH` unset, or set it to an absolute directory you trust: the filler
 holds the password, and only code you installed for it should run in that
 process.
@@ -482,7 +506,8 @@ variables set: `--new-link` and `--unlock` refuse while any is set (add
 `account` setting doesn't block `--stop`; a broken `state_dir` or
 `home_port` does, since it would aim the stop at the wrong page. Five bad
 requests in 24 hours lock it the same way, and a restart doesn't clear the
-lock. Both exit 0, so launchd leaves the job stopped. To bring it back:
+lock. In both cases the serving process exits 0, so launchd leaves the job
+stopped. To bring it back:
 
     keydrop home --unlock
     launchctl kickstart gui/$(id -u)/local.keydrop.home

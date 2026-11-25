@@ -22,7 +22,9 @@ The repo this skill ships in has:
   conformance checks. When this skill and the spec disagree, the spec wins.
 - `keydrop`, the reference implementation: one Python file for macOS, the
   login keychain and `tailscale serve`, with its test suites in `tests/`.
-- `reference/page.html`, every screen the page can show.
+- `reference/page.html`, a mockup of the request page's screens in spec
+  7.2, except S-TOO-LONG and S-TOO-BIG. The vault and home pages aren't in
+  it.
 
 Your job has four parts: take stock of the machine, choose adapters, get a
 conforming implementation in place, and prove it conforms. Then use it.
@@ -75,8 +77,7 @@ vault. A scratch store is a temporary `PASSWORD_STORE_DIR` for `pass`, a
 throwaway keychain (`security create-keychain` on a temp path, deleted
 after) or a new KeePassXC database. Where the store can't be scratched (a
 signed-in 1Password or Bitwarden account), ask the user before touching it,
-and say exactly what you'll create and delete. This is the same rule as
-step 4.1.
+and say exactly what you'll create and delete.
 
 **Transport.** Prefer:
 
@@ -105,10 +106,14 @@ and why. Get a yes before building anything.
 implementation:
 
 1. Clone the repo, for example to `~/src/keydrop`.
-2. Install with the README's steps, into `~/.local/bin/keydrop`: fetch,
-   show the user the `git diff HEAD "$sha"` review (the whole tree, against
-   git's empty tree, on a first install), and install only the commit they
-   read, never the working tree. Check that `~/.local/bin` is on PATH. Then
+2. Install with the README's steps, into `~/.local/bin/keydrop`. Fetch and
+   resolve `$sha`, then give the user the review command to run in their own
+   terminal and read there: `git -C ~/src/keydrop diff --text --no-textconv
+   --no-ext-diff HEAD "$sha"`, or the README's empty-tree form on a first
+   install. Don't run it yourself and don't relay or summarise the diff: on
+   a first install it is the whole tree, and the review is theirs. Wait for
+   their yes, then install only that `$sha`, never the working tree. Check
+   that `~/.local/bin` is on PATH. Then
    run the README's `merge --ff-only` and its `test` line (HEAD is exactly
    `$sha` and `git status --porcelain` prints nothing). If either fails,
    stop and tell the user; `contrib/fill-login.mjs` runs from the checkout
@@ -122,8 +127,8 @@ implementation:
 The reference has credentials and typed items, off by default. If the user
 wants them, turn them on in `policy.json` in the state dir, as the README's
 "Credentials and other typed items" says. Mark a field that arrives as a
-file (a `.p8` or `.pem` key) `"input": "file"`: it then takes only a file,
-and every other field takes only a typed value. The request page shows
+file (a `.p8` or `.pem` key) `"input": "file"`: it then takes only a file.
+Other typed-item fields take a typed value, or a choice for a `select`. The request page shows
 exactly the fields you ask for; the owner can't change them there.
 
 **Otherwise, build one.** Implement `SPEC.md`:
@@ -154,9 +159,12 @@ Before the user relies on it:
    real transport.
 2. **One real round trip** with a throwaway name (spec 10.3): `keydrop
    request keydrop-smoke-test --note "test, paste anything"`, have the user
-   submit any string, check that `keydrop get keydrop-smoke-test` returns it
-   by comparing in a script without printing it, then delete it. For
-   credentials, do one round trip per enabled optional field.
+   submit a short string with no leading or trailing spaces, check that
+   `keydrop get keydrop-smoke-test` returns it by comparing in a script
+   without printing it, then have the user delete it from the vault page
+   (`keydrop vault`; there is no delete command). For credentials, do one
+   round trip per enabled optional field, reading each back with `get
+   --field`.
 3. **Write the report** in the shape of spec 10.4 and show it to the user:
    adapters and versions, every check with pass, fail or not applicable, and
    the round trip. A failed check means it isn't ready. Fix it or tell the
@@ -219,7 +227,8 @@ When a task needs a secret you don't have:
    immediately, so poll gently or ask the user to tell you when it's done. The
    link expires after 15 minutes by default (`--ttl`, an hour at most). A name
    leaving `status` means the request ended, not that anything was stored: it
-   also ends on expiry, cancel or bad requests. Before using a value just
+   also ends on expiry, cancel or bad requests. A name shown as `teardown
+   failed` has also ended; stop polling and treat it the same way. Before using a value just
    submitted, ask the user whether the page said "Stored", and carry on only
    when they say yes. `keydrop list` can't confirm it: an entry stored
    earlier under the same name still shows there, and nothing says which
@@ -241,19 +250,23 @@ When a task needs a secret you don't have:
    the absolute path of the keydrop checkout the user told you about
    (`~/src/keydrop` is the README's example), never a relative `contrib/...`,
    and if you don't know where the checkout is, ask; never work it out from
-   the current directory. Run it only after the Install checks in step 2 of
-   "Get an implementation in place" passed. The README's "Filling a login
+   the current directory. Run it only while the Install checks in step 2 of
+   "Get an implementation in place" still pass; the filler doesn't recheck
+   them. The README's "Filling a login
    form with fill-login.mjs" covers the rest: the credential it needs, what
    its `signed in` does and doesn't prove, and where it finds Playwright.
    When the consumer needs the value in an environment variable instead, use
-   `get`, and start the consumer only if `get` succeeded:
+   `get`, and start the consumer only if `get` succeeded. `$(...)` drops
+   trailing newlines, so a value that needs them (some PEM files) has to go
+   through `run`:
 
        key="$(keydrop get openai-api-key)" && OPENAI_API_KEY="$key" some-command
        pass="$(keydrop get staging-admin --field password)" && PASS="$pass" some-command
 
    If the implementation has no `run` and the consumer reads the value only
    from stdin, feed it the same way, from a checked assignment through
-   `printf`, a shell builtin, so the value is never in a process's argv:
+   `printf`, a shell builtin, so the value is never in a process's argv (the
+   same trailing-newline loss applies):
 
        key="$(keydrop get openai-api-key)" && printf %s "$key" | some-command-that-reads-stdin
 
@@ -265,8 +278,8 @@ When a task needs a secret you don't have:
 
 When the value starts on this machine instead (a password for an account
 you are signing up for, a token another local tool prints), store it with
-`put` (spec 6.1). No link, no page, and the value never touches argv or
-stdout:
+`put` (spec 6.1). No link, no page, the value never touches argv, and
+`put` never prints it:
 
     keydrop put example-site --generate --username agent@example.com --url https://example.com
     some-tool --print-token | keydrop put example-token --stdin
@@ -291,8 +304,8 @@ the new one.
 - **`ps` shows argv to everyone, and environments to the same user.** A
   value passed as `--key=VALUE` is visible to every local process while that
   process runs. An exported value is visible to anything running as the user.
-  The reference tests poll the process table during real writes to prove the
-  value never shows up there.
+  The reference tests poll the process table during writes through a fake
+  `security`, checking that the value never shows up there.
 - **Exit codes lie.** Some vault CLIs report success for a failed or no-op
   write. The reference's `security -i` returns only the low 8 bits of an
   OSStatus. That's why every store is read back and compared.

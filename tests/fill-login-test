@@ -17,7 +17,8 @@ What's asserted:
    filler doesn't import it (the fake marks a file on import).
 5. In a git checkout that tracks a node_modules entry anywhere, or a
    package.json, package-lock.json, npm-shrinkwrap.json or .npmrc in contrib/
-   or at the top, in any letter case, it exits 3 before importing anything;
+   or at the top, in any ASCII letter case, or any tracked path with a
+   non-ASCII character, it exits 3 before importing anything;
    an untracked node_modules/playwright there is still used.
 6. Every filler command shown in the docs starts it by an absolute path.
 
@@ -281,6 +282,7 @@ def test_tracked_module_files_are_refused():
     modules = "the checkout tracks a node_modules entry"
     npm = ("the checkout tracks an npm file (package.json, package-lock.json, npm-shrinkwrap.json"
            " or .npmrc) in contrib/ or above it")
+    non_ascii = "the checkout tracks a path with a non-ASCII character"
     refusals = [
         ("contrib-node-modules", vendored("contrib/node_modules/playwright"), modules),
         ("root-node-modules", vendored("node_modules/playwright"), modules),
@@ -294,6 +296,11 @@ def test_tracked_module_files_are_refused():
         ("contrib-upper-case-npmrc", npm_file("contrib/.NPMRC"), npm),
         ("root-package-lock", npm_file("package-lock.json"), npm),
         ("root-shrinkwrap", npm_file("npm-shrinkwrap.json"), npm),
+        # U+017F (long s) and U+212A (Kelvin sign) fold to s and k on a
+        # case-insensitive filesystem; any non-ASCII tracked path is refused.
+        ("root-long-s-node-modules", vendored("node_module\u017f/playwright"), non_ascii),
+        ("root-long-s-package-json", renamed(".", "package.j\u017fon"), non_ascii),
+        ("contrib-kelvin-package-json", renamed("contrib", "pac\u212aage.json"), non_ascii),
     ]
     for label, plant, message in refusals:
         code, out, err, loaded, leaked = checkout(label, plant, track=True)

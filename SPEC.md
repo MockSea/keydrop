@@ -597,10 +597,11 @@ How the states fit together:
   between the event and the teardown, or on a surface that stays up (vault,
   home), and only to the owner holding the right token. An implementation
   MUST NOT keep a listener up longer just to show them.
-- **The form tells the owner the deadline.** S-FORM includes
-  `Link ends HH:MM.` so a later S-GONE is not a surprise.
-- **Bad requests.** S-REFUSED (except a wrong Host), S-BAD-FORM, S-TOO-BIG
-  and a refused form token count toward I4's limit, under I10's rules on a
+- **The form tells the owner the deadline.** On a surface with a deadline,
+  S-FORM includes `Link ends HH:MM.` so a later S-GONE is not a surprise.
+- **Bad requests.** S-REFUSED (except a wrong Host, and a route that is no
+  longer ours, which ends the page instead), S-BAD-FORM, S-TOO-BIG and a
+  refused form token count toward I4's limit, under I10's rules on a
   surface that persists a lockout. Browser auto-fetches of `/favicon.ico`,
   `/apple-touch-icon*.png` and `/robots.txt` get S-REFUSED and are not
   strikes.
@@ -615,7 +616,7 @@ A POST is refused (S-STALE) without the right form token, when
 is present, not `null`, and isn't exactly one of the page's own origins:
 scheme, host and port.
 
-All inputs for `secret` fields carry these attributes, which ask browsers and
+Every typed input for a `secret` field (not a file input) carries these attributes, which ask browsers and
 password managers not to offer to save the value:
 
 ```
@@ -731,8 +732,9 @@ delete(name)       -> ok | not_found | error(reason)
 ```
 
 - `max_bytes` is the largest encoded item `store` accepts, exactly, not an
-  estimate. The page shows it as the limit next to each file input, so an
-  owner never picks a file the vault will refuse for size.
+  estimate. The page shows it as the limit next to each file input. A file
+  within it can still be refused once the other fields are counted, which
+  the whole-item check (I13) does after every file is read.
 - `item` is `{type, fields}`. For adapters without native types it is
   encoded per 5.4 before it reaches the store.
 - `store` is followed by `get` and a digest comparison (I6). The adapter
@@ -888,7 +890,7 @@ column.
 | ID | Check | Invariant | Reference test |
 |---|---|---|---|
 | C-01 | A submitted value never appears in any child's argv (intercept calls) | I5 | `test_store_argv_intercepted` |
-| C-02 | A process watcher running during a real store sees the vault process and never the value | I5 | `test_watch_can_see`, `test_local_flow` |
+| C-02 | A process watcher running during a store (in the reference, through a fake `security`) sees the vault process and never the value | I5 | `test_watch_can_see`, `test_local_flow` |
 | C-03 | After a full run, neither value nor token appears in any log, state file or stub log | I5 | `test_local_flow`, `test_nothing_leaked` |
 | C-04 | No response body, header or redirect contains a stored value | I5, I8 | `test_nothing_leaked`, `test_vault_local` |
 | C-05 | A vault that reports success but stores nothing, or stores something else, produces S-STORE-FAILED and no "Stored" | I6 | `test_store_verified` |
@@ -926,9 +928,11 @@ column.
 The doubles copy today's output formats of the real tools. After installing
 an implementation, and after any upgrade of the OS, the vault tool or the
 transport, the owner does one real round trip with a throwaway name: request,
-submit any string, confirm `get` returns it (compared in a script, never
-printed), delete it. For a credential, one round trip per enabled optional
-field.
+submit a short string with no leading or trailing spaces, confirm `get`
+returns it (compared in a script, never printed), then delete it with
+whatever deletes items in that implementation (a vault page, or the vault's
+own tool). For a credential, one round trip per enabled optional field,
+reading each field back with `get --field`.
 
 ### 10.4 Reporting
 
@@ -1038,7 +1042,8 @@ and the spec, for whoever brings it into line:
 - **Partial adapter seam.** The pages and commands reach the keychain only
   through `STORE`, a `KeychainVault` with the 8.1 methods plus `fits()`;
   `store` takes and `get` returns the encoded string, not `{type, fields}`,
-  and `list` returns a mapping from name to `{created, updated, type}`. The Tailscale calls
+  and `store` itself reads the item back, compares digests and checks the
+  type label, where 8.1 leaves that to keydrop; `list` returns a mapping from name to `{created, updated, type}`. The Tailscale calls
   (`ts()`, `serve_*`, `route_ours`) are still called directly, so a second
   transport would need the 9.1 split first.
 - **Page shell and copy.** Every page, the request and message pages
@@ -1056,11 +1061,18 @@ and the spec, for whoever brings it into line:
   `name`, `note` and `rotate_by` fields. The vault server accepts a delete
   confirm without checking that the confirm screen was shown; the form token
   is the only gate.
-- **Strikes and limits.** On one-shot pages, failures that I10 doesn't
+- **Strikes and limits.** On one-shot pages, failures that 7.2 doesn't
   count as strikes still count toward the request cap. Home answers
   cross-site and same-site Fetch Metadata with S-REFUSED before reading the
-  form, not S-STALE. Home's per-minute request limit is in memory and
+  form, not S-STALE, and answers a bad form token with S-REFUSED when the
+  request isn't strike-eligible under I10. Only home's form tokens age: it
+  also treats a well-formed token from before the process started as aged
+  out. One-shot and vault pages use one fixed form token per page, so they
+  never answer the aged-out case. Home's per-minute request limit is in memory and
   resets on restart.
+- **Route start.** It starts listening once `tailscale serve` exits 0,
+  without reading the route back first (3, step 2; 9.1 `open`). The route
+  is checked on every request.
 - **Deadlines and teardown.** The read deadline bounds reading a request; a
   store started before the link ends can finish after it. A teardown that
   isn't confirmed keeps its record and is retried on every reap. `home
@@ -1087,7 +1099,8 @@ and the spec, for whoever brings it into line:
 - **`run`.** It writes no log or audit line for a `run`, as it writes none
   for a `get`. `get` without `--field` on a credential exits 1, where `run`
   without `--field` exits 2 as 6.2 says. A vault it can't read (no login
-  keychain found) exits 1, not 3, with one `keydrop: ` line
+  keychain found, or `dump-keychain` failing while it looks up the item's
+  type) exits 1, not 3, with one `keydrop: ` line
   (`Couldn't find the login keychain.` or `Couldn't read the keychain.`). A
   failed read of the item itself reports `no key named <name>`. A `security`
   call that times out after the login keychain is found ends `run` with a
@@ -1107,7 +1120,9 @@ and the spec, for whoever brings it into line:
   2, bad `run` arguments print a one-line error and exit 2, and bad
   `request`, `vault` and `home` arguments print a one-line error and exit 1.
 - **`put` audit.** If writing the note fails after a verified store, `put`
-  ends with a Python traceback and writes no audit line.
+  ends with a Python traceback and writes no audit line. If it can't find
+  the login keychain, the size check fails first, so `put` reports the item
+  as too long for the keychain, exits 2 and writes no audit line.
 - **`config`.** It prints the config keys in effect, not the policy or the
   adapters section 6 asks for. The adapters are fixed (login keychain,
   `tailscale serve`); the policy is `policy.json` in the state directory.
