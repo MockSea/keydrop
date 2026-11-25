@@ -283,3 +283,108 @@ Tests on this round (load average about 5 to 6):
   skipped (no Playwright where the filler looks).
 - `tests/keydrop-home-test`: run once, `all passed (0 failed)`, exit 0. It runs the README
   install block, which this round doesn't touch.
+
+## Fix round 1125d: security recheck Lows and the cold docs review
+
+Base 872242a. Two inputs: the security recheck of 1125c (two Lows) and a cold read of every doc
+PR 5 changes (17 items). Each item was checked against the code before any change; the line
+references below are to 872242a.
+
+### Security recheck Lows
+
+- **README path hint: fixed.** The `git -C <checkout> rev-parse --show-toplevel` hint is gone.
+  The README and the skill now say: if the checkout isn't at the path you were told, ask the
+  person who cloned it, and never work it out from the current directory.
+- **Doc-drift test misses shapes: fixed.** `filler_paths()` in `tests/fill-login-test` joins
+  backslash continuations into logical lines, and on any logical line where `node` is a word
+  followed by whitespace, takes every later token naming `fill-login.mjs`, whatever flags or
+  `//` comment markers come between. The test now asserts it catches
+  `node contrib/fill-login.mjs`, `node --no-warnings contrib/fill-login.mjs`,
+  `node \` + newline + `contrib/fill-login.mjs`, and a continued `//` comment form, and accepts a
+  `~/` path. Planted into a copy of the README, each of the two new shapes makes the suite print
+  `FAIL README.md starts the filler by absolute path (relative: ['contrib/fill-login.mjs'])` and
+  exit 1; the 1125c regex (`\bnode\s+(\S*fill-login\.mjs)`) finds neither.
+
+### Cold docs review (17 items)
+
+1. **"Signed in" is a heuristic: fixed.** Checked: `inLoginFlow` is URL-changed plus no visible
+   password or one-time-code input. README and the filler header describe exit 0 / `signed in`
+   as "appears to have left the login flow", give both failure shapes (error-page redirect
+   passes, same-URL sign-in times out), and say to check the session and that reuse depends on
+   the site keeping it in the profile. The status string itself is unchanged (tests and callers
+   match on it).
+2. **Redirect instructions half the change: fixed.** Checked: the stored `url` origin must equal
+   `--url`'s (`fill-login.mjs` main). README and filler header define origin once (scheme, host,
+   port) and say to store the sign-in origin as the website and pass a `--url` on it.
+3. **Credential prerequisites: fixed.** Checked: `put` runs `check_policy` through
+   `submitted_item`; a blank optional field isn't stored. README and skill state the policy
+   prerequisite next to the examples, tell the owner to fill in Website, use an existing
+   account's password for the sign-in walkthrough (`request`, or the owner's own `put --stdin`),
+   and keep `--generate` for a password that will be set on a new account.
+4. **`run` undoes the `put --replace` assumption: fixed.** README ("Storing a value", and the
+   `run` section) and SPEC 6.1 and 6.2 say an unrestricted `run` grant is a free shell and a
+   harness relying on the restriction must limit what `run` launches.
+5. **Install review covers only `keydrop`: fixed (docs only).** README Install, the new filler
+   section and skill step 2 extend the review to `contrib/fill-login.mjs`: read its
+   `log -p HEAD.."$sha"` before the `merge --ff-only`, keep the checkout at the reviewed commit,
+   and run only that copy. No code change, as the round asked.
+6. **Output guarantee scope: fixed.** Skill step 5 says keydrop puts the value on stdin and the
+   command's output comes back unchanged, so use a consumer whose output is safe to capture; the
+   "redirect that output" advice now says redirecting to a file moves the value into the file.
+   SPEC I5 covers output keydrop itself produces, with a paragraph pointing `run`'s child at I14.
+7. **stderr prefix can't identify every failure: fixed.** Checked: `status()` writes stdout,
+   `fail()` writes stderr. README lists the filler's streams by class (status lines on stdout for
+   exit 0 and 1; `fill-login: ` on stderr for 2 and 3) and calls `keydrop: ` a convention a child
+   can imitate; SPEC 6.2 says the same.
+8. **`run` exit and usage rules disagree: fixed.** Checked: bad `run` args raise `RefusedError`
+   (one line, exit 2); `-h` before `--` prints usage, exit 0. SPEC 6.2 now has the full status
+   table and says section 6's summary doesn't apply; section 6 points to it; section 12 no longer
+   lists `run` among usage-printing commands and exempts it from "everything else exits 1".
+   README lists 126 beside 127.
+9. **Missing-field behaviour: fixed.** Checked: `run_payload` gives `Unknown field.` (exit 1) for
+   a plain secret with a field other than `value`; `envelope_field` names the held fields
+   (exit 1). README and SPEC 6.2 document both, and that a blank optional field isn't held.
+10. **Typed-item wording: fixed.** README, skill and SPEC 6.2 say "typed item" (any type but
+    `secret`, templates and custom fields included); SPEC 5.2 and 5.3 point at 6.2 for `run`'s
+    raw bytes and JSON object.
+11. **Timing and flags hard to discover: fixed.** The filler's usage text calls `--timeout` a
+    post-submit wait with its default, lists `--headless` separately, and lists `localhost`,
+    `127.0.0.1` and `[::1]`. README says headed is the default and that finding the form and
+    loading pages come before the timeout.
+12. **Dependency lookup too broad: fixed.** README and filler header give the order
+    (`playwright` before `playwright-core`; upward from `contrib/`, then node's global folders
+    including `NODE_PATH`, then the prefix from `process.execPath`), say a relative `NODE_PATH`
+    entry resolves against the cwd, and recommend leaving it unset or absolute. The checkout
+    install stays the main example.
+13. **"Nowhere else" overstated: fixed.** README and filler header scope the claim to how the
+    filler receives the credential and what it prints, and say separately that the page receives
+    the fields and the profile keeps session data.
+14. **Test lists disagree: fixed.** README labels the four core suites and gives the filler suite
+    its own line with when to run it and what it skips without Node, Playwright or Chromium.
+    CONTRIBUTING and the skill name it for filler changes.
+15. **`run` conformance reporting: fixed.** SPEC 10.4 marks C-30 to C-33 not applicable without
+    `run`; 10's intro and section 12 call the suites mostly white-box, with the `run` checks
+    starting the CLI in subprocesses (`tests/keydrop-management-test` 754, 868).
+16. **Disappearing from `status` isn't a store: fixed.** README and skill step 4 say it means the
+    request ended, to confirm the owner saw "Stored" when the new value matters, and to treat a
+    name missing from `list` as not stored.
+17. **Rationale and history: fixed.** README gives `run` a short generic example and moves the
+    browser workflow under its own heading ("Signing a browser in with fill-login.mjs"); the
+    skill states the absolute-path rule and links there instead of repeating the rationale. SPEC
+    6.2 opens with the stdin contract; section 12's `run` bullet no longer restates that the
+    reference implements 6.2, and the vault-copy bullet states the current copy without the
+    redesign narrative or the "should be rewritten" note. CONTRIBUTING's turnaround TODO is
+    removed.
+
+Tests on this round, each at umask 022 and 077 (load average 8 to 15). `keydrop` itself is
+unchanged from 872242a.
+
+- `tests/keydrop-test`: 077 `all passed`, exit 0. 022 first run exit 1, a `TimeoutError: timed
+  out` reading a socket in `test_vault_local` at load average 14.7; rerun at 022 `all passed`,
+  exit 0.
+- `tests/keydrop-management-test`: `Ran 52 tests`, `OK`, exit 0, both umasks.
+- `tests/keydrop-review-test`: `Ran 40 tests`, `OK`, exit 0, both umasks.
+- `tests/fill-login-test`: `all passed`, exit 0, both umasks, browser cases skipped. With
+  `NODE_PATH` pointed at a local Playwright install: `all passed`, exit 0, including "fills,
+  submits and reports signed in" and the four new drift-check self-tests.
+- `tests/keydrop-home-test`: 022 `all passed (0 failed)`, exit 0; 077 the same.

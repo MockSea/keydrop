@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// fill-login.mjs: sign a browser profile in to a site with a credential read
-// from stdin, for `keydrop run`. An example consumer of SPEC 6.2, not part of
+// fill-login.mjs: fill a site's login form in a browser profile with a
+// credential read from stdin, for `keydrop run`. An example consumer of SPEC 6.2, not part of
 // keydrop itself.
 //
 //   keydrop run example-site --field username --field password --field url -- \
@@ -9,25 +9,34 @@
 //
 // stdin is one JSON object with `password` and/or `username`, and `url`, the
 // credential's stored website. Without `url` it refuses: --url has to be on
-// the site the credential was stored for, and the page has to stay there
-// before each field is filled. The values go into the page's form fields and
-// nowhere else: never argv, never the environment, never this script's
-// output, not even their lengths. Output is status lines only.
+// the same origin (scheme, host and port) as the stored website, and the page
+// has to stay on it before each field is filled. A sign-in form on another
+// origin needs that origin stored as the credential's website.
 //
-// Start it by its absolute path (above, a checkout at ~/src/keydrop), never a
-// relative contrib/fill-login.mjs: keydrop run starts the command in the
-// caller's current directory, which may ship a file of that name.
+// The credential arrives only on stdin, never in argv or the environment,
+// and this script never prints it or its length; its output is status lines.
+// The page it fills receives the values, as any login form does, and the
+// profile keeps whatever the site stores, such as session cookies.
 //
-// It runs headed, because the person usually has a second factor to enter.
-// The window stays open until the page has left the login flow (no password
-// or one-time-code field, and a different URL), the window is closed, or
-// --timeout passes. The signed-in session stays in --profile for whatever
-// opens that profile next.
+// Start it by its absolute path in a checkout you reviewed (README, "Signing
+// a browser in with fill-login.mjs"), never a relative contrib/fill-login.mjs:
+// keydrop run starts the command in the caller's current directory.
 //
-// Playwright isn't bundled. It's looked up next to this file (and its parent
-// directories), then NODE_PATH, then node's global modules. The current
-// directory is never searched: this process holds the credential, so it
-// mustn't import whatever project it happens to be started from.
+// It runs headed by default (--headless turns that off), because the person
+// usually has a second factor to enter. After submitting it waits SETTLE_MS,
+// then up to --timeout seconds for the page to leave the login flow: a URL
+// other than the form's, and no password or one-time-code input visible. That
+// is a heuristic, reported as "signed in" with exit 0; it doesn't prove the
+// site accepted the login.
+//
+// Playwright isn't bundled. `playwright`, then `playwright-core`, is resolved
+// from this file's directory upward, then node's global folders (NODE_PATH,
+// ~/.node_modules, ~/.node_libraries, <prefix>/lib/node), then
+// <prefix>/lib/node_modules, <prefix> being derived from process.execPath.
+// The current directory is never added: this process holds the credential,
+// so it mustn't import whatever project it happens to be started from. A
+// relative NODE_PATH entry still resolves against it; the README says to
+// leave NODE_PATH unset or absolute.
 
 import { createRequire } from "node:module";
 import { mkdirSync } from "node:fs";
@@ -36,8 +45,11 @@ import { pathToFileURL } from "node:url";
 
 const USAGE = `usage: keydrop run <name> --field username --field password --field url -- \\
   node /absolute/path/to/keydrop/contrib/fill-login.mjs --profile <dir> --url <login url>
-    [--user-selector <css>] [--pass-selector <css>] [--timeout <seconds>] [--headless]
-    [--allow-http-localhost]   (testing only: also accept http://localhost and 127.0.0.1)`;
+    [--user-selector <css>] [--pass-selector <css>] [--headless]
+    [--timeout <seconds>]      (after submitting, wait this long for the page to leave
+                                the login flow; default 300)
+    [--allow-http-localhost]   (testing only: also accept http to localhost, 127.0.0.1
+                                and [::1])`;
 
 const USER_SELECTORS = [
   'input[autocomplete~="username"]',

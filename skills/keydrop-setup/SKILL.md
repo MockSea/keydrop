@@ -108,7 +108,9 @@ implementation:
 2. Install with the README's steps, into `~/.local/bin/keydrop`: fetch, show
    the user the `git log -p` review (or the whole file on a first install),
    and install only the commit they read, never the working tree. Check that
-   `~/.local/bin` is on PATH.
+   `~/.local/bin` is on PATH. If you will use `contrib/fill-login.mjs`, show
+   them its changes in the same review before moving the checkout to that
+   commit: it runs from the checkout and receives the credential.
 3. Write `~/.config/keydrop/config.json` with at least
    `{"owner_login": "<the login the user confirmed>"}`. `config.example.json`
    lists every key.
@@ -143,7 +145,8 @@ Before the user relies on it:
 1. **Fakes first.** Build a fake vault and a stub transport (spec 10.1) and
    run every check in spec 10.2 that applies. For the reference, that is
    `tests/keydrop-test`, `tests/keydrop-home-test`,
-   `tests/keydrop-management-test` and `tests/keydrop-review-test`. Never
+   `tests/keydrop-management-test` and `tests/keydrop-review-test`, plus
+   `tests/fill-login-test` if you will use the filler. Never
    point a test, or any experiment of yours, at the real vault or the
    real transport.
 2. **One real round trip** with a throwaway name (spec 10.3): `keydrop
@@ -201,40 +204,49 @@ When a task needs a secret you don't have:
 
        keydrop request openai-api-key --note "for the summariser in ~/proj"
 
-   or, for a login where policy allows credentials:
+   or, for a login where policy allows credentials (and the `url` field):
 
        keydrop request staging-admin --type credential --fields url --note "staging dashboard"
 
    Send the user the printed link with one line saying what it's for. Don't
-   say anything that suggests they could paste the value to you instead.
+   say anything that suggests they could paste the value to you instead. For
+   a login you will sign in with, ask them to fill in Website (the page shows
+   it as optional) with the site's sign-in origin.
 4. Wait until the name drops out of `keydrop status`. `request` returns
    immediately, so poll gently or ask the user to tell you when it's done. The
-   link expires after 15 minutes by default (`--ttl`, an hour at most).
+   link expires after 15 minutes by default (`--ttl`, an hour at most). A name
+   leaving `status` means the request ended, not that anything was stored: it
+   also ends on expiry, cancel or bad requests. When you need the value just
+   submitted, ask the user whether the page said "Stored", and if the name
+   isn't in `keydrop list`, ask again rather than carrying on.
 5. Consume the value without printing it. If the implementation has `run`
    (spec 6.2; `keydrop --help` lists it) and the consumer can read the value
-   from stdin, use `run`: the value goes to the command's stdin only, never
-   your output, argv or environment.
+   from stdin, use `run`: keydrop puts the value on the command's stdin, never
+   in argv, the environment or keydrop's own output. The command's stdout and
+   stderr come back to you unchanged, so use a command whose output is safe
+   for you to capture.
 
        keydrop run openai-api-key -- some-command-that-reads-stdin
        keydrop run staging-admin --field username --field password --field url -- \
          node ~/src/keydrop/contrib/fill-login.mjs --profile ~/.local/state/browser-profiles/staging-admin \
            --url https://staging.example.com/login
 
-   A credential goes as one JSON object of the fields you name. The second
-   line signs a browser profile in (README, "Handing a value to a command
-   without printing it"); it needs the credential's `url` field. Start the
-   filler by the absolute path of the keydrop checkout (`~/src/keydrop` is the
-   README's example; use wherever it was cloned), never a relative
-   `contrib/...`: `run` starts the command in your current directory, so a
-   relative path runs whatever that directory ships and hands it the
-   credential, the same reason the filler never loads Playwright from there. When the
+   A typed item goes as one JSON object of the fields you name. The second
+   line fills a site's login form in a browser profile. Start the filler by
+   the absolute path of the keydrop checkout the user told you about
+   (`~/src/keydrop` is the README's example), never a relative `contrib/...`,
+   and if you don't know where the checkout is, ask; never work it out from
+   the current directory. The README's "Signing a browser in with
+   fill-login.mjs" covers the rest: the credential it needs, what its
+   `signed in` does and doesn't prove, and where it finds Playwright. When the
    consumer needs the value in an environment variable instead, use `get`:
 
        OPENAI_API_KEY="$(keydrop get openai-api-key)" some-command
        PASS="$(keydrop get staging-admin --field password)" some-command
 
    Don't `echo` it, don't `cat` a file containing it, and don't put it in a
-   file in the repo. If a command would print it, redirect that output. To
+   file in the repo. If a command would print it, pick a different command;
+   redirecting its output to a file only moves the value into that file. To
    check it exists, look for the name in `keydrop list` (`get` on a credential
    without `--field` fails even when the item is there).
 
@@ -246,8 +258,11 @@ stdout:
     keydrop put example-site --generate --username agent@example.com --url https://example.com
     some-tool --print-token | keydrop put example-token --stdin
 
-`--url` stores the credential's website, which `contrib/fill-login.mjs`
-needs; leave it off for a credential nothing will sign in with.
+With `--username`, `put` needs policy to allow credentials. `--url` stores
+the credential's website, which `contrib/fill-login.mjs` needs; leave it off
+for a credential nothing will sign in with. `--generate` makes a password no
+site knows yet: set it on the account you are creating. For an existing
+account, ask the user for the credential with `request` instead.
 
 `put` is only for values you own. It can replace an item only if `put` made
 it and you pass `--replace`; anything the user stored or changed through a

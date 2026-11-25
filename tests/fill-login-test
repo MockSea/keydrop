@@ -196,19 +196,44 @@ def test_cwd_playwright_is_not_loaded():
           f"doesn't import node_modules/playwright from the current directory (exit {proc.returncode})")
 
 
+def filler_paths(text):
+    """Every fill-login.mjs path in a command example: on a logical line (a
+    trailing backslash joins the next line) where `node` is a word followed by
+    whitespace, each later token naming fill-login.mjs, whatever flags or
+    comment markers come between."""
+    logical = re.sub(r"\\[ \t]*\n", " ", text)
+    paths = []
+    for line in logical.splitlines():
+        m = re.search(r"(?:^|[\s`(])node\s", line)
+        if m:
+            paths += [p.strip("`'\"") for p in re.findall(r"\S*fill-login\.mjs\S*", line[m.end():])]
+    return paths
+
+
 def test_docs_start_the_filler_by_absolute_path():
     # keydrop run starts the command in the caller's current directory, so a
     # documented `node contrib/fill-login.mjs` would run whatever file of that
     # name the cwd ships. Every documented invocation uses an absolute path.
+    def relative(text):
+        return [p for p in filler_paths(text) if not p.startswith(("/", "~/"))]
+
+    for shape in ("node contrib/fill-login.mjs --url x",
+                  "node --no-warnings contrib/fill-login.mjs --url x",
+                  "keydrop run x -- node \\\n  contrib/fill-login.mjs --url x",
+                  "//   keydrop run x -- \\\n//     node --no-warnings \\\n//       ./contrib/fill-login.mjs"):
+        check(relative(shape), f"the drift check catches {shape!r}")
+    check(not relative("node ~/src/keydrop/contrib/fill-login.mjs --profile p"),
+          "the drift check accepts a ~/ path")
+
     root = os.path.dirname(HERE)
     must_show = {"README.md", os.path.join("skills", "keydrop-setup", "SKILL.md"),
                  os.path.join("contrib", "fill-login.mjs")}
     for rel in sorted(must_show | {"SPEC.md", "CONTRIBUTING.md"}):
         with open(os.path.join(root, rel)) as f:
-            paths = re.findall(r"\bnode\s+(\S*fill-login\.mjs)", f.read())
+            text = f.read()
         if rel in must_show:
-            check(paths, f"{rel} shows the filler command")
-        bad = [p for p in paths if not p.startswith(("/", "~/"))]
+            check(filler_paths(text), f"{rel} shows the filler command")
+        bad = relative(text)
         check(not bad, f"{rel} starts the filler by absolute path"
               + (f" (relative: {bad})" if bad else ""))
 

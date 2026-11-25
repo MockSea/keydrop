@@ -161,13 +161,17 @@ marked secret (section 5) ever appears in:
 - an environment variable of a child process;
 - any log, audit file or state file keydrop writes;
 - an HTTP response body, header or redirect;
-- shell history, a chat transcript, or the requester's output, except when
-  the requester explicitly runs `get` and consumes stdout itself, or hands
-  the value to a command's stdin with `run` (I14);
+- shell history, a chat transcript, or any output keydrop itself produces
+  for the requester, except when the requester explicitly runs `get` and
+  consumes stdout itself;
 - an error message, including errors from a failed or mismatched store.
 
 The page token is held to the same rule outside the link itself. Where a
 token must persist, keydrop stores its SHA-256.
+
+`run` (6.2) writes the value to a child's stdin, which is none of the places
+above. What the child then does with it, including printing it into output
+the requester captures, is covered by I14, not I5.
 
 **I6. Verified store.** A store counts only once the vault returns exactly
 the submitted item. The page says "Stored" only after that comparison
@@ -289,7 +293,8 @@ requester names none.
 |---|---|---|---|---|
 | `value` | (no label; the item name is the heading) | secret | yes | 8192 |
 
-`get <name>` prints the value.
+`get <name>` prints the value, and `run <name>` sends it as raw bytes with
+no newline added (6.2).
 
 ### 5.3 `credential`
 
@@ -310,7 +315,8 @@ requester's `--note`, which is shown on the page and is not secret.
 
 `get <name>` on a credential MUST require `--field <id>` and prints that one
 field. It never prints all fields at once, so a careless `get` cannot dump a
-password next to a username into a log.
+password next to a username into a log. `run` sends a credential, like every
+typed item, as a JSON object of the fields named with `--field` (6.2).
 
 ### 5.4 Storage format
 
@@ -381,7 +387,8 @@ are part of the contract so that one skill can drive any implementation.
 
 Exit status: 0 on success, 1 when the item doesn't exist, 2 for a refused
 request (bad name, disabled type, invalid TTL, policy), 3 for a vault or
-transport failure. `--ttl` accepts `<n>s`, `<n>m` or `<n>h`.
+transport failure. `run` has its own table (6.2). `--ttl` accepts `<n>s`,
+`<n>m` or `<n>h`.
 
 No command takes a value as an argument or from an environment variable.
 
@@ -436,7 +443,10 @@ this machine (section 1).
   unprompted permissions are limited to `keydrop put` and `keydrop get`: the
   origin is an unauthenticated field in a 0600 file owned by the same user,
   so an agent with write access to the state directory, or a free shell
-  (`security add-generic-password -U`), can get around it.
+  (`security add-generic-password -U`), can get around it. An unrestricted
+  `keydrop run` grant is a free shell: `run` launches any local command. A
+  harness that relies on this restriction MUST also restrict what `run` can
+  launch.
 - Every `put` (stored, replaced, refused for origin, failed) is a line in
   `home-audit.log` as well as the request log, in the same
   time/name/event shape and never with a value.
@@ -444,13 +454,12 @@ this machine (section 1).
 
 ### 6.2 `run`, a value to a command without printing it
 
-`get` prints the value, so a requester that only needs to pass it on (an
-agent signing a browser in, a script that wants an API key) ends up with it
-in its own output, and often in a transcript. `run` passes it on without
-that: it reads the item and starts a command with the value on the
-command's stdin. Like `get` and `put` it opens no page and trusts whoever can
-already run commands as the owner on this machine (section 1). I14 is its
-invariant.
+`run` reads an item and starts a command with the value on the command's
+stdin, so a requester can pass a value on without it appearing in its own
+output. Like `get` and `put` it opens no page and trusts whoever can already
+run commands as the owner on this machine (section 1). It launches any
+command it is given, so granting it unrestricted is granting a shell (see
+6.1). I14 is its invariant.
 
 - **Arguments.** The first `--` ends keydrop's arguments; everything after
   it is the command and its arguments, passed as an argv list with no shell.
@@ -458,13 +467,17 @@ invariant.
   `--`, an empty command, a missing name or any other argument is refused,
   and a refused argument is never echoed.
 - **What the child reads.** For a `secret`, the value's bytes exactly, with
-  no trailing newline added; `--field value` is accepted and means the same.
-  For any other type, at least one `--field` is required and the child reads
-  one JSON object (UTF-8, no trailing newline) holding exactly the fields
-  asked for, each as a string, keyed by field id. A field asked for twice
-  appears once. Without `--field` the request is refused (exit 2); a field
-  the item doesn't have fails like `get --field` does. keydrop closes the
-  child's stdin after the value, so the child sees end of file.
+  no trailing newline added. The only field flag a `secret` accepts is
+  `--field value`, which means the same; any other is refused as an unknown
+  field (exit 1). For every typed item (any type but `secret`, including
+  templates and custom fields), at least one `--field` is required and the
+  child reads one JSON object (UTF-8, no trailing newline) holding exactly
+  the fields asked for, each as a string, keyed by field id. A field asked
+  for twice appears once. Without `--field` the request is refused (exit 2).
+  A field the item doesn't hold fails like `get --field` does (exit 1), and
+  the error names the fields the item does hold; an optional field left
+  blank when the item was stored is not held. keydrop closes the child's
+  stdin after the value, so the child sees end of file.
 - **Order.** The name, the item and every field are resolved before the
   command is started. A failure at any of those steps starts nothing.
 - **The child's output.** The child inherits keydrop's stdout and stderr and
@@ -476,13 +489,23 @@ invariant.
   child runs are passed on to the child. An interrupt from a terminal
   already reaches the child through its process group, so keydrop doesn't
   pass that one on again.
-- **Exit status.** The child's own status once it has started. If it was
-  ended by a signal, 128 plus the signal number. Before the child starts,
-  section 6's codes apply (1 for a missing item, 2 for a refusal), and a
-  command that can't be started exits 127 if it wasn't found and 126
-  otherwise, as a shell does. Because the child's codes overlap keydrop's,
-  a caller that needs to tell them apart reads stderr: keydrop's own
-  failures are one line starting `keydrop: `.
+- **Exit status.** This list is the whole of `run`'s status rules; the
+  general summary in section 6 doesn't apply to it.
+
+  | When | Status |
+  |---|---|
+  | the child started and exited | the child's own status |
+  | the child was ended by signal N | 128 + N |
+  | the item doesn't exist, or a field isn't held or is unknown | 1 |
+  | a refused request: bad or missing arguments, no `--field` on a typed item | 2 |
+  | the command wasn't found | 127 |
+  | the command was found but couldn't be started | 126 |
+
+  `run -h` or `--help` before the `--` prints the usage and exits 0. A
+  refused argument gets one error line, not the usage. Because the child's
+  codes overlap keydrop's, a caller that needs to tell them apart reads
+  stderr: keydrop's own failures are one line starting `keydrop: `. That is
+  a convention, not proof, since the child can print the same prefix.
 
 ## 7. UX contract
 
@@ -825,8 +848,9 @@ never touches a real store or a real network.
 The reference implementation's suites (`tests/keydrop-test`,
 `tests/keydrop-home-test`, `tests/keydrop-management-test` and
 `tests/keydrop-review-test`) cover most of these checks today, but they are
-white-box Python: they import `keydrop` and call its functions. Turning them
-into a reusable suite means running them against a command and a port
+mostly white-box Python: they import `keydrop` and call its functions. The
+`run` checks (C-30 to C-33) also start the CLI in subprocesses. Turning the
+rest into a reusable suite means running them against a command and a port
 instead. Until then, they are the worked example for each check, listed in the
 last column.
 
@@ -895,7 +919,7 @@ A conformance report lists the implementation, its vault and transport
 adapters with versions, the OS, every check ID with pass, fail or not
 applicable (with the reason), and the date of the last manual round trip.
 Checks C-24 to C-27 are not applicable when the vault or home surface isn't
-offered.
+offered, and C-30 to C-33 when `run` isn't.
 
 ## 11. Extending keydrop
 
@@ -999,11 +1023,11 @@ and the spec, for whoever brings it into line:
   `store` takes the encoded string, not `{type, fields}`. The Tailscale calls
   (`ts()`, `serve_*`, `route_ours`) are still called directly, so a second
   transport would need the 9.1 split first.
-- **Vault and home copy.** The pages were redesigned as a key-management view
-  (search, rotation dates, activity), and their copy no longer matches the
-  7.4 table: the empty list reads `No matching keys. Add your first credential
-  below.`, the add section is `Add a credential`, and items have `Rotate` and
-  `Delete…` actions. 7.4 should be rewritten against the new pages.
+- **Vault and home copy.** The pages are a key-management view (search,
+  rotation dates, activity), and their copy doesn't match the 7.4 table: the
+  empty list reads `No matching keys. Add your first credential below.`, the
+  add section is `Add a credential`, and items have `Rotate` and `Delete…`
+  actions.
 - **States.** It answers S-EXPIRED only to a request in flight when the link
   ends, and has no S-CANCELLED or S-USED screens. Once a page is done it is
   S-GONE, which this spec allows.
@@ -1016,24 +1040,24 @@ and the spec, for whoever brings it into line:
   message page.
 - **Size limit.** The keychain adapter refuses an item whose `security -i`
   line would reach 4096 characters (5.4), before anything is written.
-- **`run`.** The reference implements 6.2. It writes no log or audit
-  line for a `run`, as it writes none for a `get`. `get` without `--field` on
-  a credential exits 1, where `run` without `--field` exits 2 as 6.2 says.
+- **`run`.** It writes no log or audit line for a `run`, as it writes none
+  for a `get`. `get` without `--field` on a credential exits 1, where `run`
+  without `--field` exits 2 as 6.2 says.
 - **Exit codes.** Refusals for a bad type or fields, a disabled type or
   field, and a bad name on `request` and `put` exit 2, as do `put`'s
   refusals for its flags, an existing name, a pending request and size.
-  Everything else that fails exits 1, including these refusals that section
-  6 puts at 2: an invalid or unparseable `--ttl` on `request` and `vault`, a
+  Apart from `run`, which follows 6.2, everything else that fails exits 1,
+  including these refusals that section 6 puts at 2: an invalid or unparseable `--ttl` on `request` and `vault`, a
   bad name on `get`, a `--note` over 200 characters, a missing name on
   `request`, and an empty `put --stdin`; and vault and transport failures
   that section 6 puts at 3. Usage errors also split: an unknown command and
-  bad `get`, `list`, `cancel`, `config` or `run` arguments print the usage and exit
-  2, while bad `request`, `vault` and `home` arguments print a one-line
-  error and exit 1.
+  bad `get`, `list`, `cancel` or `config` arguments print the usage and exit
+  2, bad `run` arguments print a one-line error and exit 2, and bad
+  `request`, `vault` and `home` arguments print a one-line error and exit 1.
 - **`config`.** It prints the config keys in effect, not the policy or the
   adapters section 6 asks for. The adapters are fixed (login keychain,
   `tailscale serve`); the policy is `policy.json` in the state directory.
-- **Tests.** The suites are white-box (10, intro).
+- **Tests.** The suites are mostly white-box (10, intro).
 
 ## 13. Open questions
 

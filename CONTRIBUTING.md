@@ -35,9 +35,11 @@ before writing anything public.
    - a conformance report in the shape of section 10.4;
    - the side effects of the vault or transport tool you found (history,
      sync, caches, prompts);
-   - for changes to the reference implementation, all four test suites passing:
-     `tests/keydrop-test`, `tests/keydrop-home-test`,
-     `tests/keydrop-management-test` and `tests/keydrop-review-test`.
+   - for changes to the reference implementation, all four core test suites
+     passing: `tests/keydrop-test`, `tests/keydrop-home-test`,
+     `tests/keydrop-management-test` and `tests/keydrop-review-test`; for
+     changes to `contrib/fill-login.mjs` or a doc that shows its command,
+     `tests/fill-login-test` as well.
 
 Small fixes (typos, broken links, clearer wording) can skip the issue.
 
@@ -75,8 +77,6 @@ What gets declined:
 A declined pull request can still change the spec. If an invariant is
 getting in the way of a real use case, open an issue about the invariant
 itself.
-
-Turnaround: TODO, to be set by the maintainer.
 
 ## Security reports
 
