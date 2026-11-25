@@ -110,11 +110,13 @@ In words:
    back, and compares. Only a match counts as stored.
 6. **Close.** keydrop answers the owner with the result, closes the route,
    confirms with the transport that it is gone, and exits.
-7. **Read back.** The requester runs `keydrop get <name>` and passes the value
-   to whatever needs it without printing it.
+7. **Read back.** The requester captures the value from `keydrop get <name>`
+   on stdout, or has `keydrop run <name> -- <cmd>` write it to a command's
+   stdin, and doesn't print it anywhere else.
 
 A request also ends on TTL, on too many bad requests, on cancel, and on any
-signal or crash. Every one of those paths closes the route.
+signal or crash. Each of those paths closes the route; for a process killed
+outright, the next reap closes it (I7).
 
 ### Optional surfaces
 
@@ -194,13 +196,14 @@ request confirms the route still points at this listener and is not exposed
 more widely than it was opened (for Tailscale, Funnel off). If it cannot
 confirm that, it answers a bare 404 and the page exits.
 
-**I10. Strikes only from the owner.** On any surface that persists a lockout,
-a bad request only counts as a strike when it carries the owner's proven
-identity and exactly one `Sec-Fetch-Site` header whose value is `same-origin`
-or `none`. A request with that header absent, empty or repeated gets a bare
-404 and no strike, so a non-browser client, or a page that sends no Fetch
-Metadata, cannot spend the owner's strikes. A stranger or a cross-site page
-cannot lock the owner out.
+**I10. Strikes only from the owner.** On any surface that persists a
+lockout, a bad request only counts as a strike when it carries the owner's
+proven identity and exactly one `Sec-Fetch-Site` header whose value is
+`same-origin` or `none`. A failure on a request with that header absent,
+empty or repeated is never a strike, so a non-browser client, or a page that
+sends no Fetch Metadata, cannot spend the owner's strikes. Such a request
+with the right token is still served. A stranger or a cross-site page cannot
+lock the owner out.
 
 **I11. No public, unauthenticated exposure.** The page is never reachable
 from the public internet without the transport authenticating the owner.
@@ -220,7 +223,7 @@ read. In addition:
 
 - the request body's size is checked against a fixed cap before any of it is
   read, and a larger body is refused unread;
-- the file's name and the part's own content type are never read, logged,
+- the file's name and the part's own content type are never used, logged,
   stored or rendered;
 - a file part with no bytes means no file was chosen (browsers, iOS Safari
   included, send one for an empty file input);
@@ -280,9 +283,9 @@ notice, and would be stored damaged. `file` is allowed only on `secret` and
 request (5.2) has no fields to mark, so its one input takes a typed value or
 a file.
 
-The reference implementation's schema JSON spells `id` as `name`, and accepts
-one `check`, `"totp"`, on a `secret` field, and `input` as above. Any other
-key in a field is refused.
+The reference implementation's schema JSON takes `id` or `name` (not both)
+and stores it as `name`, and accepts one `check`, `"totp"`, on a `secret`
+field, and `input` as above. Any other key in a field is refused.
 
 ### 5.2 `secret`
 
@@ -324,8 +327,8 @@ A vault adapter that has native login items (1Password, Bitwarden, KeePassXC)
 SHOULD map credential fields onto them. Every other adapter stores one value
 per item:
 
-- a `secret` is stored as the raw value, so items stored by earlier versions
-  and by other tools still read back;
+- a `secret` is stored as the raw value, so a plain item stored by another
+  tool or by hand reads back as a secret;
 - every other type is stored as a JSON envelope:
   `{"keydrop":1,"type":"credential","fields":{"username":"…","password":"…"}}`,
   with absent optional fields omitted.
@@ -336,14 +339,16 @@ state. The keychain adapter appends `.credential-v1` to the item's label and
 reads it back after every store.
 
 An adapter whose write channel has a size limit reports it as `max_bytes`
-(8.1) and refuses a larger item before calling the store, leaving any existing
-item untouched. The keychain adapter's limit is about 1.9 KB per item, encoded:
-`security -i` reads each command with `fgets` into a 4096-byte buffer, so a
-line holds at most 4095 characters and the rest would run as a second command.
-The value goes on the line as hex, and the reference refuses any command line
-of 4096 characters or more before calling `security`. Its `max_bytes` is
-exact: the largest encoded item whose command line stays under 4096
-characters for the longest allowed name.
+(8.1) and refuses a larger item before calling the store, leaving any
+existing item untouched. The keychain adapter's limit is about 1.9 KB per
+item, encoded: `security -i` reads each command with `fgets` into a
+4096-byte buffer, so a line holds at most 4095 characters and the rest would
+run as a second command. The value goes on the line as hex, and the
+reference refuses any command line of 4096 characters or more before calling
+`security`. Its `max_bytes` is the largest encoded item whose command line
+stays under 4096 characters for the longest allowed name with the typed
+label. The store checks the actual command line, so a shorter name or a
+plain secret can hold slightly more.
 
 ### 5.5 Policy
 
@@ -375,7 +380,7 @@ are part of the contract so that one skill can drive any implementation.
 | Command | Does |
 |---|---|
 | `request <name> [--type T] [--fields a,b] [--note TEXT] [--ttl D]` | opens a page and prints the link on stdout, then detaches |
-| `get <name> [--field F]` | prints one value on stdout; no trailing newline when stdout isn't a terminal |
+| `get <name> [--field F]` | prints one value on stdout, adding a newline only when stdout is a terminal; a value's own trailing newlines are kept |
 | `list` | prints names, types and times; never values |
 | `status` | prints pending requests and sessions |
 | `cancel <name>` | ends a pending request (`cancel vault` ends a vault session) |
@@ -452,7 +457,8 @@ this machine (section 1).
   replaces or fails to store, when it can't check the vault for the name,
   and when it refuses for origin. Its refusals before that point (arguments,
   name, policy, field values, size) and its refusals for a pending request
-  or an existing name without `--replace` write no log line.
+  or for an existing name that `put` made, given without `--replace`, write
+  no log line. The origin check runs before the `--replace` check.
 - Exit status as above: 2 for a refusal, including an existing name. The
   reference's exceptions are in section 12.
 
@@ -516,9 +522,10 @@ invariant.
 
 ## 7. UX contract
 
-The owner should not be able to tell which implementation, vault or transport
-is behind a link. Every implementation renders the same page structure, the
-same copy and the same states. `reference/page.html` shows each screen.
+The owner should not be able to tell which implementation, vault or
+transport is behind a link. Every implementation renders the same page
+structure, the same copy and the same states. `reference/page.html` shows
+each screen except S-TOO-LONG and S-TOO-BIG.
 
 ### 7.1 Page shell
 
@@ -595,7 +602,8 @@ How the states fit together:
 - **Bad requests.** S-REFUSED (except a wrong Host), S-BAD-FORM, S-TOO-BIG
   and a refused form token count toward I4's limit, under I10's rules on a
   surface that persists a lockout. Browser auto-fetches of `/favicon.ico`,
-  `/apple-touch-icon*.png` and `/robots.txt` get S-REFUSED and don't count.
+  `/apple-touch-icon*.png` and `/robots.txt` get S-REFUSED and are not
+  strikes.
 
 ### 7.3 Forms
 
@@ -693,19 +701,21 @@ These are OPTIONAL. When present, they use this copy.
 | end button (home) | `Stop this page` |
 | after end (vault) | `Closed. The link is dead now.` |
 | after stop (home) | `Stopped. It stays down until keydrop home --unlock is run on this machine.` |
-| exists | `{name} already exists. Use Replace on it instead.` (the reference's redesigned pages say `Rotate`) |
+| exists | `{name} already exists. Use Replace on it instead.` (the reference says `Rotate`) |
 | missing | `There's no {name}.` |
 | rate limited | `Too many changes in the last hour. Try again later.` |
 | vault unreadable | `Couldn't read the vault.` |
 | delete failed | `Couldn't delete {name}.` |
 | store failed | `Couldn't store {name}.` |
 
-Every POST on these pages carries a form token and is checked as in 7.3.
-Writes answer with a 303 to the page. A refused add or replace comes back to
-the same form, with the error naming the field and no value filled in. The
-existence check, the write and the metadata update for one write, delete
-included, happen under one lock, so two writers can't both find a name free.
-Delete always goes through the confirm screen.
+Every POST on these pages carries a form token and is checked as in 7.3. A
+successful write answers with a 303 to the page. An add or replace refused
+for a field value comes back to the same form, with the error naming the
+field and no value filled in; a refusal about the item itself (it exists,
+it's missing, the rate limit, a failed store) comes back to the list with
+the error. The existence check, the write and the metadata update for one
+write, delete included, happen under one lock, so two writers can't both
+find a name free. The page offers delete only through the confirm screen.
 
 ## 8. Vault adapters
 
@@ -854,12 +864,12 @@ never touches a real store or a real network.
 
 The reference implementation's suites (`tests/keydrop-test`,
 `tests/keydrop-home-test`, `tests/keydrop-management-test` and
-`tests/keydrop-review-test`) cover most of these checks today, but they are
-mostly white-box Python: they import `keydrop` and call its functions. The
-`run` checks (C-30 to C-33) also start the CLI in subprocesses. Turning the
-rest into a reusable suite means running them against a command and a port
-instead. Until then, they are the worked example for each check, listed in the
-last column.
+`tests/keydrop-review-test`) cover most of these checks. They are mostly
+white-box Python: they import `keydrop` and call its functions. The `run`
+checks (C-30 to C-33) also start the CLI in subprocesses. A reusable suite
+would run the checks against a command and a port instead (Q12); the
+reference suites are the worked example for each check, listed in the last
+column.
 
 ### 10.1 Test doubles
 
@@ -900,9 +910,9 @@ last column.
 | C-21 | TTL parses `s`, `m`, `h`, and refuses zero, over an hour, and junk | I2 | `test_units` |
 | C-22 | A disabled type or field is refused at `request` with exit 2 and no route opened | I12 | `test_spec_credential`, `test_field_policy_refuses_with_exit_2_before_transport`, `test_types_disabled_refuses_with_exit_2` |
 | C-23 | A credential stores and reads back every requested field, and `get` without `--field` refuses | 5.3 | `test_spec_credential`, `test_typed_local`, `test_cli_schema_and_get` |
-| C-24 | Vault page: every POST needs a form token, cross-site Fetch Metadata and foreign Origin are refused, GET changes nothing, delete confirms | 7.4 | `test_vault_local`, `test_csrf`, `test_fetch_metadata` |
+| C-24 | Vault page: every POST needs a form token, cross-site Fetch Metadata and foreign Origin are refused, GET changes no item, delete confirms | 7.4 | `test_vault_local`, `test_csrf`, `test_fetch_metadata` |
 | C-25 | Vault and home delete reach only the namespace | 8.1 | `test_vault_render_units`, `test_writes` |
-| C-26 | Home: a strike needs the owner's identity and exactly one `Sec-Fetch-Site` of `same-origin` or `none`; absent, empty or doubled gets a bare 404 and no strike; the lockout and rate limit persist across restarts | I10 | `test_strangers_cant_lock`, `test_fetch_metadata`, `test_lockout`, `test_rate_limit`, `test_peer_flood`, `test_flood` |
+| C-26 | Home: a strike needs the owner's identity and exactly one `Sec-Fetch-Site` of `same-origin` or `none`; a failure with it absent, empty or doubled is not a strike; the lockout and the hourly write limit persist across restarts | I10 | `test_strangers_cant_lock`, `test_fetch_metadata`, `test_lockout`, `test_rate_limit`, `test_peer_flood`, `test_flood` |
 | C-27 | Home: stop takes the route down and keeps it down until unlock, including mid start-up | I7 | `test_stop`, `test_stop_race`, `test_stop_guards`, `test_stop_flag_ends_loop` |
 | C-28 | A port the transport already routes is never reused for a new page: keydrop skips it, and refuses after a bounded number of tries, closing every listener it bound | T6 | `test_same_port_units` |
 | C-29 | A plain secret takes a text file in place of a typed value, and an `"input": "file"` field takes only a file: the body cap is checked unread (413), an empty file part is no file, both a value and a file is refused, a file is stored byte for byte and read back exactly, the item limit is checked after the file is read, a field not marked `file` takes no file, and no file name reaches a log, state file or page | I13, 5.1, 7.3 | `test_upload_units`, `test_upload_local`, `test_upload_home`, `keydrop-review-test` |
@@ -1001,8 +1011,8 @@ Requirements:
 
 Things to watch:
 
-- **What the proxy forwards when it isn't looking.** The reference found that
-  tailscaled under userspace networking forwards unclaimed ports to loopback.
+- **What the proxy forwards when it isn't looking.** tailscaled under
+  userspace networking forwards unclaimed ports to loopback.
   Every transport needs the same question asked: what reaches the listener
   when the route is missing?
 - **Header handling.** Find out whether the proxy strips client copies of its
@@ -1018,23 +1028,47 @@ The reference keeps working as it is. These are the differences between it
 and the spec, for whoever brings it into line:
 
 - **Item types.** The reference has typed items. `secret` and `credential`
-  follow 5.2 and 5.3, with `request --type`, `--fields` and `--schema`,
-  `get --field`, `list --long`, `policy.json` (5.5) and `items.json` (field
+  follow 5.2 and 5.3, with `request --type`, `--fields` and `--schema`, `get
+  --field`, `list --long`, `policy.json` (5.5) and `items.json` (field
   definitions and rotate-by dates, never values), plus the templates and
-  custom fields in section 6. Form inputs are named `f_<id>`,
-  not `<id>` as in 7.3. The vault's add and rotate forms carry the schema in
-  a hidden `schema` field that the server re-validates; the request page
-  carries none and refuses one. `select` is an extra field kind.
+  custom fields in section 6. Form inputs are named `f_<id>`, not `<id>` as
+  in 7.3. The vault's add and rotate forms carry the schema in a hidden
+  `schema` field that the server re-validates; the request page carries none
+  and refuses one.
 - **Partial adapter seam.** The pages and commands reach the keychain only
   through `STORE`, a `KeychainVault` with the 8.1 methods plus `fits()`;
-  `store` takes the encoded string, not `{type, fields}`. The Tailscale calls
+  `store` takes and `get` returns the encoded string, not `{type, fields}`,
+  and `list` returns a mapping from name to `{created, updated, type}`. The Tailscale calls
   (`ts()`, `serve_*`, `route_ours`) are still called directly, so a second
   transport would need the 9.1 split first.
-- **Vault and home copy.** The pages are a key-management view (search,
-  rotation dates, activity), and their copy doesn't match the 7.4 table: the
+- **Page shell and copy.** Every page, the request and message pages
+  included, uses the reference's own shell, and bare responses are
+  `text/plain`. The request form labels a plain secret `Secret value`, adds
+  a header line and intro text, and puts `Link ends` after the form.
+  Per-field size errors read `{Label} is too long.` or `Value is too long.`
+  The vault and home pages are a key-management view (search, rotation
+  dates, activity), and their copy doesn't match the 7.4 table: the
   empty list reads `No matching keys. Add your first credential below.`, the
   add section is `Add a credential`, and items have `Rotate` and `Delete…`
-  actions.
+  actions. The template menu always lists `Single secret`, even when policy
+  turns `secret` off; choosing it is refused.
+- **Forms.** One-shot forms also accept and ignore the shared `action`,
+  `name`, `note` and `rotate_by` fields. The vault server accepts a delete
+  confirm without checking that the confirm screen was shown; the form token
+  is the only gate.
+- **Strikes and limits.** On one-shot pages, failures that I10 doesn't
+  count as strikes still count toward the request cap. Home answers
+  cross-site and same-site Fetch Metadata with S-REFUSED before reading the
+  form, not S-STALE. Home's per-minute request limit is in memory and
+  resets on restart.
+- **Deadlines and teardown.** The read deadline bounds reading a request; a
+  store started before the link ends can finish after it. A teardown that
+  isn't confirmed keeps its record and is retried on every reap. `home
+  --stop` and a page's own teardown remove a route on their port by its
+  shape, without the ledger.
+- **Plain HTTP.** `request --http` and `vault --http` serve over `tailscale
+  serve --http` inside the tailnet, which T3 and 9.4 rule out. The
+  owner-identity check still applies. Home has no `--http`.
 - **States.** It answers S-EXPIRED only to a request in flight when the link
   ends, and has no S-CANCELLED or S-USED screens. Once a page is done it is
   S-GONE, which this spec allows.
@@ -1047,25 +1081,33 @@ and the spec, for whoever brings it into line:
   message page.
 - **Size limit.** The keychain adapter refuses an item whose `security -i`
   line would reach 4096 characters (5.4), before anything is written.
+  `max_bytes` is the worst case over names, and the limit a page shows is
+  the smaller of the field's maximum and `max_bytes`, before encoding and
+  the other fields, so a file at that limit can still be refused.
 - **`run`.** It writes no log or audit line for a `run`, as it writes none
   for a `get`. `get` without `--field` on a credential exits 1, where `run`
   without `--field` exits 2 as 6.2 says. A vault it can't read (no login
-  keychain found) exits 1, not 3, with one `keydrop: ` line, and a
-  `security` call that times out ends `run` with a Python traceback and
-  exit 1.
+  keychain found) exits 1, not 3, with one `keydrop: ` line
+  (`Couldn't find the login keychain.` or `Couldn't read the keychain.`). A
+  failed read of the item itself reports `no key named <name>`. A `security`
+  call that times out after the login keychain is found ends `run` with a
+  Python traceback and exit 1. An empty command string (`-- ""`) is not
+  refused at parsing; it exits 126.
 - **Exit codes.** Refusals for a bad type or fields, a disabled type or
   field, and a bad name on `request` and `put` exit 2, as do `put`'s
   refusals for its flags (including `--url` without `--username`), an
   existing name, a pending request and size. A field value the form would
   reject, such as an invalid `--url` website or an empty username, exits 1.
-  Apart from `run`, which follows 6.2, everything else that fails exits 1,
+  Apart from `run`, which follows 6.2 except as noted above, everything else that fails exits 1,
   including these refusals that section 6 puts at 2: an invalid or unparseable `--ttl` on `request` and `vault`, a
   bad name on `get`, a `--note` over 200 characters, a missing name on
   `request`, and an empty `put --stdin`; and vault and transport failures
   that section 6 puts at 3. Usage errors also split: an unknown command and
-  bad `get`, `list`, `cancel` or `config` arguments print the usage and exit
+  bad `get`, `list`, `status`, `cancel` or `config` arguments print the usage and exit
   2, bad `run` arguments print a one-line error and exit 2, and bad
   `request`, `vault` and `home` arguments print a one-line error and exit 1.
+- **`put` audit.** If writing the note fails after a verified store, `put`
+  ends with a Python traceback and writes no audit line.
 - **`config`.** It prints the config keys in effect, not the policy or the
   adapters section 6 asks for. The adapters are fixed (login keychain,
   `tailscale serve`); the policy is `policy.json` in the state directory.
@@ -1113,14 +1155,14 @@ applies.
   message, at the cost of more state.
 - **Q10. CLIs that only take values on argv or a file path.** If a popular
   vault has no stdin, file-descriptor or API route, the spec rules it out.
-  A temporary-file route was considered and dropped: a value on disk survives
-  a crash or SIGKILL. Bringing it back would mean a `"tempfile"`
+  Temporary files are excluded because a value on disk survives a crash or
+  SIGKILL. Allowing them would mean a `"tempfile"`
   `write_channel` in 8.1, temp files added to I5's list, and an adapter that
   unlinks in a `finally` and reaps strays on its next start. `/dev/fd/N`
   paths (a pipe passed as a file name) are already route 2 where the CLI
   accepts them.
-- **Q11. TTL bounds.** 15 minutes default and an hour maximum come from the
-  reference. Slow channels (email) may need longer.
+- **Q11. TTL bounds.** The reference uses 15 minutes by default and an hour
+  at most. Slow channels (email) may need longer.
 - **Q12. How is conformance proven for other languages?** Either the
   reference suites get a black-box mode (run a command, talk HTTP to a port),
   or each implementation ports the checks and publishes a report per 10.4.

@@ -14,14 +14,14 @@
 // origin needs that origin stored as the credential's website.
 //
 // The credential arrives only on stdin, never in argv or the environment,
-// and this script never prints it or its length; its output is status lines.
-// The page it fills receives the values, as any login form does, and the
-// profile keeps whatever the site stores, such as session cookies.
+// and this script never prints it or its length. stdout gets status lines,
+// or the usage for --help; stderr gets usage and setup failures. The page it
+// fills receives the values, as any login form does, and the profile keeps
+// whatever the site stores, such as session cookies.
 //
 // Start it by its absolute path in a checkout you reviewed and left at the
-// reviewed commit (README, "Filling a login form with fill-login.mjs"), never
-// by a relative path: keydrop run starts the command in the caller's current
-// directory.
+// reviewed commit (README, "Install"), never by a relative path: keydrop run
+// starts the command in the caller's current directory.
 //
 // It runs headed by default (--headless turns that off), because the person
 // usually has a second factor to enter. After submitting it waits SETTLE_MS,
@@ -29,15 +29,16 @@
 // URL differs from the one it had once --url loaded, and neither the first
 // password input nor the first one-time-code input on it is visible. That is
 // a heuristic, reported as "signed in" with exit 0; it doesn't prove the site
-// accepted the login.
+// accepted the login. An error during the waits is reported as "browser
+// closed".
 //
 // Playwright isn't bundled. Where it is looked for, and why NODE_PATH should
 // be unset or absolute, is in the README's "Playwright" paragraph; the lookup
-// is anchored to this file and node's module paths, never process.cwd().
-// Before loading it, the filler refuses a checkout that tracks a
-// node_modules entry or a package.json Node would read for this file: either
-// could supply a `playwright` that runs inside this process, holding the
-// credential, from a commit the filler review didn't show.
+// bases are this file and node's global folders, and the current directory
+// is searched only when it is one of the directories Node walks or a
+// relative NODE_PATH entry names it. Before loading it, trackedModuleSource()
+// checks the index of the nearest git checkout above this file and refuses
+// tracked node_modules entries and npm files (details at the function).
 
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -72,8 +73,9 @@ const DEFAULT_TIMEOUT_S = 300;    // long enough for a person to find their phon
 const STDIN_MAX = 64 * 1024;
 
 // Exit codes: 0 looked signed in, 1 didn't (or a signal), 2 usage or input,
-// 3 setup: the checkout tracks module files, Playwright missing or failing to
-// load, the profile directory can't be made, or the browser won't start.
+// 3 setup: git can't list the checkout's tracked files, the checkout tracks
+// module or npm files, Playwright missing or failing to load, the profile
+// directory can't be made, or the browser won't start.
 const EXIT = { ok: 0, failed: 1, usage: 2, setup: 3 };
 
 function status(line) {
@@ -166,11 +168,19 @@ async function readCredential() {
   return cred;
 }
 
-// Why this checkout can't be trusted to supply Playwright, or null. Node
-// resolves `playwright` from node_modules directories above this file, and
-// from a package.json above it that names itself playwright (self-reference).
-// Untracked ones are the person's own install; a tracked one arrived in a
-// commit. Not in a git checkout at all, nothing is tracked.
+// Files npm or Node reads from a directory: a package.json can name itself
+// playwright (self-reference), and npm reads the other three when someone
+// runs `npm install` there.
+const NPM_FILES = ["package.json", "package-lock.json", "npm-shrinkwrap.json", ".npmrc"];
+
+// Why this checkout can't be trusted to supply Playwright, or null. Checks the
+// index of the nearest git checkout above this file: a tracked path with a
+// node_modules component anywhere, or a tracked NPM_FILES entry in this
+// file's directory or any directory up to the checkout's top. Paths compare
+// case-folded, because a case-insensitive filesystem (the macOS default)
+// serves Node_Modules or Package.json to the same lookups. Untracked files
+// are allowed. Outside a git checkout it returns null; when git can't list
+// the index it refuses.
 function trackedModuleSource() {
   const here = path.dirname(fileURLToPath(import.meta.url));
   let top = null;
@@ -187,25 +197,29 @@ function trackedModuleSource() {
   } catch {
     return "couldn't list the checkout's tracked files with git";
   }
-  const manifests = new Set();
+  const watched = new Set();
   for (let d = here; ; d = path.dirname(d)) {
-    manifests.add(path.relative(top, path.join(d, "package.json")).split(path.sep).join("/"));
+    for (const name of NPM_FILES) {
+      watched.add(path.relative(top, path.join(d, name)).split(path.sep).join("/").toLowerCase());
+    }
     if (d === top) break;
   }
-  const tracked = listing.split("\0").filter(Boolean);
+  const tracked = listing.split("\0").filter(Boolean).map((f) => f.toLowerCase());
   if (tracked.some((f) => f.split("/").includes("node_modules"))) {
     return "the checkout tracks a node_modules entry";
   }
-  if (tracked.some((f) => manifests.has(f))) {
-    return "the checkout tracks a package.json above contrib/fill-login.mjs";
+  if (tracked.some((f) => watched.has(f))) {
+    return "the checkout tracks an npm file (package.json, package-lock.json, npm-shrinkwrap.json"
+      + " or .npmrc) in contrib/ or above it";
   }
   return null;
 }
 
 async function loadPlaywright() {
   const prefix = path.dirname(path.dirname(process.execPath));
-  // createRequire(base).resolve walks up from base, then NODE_PATH. None of
-  // these bases is process.cwd(), so the caller's project is never loaded.
+  // createRequire(base).resolve checks package self-reference, walks up from
+  // base, then node's global folders including NODE_PATH. None of these bases
+  // is process.cwd().
   const bases = [
     import.meta.url,
     path.join(prefix, "lib", "node_modules", "noop.js"),        // unix global installs

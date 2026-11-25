@@ -15,9 +15,10 @@ What's asserted:
 3. The ordinary case fills, submits and reports "signed in".
 4. Started from a directory that has its own node_modules/playwright, the
    filler doesn't import it (the fake marks a file on import).
-5. In a git checkout that tracks a node_modules entry or a package.json above
-   the filler, it exits 3 before importing anything; an untracked
-   node_modules/playwright there is still used.
+5. In a git checkout that tracks a node_modules entry anywhere, or a
+   package.json, package-lock.json, npm-shrinkwrap.json or .npmrc in contrib/
+   or at the top, in any letter case, it exits 3 before importing anything;
+   an untracked node_modules/playwright there is still used.
 6. Every filler command shown in the docs starts it by an absolute path.
 
 In every case neither value appears in the filler's stdout or stderr.
@@ -213,10 +214,12 @@ def fake_playwright(pkg_dir, marker, name="playwright", entry="index.js", extra=
 
 
 def test_tracked_module_files_are_refused():
-    # A checkout whose history carries a node_modules entry or a package.json
-    # above the filler could hand it a `playwright` the filler review never
-    # showed. The filler refuses before importing anything; an untracked
-    # install (the person's own npm install) is still used.
+    # A tracked node_modules entry or package.json could hand the filler a
+    # `playwright`, and a tracked npm file steers what `npm install` fetches.
+    # The filler refuses before importing anything, matching names in any
+    # case (the fixture repos sit on the same filesystem as the checkout, so
+    # on a case-insensitive one Node loads Node_Modules as node_modules). An
+    # untracked install (the person's own npm install) is still used.
     git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "NODE_PATH"}
     git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 
@@ -258,17 +261,39 @@ def test_tracked_module_files_are_refused():
             return [where]
         return plant
 
+    def renamed(where, to):
+        def plant(repo, marker):
+            d = os.path.join(repo, *where.split("/"))
+            fake_playwright(d, marker, entry="pw.js", extra={"exports": "./pw.js"})
+            os.rename(os.path.join(d, "package.json"), os.path.join(d, to + ".tmp"))
+            os.rename(os.path.join(d, to + ".tmp"), os.path.join(d, to))
+            return [os.path.normpath(os.path.join(where, to))]
+        return plant
+
+    def npm_file(rel):
+        def plant(repo, marker):
+            path = os.path.join(repo, *rel.split("/"))
+            with open(path, "w") as f:
+                f.write("{}\n" if rel.lower().endswith(".json") else "registry=https://registry.example.invalid/\n")
+            return [rel]
+        return plant
+
+    modules = "the checkout tracks a node_modules entry"
+    npm = ("the checkout tracks an npm file (package.json, package-lock.json, npm-shrinkwrap.json"
+           " or .npmrc) in contrib/ or above it")
     refusals = [
-        ("contrib-node-modules", vendored("contrib/node_modules/playwright"),
-         "the checkout tracks a node_modules entry"),
-        ("root-node-modules", vendored("node_modules/playwright"),
-         "the checkout tracks a node_modules entry"),
-        ("unrelated-node-modules", vendored("tests/node_modules/left-pad"),
-         "the checkout tracks a node_modules entry"),
-        ("root-package-json", self_reference("."),
-         "the checkout tracks a package.json above contrib/fill-login.mjs"),
-        ("contrib-package-json", self_reference("contrib"),
-         "the checkout tracks a package.json above contrib/fill-login.mjs"),
+        ("contrib-node-modules", vendored("contrib/node_modules/playwright"), modules),
+        ("root-node-modules", vendored("node_modules/playwright"), modules),
+        ("unrelated-node-modules", vendored("tests/node_modules/left-pad"), modules),
+        ("root-mixed-case-node-modules", vendored("Node_Modules/playwright"), modules),
+        ("contrib-upper-case-node-modules", vendored("contrib/NODE_MODULES/playwright"), modules),
+        ("root-package-json", self_reference("."), npm),
+        ("contrib-package-json", self_reference("contrib"), npm),
+        ("root-mixed-case-package-json", renamed(".", "Package.json"), npm),
+        ("root-npmrc", npm_file(".npmrc"), npm),
+        ("contrib-upper-case-npmrc", npm_file("contrib/.NPMRC"), npm),
+        ("root-package-lock", npm_file("package-lock.json"), npm),
+        ("root-shrinkwrap", npm_file("npm-shrinkwrap.json"), npm),
     ]
     for label, plant, message in refusals:
         code, out, err, loaded, leaked = checkout(label, plant, track=True)

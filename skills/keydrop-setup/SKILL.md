@@ -105,16 +105,15 @@ and why. Get a yes before building anything.
 implementation:
 
 1. Clone the repo, for example to `~/src/keydrop`.
-2. Install with the README's steps, into `~/.local/bin/keydrop`: fetch, show
-   the user the `git log -p` review (or the whole file on a first install),
-   and install only the commit they read, never the working tree. Check that
-   `~/.local/bin` is on PATH. If you will use `contrib/fill-login.mjs`, it
-   runs from the checkout and receives the credential: in the same review,
-   show them `git log -p HEAD.."$sha" -- contrib package.json` (the filler
-   and the files Node reads when loading Playwright for it), and after
-   moving the checkout to that commit run the README's two Install checks
-   (HEAD is exactly `$sha`; no local changes in `contrib` or
-   `package.json`). If either fails, stop and tell the user.
+2. Install with the README's steps, into `~/.local/bin/keydrop`: fetch,
+   show the user the `git diff HEAD "$sha"` review (the whole tree, against
+   git's empty tree, on a first install), and install only the commit they
+   read, never the working tree. Check that `~/.local/bin` is on PATH. Then
+   run the README's `merge --ff-only` and its `test` line (HEAD is exactly
+   `$sha` and `git status --porcelain` prints nothing). If either fails,
+   stop and tell the user; `contrib/fill-login.mjs` runs from the checkout
+   and receives the credential, so don't use it until both pass. Install
+   Playwright for it only after that, with the README's command.
 3. Write `~/.config/keydrop/config.json` with at least
    `{"owner_login": "<the login the user confirmed>"}`. `config.example.json`
    lists every key.

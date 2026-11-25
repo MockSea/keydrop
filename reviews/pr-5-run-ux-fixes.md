@@ -494,3 +494,140 @@ Tests on this round, each at umask 022 and 077 (load average about 7.5); no reru
 - `tests/fill-login-test`: `all passed`, exit 0, both umasks, browser cases skipped. With
   `NODE_PATH` pointed at a local Playwright install: `all passed`, exit 0, including "fills,
   submits and reports signed in", the six tracked-module cases and the new drift self-tests.
+
+## Fix round 1125f: case-folded module check, npm files, cold re-read
+
+Base c5c676a. Inputs: the security recheck (one High, one Medium) and Sol's cold re-read of
+1125e (29 items). Each Sol claim was checked against the code before any doc changed.
+
+### Security High: the tracked-module check was case-sensitive
+
+The filler compared tracked paths against `node_modules/` byte for byte. The Mac's
+filesystem is case-insensitive (the checkout has `core.ignorecase=true`), so Node loads a
+tracked `Node_Modules/playwright` as `node_modules/playwright`. On c5c676a a tracked
+`Node_Modules/playwright` in a fixture checkout was loaded: its marker file was written and the
+filler reported "couldn't start the browser: fake playwright". Fixed: `trackedModuleSource()`
+lowercases every tracked path and every watched name before comparing, so any letter case
+of `node_modules` and of the npm files below is refused with exit 3 and no load.
+
+New fixtures in `tests/fill-login-test`, each expecting exit 3 and the matching message:
+top-level `Node_Modules/playwright`, `contrib/NODE_MODULES/playwright`, and a tracked
+`Package.json` (self-reference package) at the top level. Break-it: the new test file run
+against the c5c676a filler exits 1 with 9 FAILs (the two mixed-case module cases, the
+mixed-case `Package.json`, the changed npm-file message on the existing package.json cases,
+and the new npm-file cases below). On the new filler it passes.
+
+### Security Medium: `npm install` reads files no review covered
+
+`npm install` in the checkout reads a project `.npmrc` (registry, scripts, hooks) and a
+`package-lock.json` can pin where a tarball comes from. The documented review covered only
+some paths. Fixed in two parts:
+
+- The README "Install" review is now the whole tree diff, `git diff HEAD "$sha"` (the empty
+  tree `4b825dc642cb6eb9a060e54bf8d69288fbee4904` on a first install), so every file at
+  `$sha`, npm files included, is in front of the reviewer. The checkout is then moved with
+  `merge --ff-only` and checked to be exactly `$sha` with a clean status. The keydrop install
+  line stays ahead of those checks and independent of them, because
+  `tests/keydrop-home-test` `test_install_line` runs it against a checkout with an unpushed
+  commit and a dirty edit and expects it to install `$sha`.
+- The filler refuses, case-folded with exit 3, a tracked `package.json`,
+  `package-lock.json`, `npm-shrinkwrap.json` or `.npmrc` in `contrib/` or any directory
+  above it up to the top of the checkout. Fixtures: top-level `.npmrc`, `contrib/.NPMRC`,
+  top-level `package-lock.json` and `npm-shrinkwrap.json`, plus the package.json cases.
+  `package-lock.json` and `npm-shrinkwrap.json` weren't in the brief's list; npm reads both,
+  so they're in.
+
+Install wording: Playwright is installed in the checkout after both checks pass, with
+`npm install --prefix . playwright`. `--prefix .` stops npm walking up to an ancestor that
+has its own `package.json` or `node_modules`. The checkout stays the recommended place
+because the filler finds it there with no `NODE_PATH`; installing elsewhere means a
+`NODE_PATH` the agent's environment also has to carry, and a wrong one fails as "not
+installed" rather than loading something else. README notes that npm still reads the
+user's `~/.npmrc`, which no review here covers.
+
+### Cold re-read (sol-review-1125e.md)
+
+1. Install review misses snapshot differences: fixed with the tree diff above.
+2. The checkout checks verify less than stated: fixed. README says what `status --porcelain`
+   covers (ignored files don't show), that a failed check leaves the installed keydrop at
+   `$sha` but the checkout elsewhere, and that the filler's own check reads only the index.
+3. Shutdown and strike rules incomplete: fixed. README lists the failed store and the 50
+   request cap, `status` includes ended requests whose teardown is retried, the vault's end
+   conditions (TTL, Done, five bad requests, 400 requests), and the threat model names every
+   failure that counts and what an uncounted one is answered with.
+4. `$(...)` drops trailing newlines: fixed in README `get`.
+5. `--length 0`, stdin normalization and the picker limit: fixed. README says 0 means the
+   default, that a piped plain secret is also trimmed of surrounding whitespace, and that a
+   file at the shown limit can still be refused. `--length 0` taking the default is the code's
+   behaviour, left as is.
+6. `put` audit and exits: fixed. The origin refusal is audited with or without `--replace`
+   (it is checked first); a keychain-lookup error or timeout is audited; a missing login
+   keychain at that check exits 1 unaudited; the exit 2 and exit 1 lists name size, piped
+   input over 8192 bytes, and field limits.
+7. "A refused request exits 2": fixed, tied to policy and schema refusals, with a bad TTL, a
+   pending name and a missing owner login at exit 1.
+8. `run` diagnostics: fixed in part. The traceback applies once the login keychain is found
+   (a timeout finding it is the one-line message), and the one-line rule now excepts that
+   traceback. Not changed: the claim that an empty executable string raises an uncaught
+   `ValueError`. `keydrop run name -- ""` gets `PermissionError` from `Popen` and exits 126,
+   which README already says.
+9. Form detection and submission: fixed. README "What it does" gives the selector order, the
+   waits, the two-step flow and the submit click or Enter.
+10. Output and setup exceptions: fixed in README "What it reports" and the filler header:
+    `--help` on stdout, the stderr lines that add usage, install text or Playwright's first
+    line, "browser closed" for any error after filling, and the full exit 2 and 3 lists,
+    git listing failure included.
+11. Lookup and test claims: fixed. Package self-reference is in the lookup order; the cwd test
+    and the probe are described as what they check (resolution, no browser launch).
+12. Stop, deadlines and route ownership: fixed. `--stop` succeeds only with no route on the
+    home port; the Stop button answers before teardown; a failed teardown is retried; the
+    deadline bounds reading and a running store can finish; outside the sweep a page's own
+    teardown and `home --stop` remove a route by shape without the ledger.
+13. Link possession equated with device compromise: fixed. The bullet is a compromised device
+    signed in as the owner; the link alone also needs the owner's tailnet login or a local
+    process.
+14. Read-back wording: fixed in SPEC flow step 7 and the `get` table row.
+15. Crash cleanup and deadlines: fixed. A killed process's route is closed by the next reap;
+    §12 has the deadline and teardown differences.
+16. Strike eligibility vs admission: fixed. I10 and C-26 say such a failure is not a strike and
+    a right-token request is still served; auto-fetches "are not strikes"; §12 notes the
+    request cap and home's S-REFUSED answer to cross-site Fetch Metadata.
+17. Plain-HTTP exception: fixed, new §12 bullet.
+18. Format details: fixed for `id` or `name`, the stray "`select` is an extra field kind", and
+    "used" for the filename. Not changed: 5.4's "reads it back after every store". The reference does
+    read the label back and classifies it as typed or plain; saying how it classifies is
+    precision an implementer of another adapter doesn't need.
+19. `max_bytes`: fixed in 5.4 and §12.
+20. `Single secret` always offered: fixed, §12.
+21. `put` origin and audit: fixed in 6.1 (origin before `--replace`) and §12 (note-write
+    failure, `run` "except as noted above", `status` in the usage list).
+22. `run` exceptions: fixed in §12 (both keychain messages, `no key named`, the traceback only
+    after discovery, `-- ""` exits 126). Not changed: `--field` before the name. The command table
+    shows the name first, and accepting another order as well refuses nothing the spec
+    allows, so it isn't a difference a caller can trip on.
+23. Page and state differences: fixed. §8 says which screens `reference/page.html` omits;
+    §12 has the page shell and copy bullet and the ignored shared form fields.
+24. Vault writes and delete: fixed in 7.4 (where each refusal returns, delete offered only via
+    confirm), C-24 ("no item"), and §12 (the server doesn't check the confirm was shown).
+25. Persistence and adapter: fixed in C-26 (the hourly write limit persists), §12 (`get` and
+    `list` shapes, home's per-minute limit resets on restart).
+26. History framing: fixed. The raw-storage, `Rotate`, suites, userspace-forwarding,
+    temporary-file and TTL passages state the current facts.
+27. Filler header too absolute: fixed with the header rewrite (output streams, the waits'
+    errors, lookup bases, git listing failure in the exit comment).
+28. "Fixed" summaries in 1125e overstate: not edited in place, since that section is a dated
+    record (item 29). Corrections, current as of this round: the checkout checks have the
+    scope in items 1 and 2 above; README's exit 3 list and the source comment now include git
+    listing failure; the `run` timeout distinction is item 8; the `put` ordering is item 6;
+    the Playwright resolution test confirms a package resolves, not that a browser starts.
+29. Review log as history: left as is. This file is a dated record of each round by design.
+
+Tests on this round, each at umask 022 and 077:
+
+- `tests/keydrop-test`: `all passed`, exit 0, both umasks.
+- `tests/keydrop-home-test`: `all passed (0 failed)`, exit 0, both umasks.
+- `tests/keydrop-management-test`: `Ran 52 tests`, `OK`, exit 0, both umasks.
+- `tests/keydrop-review-test`: `Ran 40 tests`, `OK`, exit 0, both umasks.
+- `tests/fill-login-test`: `all passed`, exit 0, both umasks, browser cases skipped
+  (Playwright isn't installed where the filler looks). The new tracked-file fixtures don't
+  need a browser and ran.
