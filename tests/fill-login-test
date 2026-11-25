@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fill-login-test — contrib/fill-login.mjs refuses before it types.
+"""fill-login-test: contrib/fill-login.mjs refuses before it types.
 
 What's asserted:
 
@@ -15,10 +15,14 @@ What's asserted:
 3. The ordinary case fills, submits and reports "signed in".
 4. Started from a directory that has its own node_modules/playwright, the
    filler doesn't import it (the fake marks a file on import).
+5. In a git checkout that tracks a node_modules entry or a package.json above
+   the filler, it exits 3 before importing anything; an untracked
+   node_modules/playwright there is still used.
+6. Every filler command shown in the docs starts it by an absolute path.
 
 In every case neither value appears in the filler's stdout or stderr.
 
-Part 1 and 4 need only `node`. Part 2 and 3 need Playwright with Chromium where
+Part 1, 4 and 5 need only `node` (and 5 needs `git`); 6 needs neither. Part 2 and 3 need Playwright with Chromium where
 the filler can find it (next to the repo, NODE_PATH or node's global
 modules; never the current directory) and are skipped otherwise. Nothing touches a keychain:
 the credential is piped in directly, as `keydrop run` would.
@@ -196,17 +200,98 @@ def test_cwd_playwright_is_not_loaded():
           f"doesn't import node_modules/playwright from the current directory (exit {proc.returncode})")
 
 
+def fake_playwright(pkg_dir, marker, name="playwright", entry="index.js", extra=None):
+    """A package that marks a file when imported, and whose chromium refuses
+    to launch."""
+    os.makedirs(pkg_dir, exist_ok=True)
+    with open(os.path.join(pkg_dir, "package.json"), "w") as f:
+        json.dump({"name": name, "version": "0.0.0", "main": entry, **(extra or {})}, f)
+    with open(os.path.join(pkg_dir, entry), "w") as f:
+        f.write(f"require('fs').writeFileSync({json.dumps(marker)}, 'loaded');\n"
+                "module.exports = { chromium: { launchPersistentContext() {"
+                " throw new Error('fake playwright'); } } };\n")
+
+
+def test_tracked_module_files_are_refused():
+    # A checkout whose history carries a node_modules entry or a package.json
+    # above the filler could hand it a `playwright` the filler review never
+    # showed. The filler refuses before importing anything; an untracked
+    # install (the person's own npm install) is still used.
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "NODE_PATH"}
+    git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+    def git(repo, *args):
+        subprocess.run(["git", "-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                        "-c", "commit.gpgsign=false", *args],
+                       check=True, capture_output=True, env=git_env)
+
+    def checkout(label, plant, track):
+        repo = os.path.join(BASE, f"repo-{label}")
+        os.makedirs(os.path.join(repo, "contrib"))
+        shutil.copyfile(FILLER, os.path.join(repo, "contrib", "fill-login.mjs"))
+        git(repo, "init", "-q")
+        marker = os.path.join(BASE, f"marker-{label}")
+        planted = plant(repo, marker)
+        git(repo, "add", "contrib/fill-login.mjs", *(["-f", *planted] if track else []))
+        git(repo, "commit", "-q", "-m", "fixture")
+        env = {k: v for k, v in os.environ.items() if k != "NODE_PATH"}
+        proc = subprocess.run(
+            ["node", os.path.join(repo, "contrib", "fill-login.mjs"), "--profile",
+             os.path.join(BASE, f"profile-{label}"), "--headless", "--timeout", "5",
+             "--url", "https://127.0.0.1:9/login"],
+            input=json.dumps(cred("https://127.0.0.1:9/")).encode(),
+            capture_output=True, timeout=60, cwd=BASE, env=env)
+        out, err = proc.stdout.decode(), proc.stderr.decode()
+        leaked = any(v in out + err for v in (PASSWORD, USER))
+        return proc.returncode, out, err, os.path.exists(marker), leaked
+
+    def vendored(where):
+        def plant(repo, marker):
+            fake_playwright(os.path.join(repo, *where.split("/")), marker)
+            return [where]
+        return plant
+
+    def self_reference(where):
+        def plant(repo, marker):
+            fake_playwright(os.path.join(repo, *where.split("/")), marker, entry="pw.js",
+                            extra={"exports": "./pw.js"})
+            return [where]
+        return plant
+
+    refusals = [
+        ("contrib-node-modules", vendored("contrib/node_modules/playwright"),
+         "the checkout tracks a node_modules entry"),
+        ("root-node-modules", vendored("node_modules/playwright"),
+         "the checkout tracks a node_modules entry"),
+        ("unrelated-node-modules", vendored("tests/node_modules/left-pad"),
+         "the checkout tracks a node_modules entry"),
+        ("root-package-json", self_reference("."),
+         "the checkout tracks a package.json above contrib/fill-login.mjs"),
+        ("contrib-package-json", self_reference("contrib"),
+         "the checkout tracks a package.json above contrib/fill-login.mjs"),
+    ]
+    for label, plant, message in refusals:
+        code, out, err, loaded, leaked = checkout(label, plant, track=True)
+        check(code == 3 and out == "" and not loaded and not leaked
+              and err == f"fill-login: {message}; not loading Playwright from it\n",
+              f"refuses a checkout with tracked {label} before importing it (exit {code})")
+    code, out, err, loaded, leaked = checkout("untracked", vendored("contrib/node_modules/playwright"), track=False)
+    check(code == 3 and loaded and "tracks" not in err and not leaked
+          and err == "fill-login: couldn't start the browser: fake playwright\n",
+          f"uses an untracked node_modules/playwright in the checkout (exit {code})")
+
+
 def filler_paths(text):
-    """Every fill-login.mjs path in a command example: on a logical line (a
-    trailing backslash joins the next line) where `node` is a word followed by
-    whitespace, each later token naming fill-login.mjs, whatever flags or
-    comment markers come between."""
-    logical = re.sub(r"\\[ \t]*\n", " ", text)
+    """Every fill-login.mjs token on a logical line that mentions `keydrop run`
+    or has `node` as a word (`/opt/homebrew/bin/node` and `"node"` count),
+    wherever on the line the token is. A trailing backslash before LF or CRLF
+    joins the next line. Quotes, backticks and brackets around each token are
+    stripped, and trailing punctuation; a leading `./` is kept."""
+    logical = re.sub(r"\\[ \t]*\r?\n", " ", text)
     paths = []
     for line in logical.splitlines():
-        m = re.search(r"(?:^|[\s`(])node\s", line)
-        if m:
-            paths += [p.strip("`'\"") for p in re.findall(r"\S*fill-login\.mjs\S*", line[m.end():])]
+        if "keydrop run" in line or re.search(r"(?<![\w.-])node(?![\w.-])", line):
+            paths += [p.lstrip("`'\"([").rstrip("`'\"()[],;:.") for p in re.findall(r"\S*fill-login\.mjs\S*", line)]
     return paths
 
 
@@ -220,16 +305,26 @@ def test_docs_start_the_filler_by_absolute_path():
     for shape in ("node contrib/fill-login.mjs --url x",
                   "node --no-warnings contrib/fill-login.mjs --url x",
                   "keydrop run x -- node \\\n  contrib/fill-login.mjs --url x",
-                  "//   keydrop run x -- \\\n//     node --no-warnings \\\n//       ./contrib/fill-login.mjs"):
+                  "//   keydrop run x -- \\\n//     node --no-warnings \\\n//       ./contrib/fill-login.mjs",
+                  "keydrop run x -- /opt/homebrew/bin/node contrib/fill-login.mjs --url x",
+                  "keydrop run x --field url -- ./contrib/fill-login.mjs --url x",
+                  "keydrop run x -- \"node\" contrib/fill-login.mjs --url x",
+                  "keydrop run x -- node \\\r\n  contrib/fill-login.mjs --url x",
+                  "keydrop run x -- node fill-login.mjs --url x"):
         check(relative(shape), f"the drift check catches {shape!r}")
-    check(not relative("node ~/src/keydrop/contrib/fill-login.mjs --profile p"),
-          "the drift check accepts a ~/ path")
+    for shape in ("node ~/src/keydrop/contrib/fill-login.mjs --profile p",
+                  "keydrop run x -- /opt/homebrew/bin/node /src/keydrop/contrib/fill-login.mjs",
+                  "keydrop run x -- ~/src/keydrop/contrib/fill-login.mjs --url x",
+                  "keydrop run x -- \"node\" \"/src/keydrop/contrib/fill-login.mjs\"",
+                  "keydrop run x -- \\\r\n  node ~/src/keydrop/contrib/fill-login.mjs",
+                  "contrib/fill-login.mjs needs Node and Playwright."):
+        check(not relative(shape), f"the drift check accepts {shape!r}")
 
     root = os.path.dirname(HERE)
     must_show = {"README.md", os.path.join("skills", "keydrop-setup", "SKILL.md"),
                  os.path.join("contrib", "fill-login.mjs")}
     for rel in sorted(must_show | {"SPEC.md", "CONTRIBUTING.md"}):
-        with open(os.path.join(root, rel)) as f:
+        with open(os.path.join(root, rel), newline="") as f:
             text = f.read()
         if rel in must_show:
             check(filler_paths(text), f"{rel} shows the filler command")
@@ -306,6 +401,7 @@ def main():
     try:
         test_refusals_without_a_browser()
         test_cwd_playwright_is_not_loaded()
+        test_tracked_module_files_are_refused()
         if playwright_available():
             test_in_the_browser(f"http://127.0.0.1:{server.server_address[1]}")
         else:

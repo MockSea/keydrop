@@ -388,3 +388,109 @@ unchanged from 872242a.
   `NODE_PATH` pointed at a local Playwright install: `all passed`, exit 0, including "fills,
   submits and reports signed in" and the four new drift-check self-tests.
 - `tests/keydrop-home-test`: 022 `all passed (0 failed)`, exit 0; 077 the same.
+
+## Fix round 1125e: Playwright from the checkout's history, drift shapes, cold re-read
+
+Base 0e9b15a on `card/key-7`. Inputs: a security recheck (one Medium, one Low) and a cold re-read
+of the docs (12 items). Each claim was checked against the code before anything changed.
+
+**Medium: the filler could load Playwright from a commit the filler review didn't show: fixed in
+code.** `createRequire(import.meta.url).resolve("playwright")` walks up from `contrib/`, so a
+tracked `contrib/node_modules/playwright/`, a top-level `node_modules/`, or a tracked
+`package.json` named `playwright` with `exports` (self-reference) would run in the process
+holding the credential. Before loading Playwright, `trackedModuleSource()` finds the nearest
+`.git` above the filler, runs `git ls-files -z` there with `GIT_*` variables removed, and
+refuses with exit 3 if any tracked path has a `node_modules` component or is a `package.json`
+in a directory from `contrib/` up to the checkout root. It refuses too if git can't list the
+files. Outside a git checkout nothing is tracked and the check passes. Untracked installs (the
+README's `npm install playwright` in the checkout) are still used. The documented review is now
+`git log -p HEAD.."$sha" -- contrib package.json`, and README Install says why. New test
+`test_tracked_module_files_are_refused` builds fixture repos offline: tracked
+`contrib/node_modules/playwright`, `node_modules/playwright`, `tests/node_modules/left-pad`,
+root `package.json` and `contrib/package.json` each exit 3 with a fixed message and the fake's
+import marker absent; an untracked `contrib/node_modules/playwright` is imported (marker
+present, `couldn't start the browser: fake playwright`, exit 3).
+
+**Low: drift test missed shapes: fixed.** `filler_paths()` now takes every `fill-login.mjs`
+token on a logical line that contains `keydrop run` or has `node` as a word (so
+`/opt/homebrew/bin/node` and `"node"` count), and joins backslash continuations before LF or
+CRLF. Self-tests catch `/opt/homebrew/bin/node contrib/...`, `./contrib/fill-login.mjs` run
+directly, `"node" contrib/...`, a CRLF continuation and a bare `node fill-login.mjs`; they
+accept absolute and `~/` forms of each and a prose mention without `node` or `keydrop run`.
+Each of the first four shapes, appended to a copy of README.md, makes the suite exit 1 naming
+the relative path. The filler header line that said "a relative contrib/fill-login.mjs" next to
+`keydrop run` was reworded so the wider scan doesn't flag prose.
+
+Cold re-read (`sol-review-1125d.md`):
+
+1. **Filler run copy can differ from the reviewed one: fixed.** README Install now requires,
+   after the merge, `test "$(git rev-parse HEAD)" = "$sha"` and an empty
+   `git status --porcelain -- contrib package.json`, and says what each catches (a checkout
+   already past `$sha`, a local edit). The filler section and skill step 2 link to it. Kept in
+   the docs, not the filler: the filler can't know `$sha`, and refusing on a dirty `contrib/`
+   would stop the test suite while someone edits the filler.
+2. **Request guidance can lead to the wrong value: fixed.** Confirmed in code: the page store
+   writes, then reads back and checks the type marker, then writes metadata, with no rollback.
+   README and skill step 4 now require the owner to confirm "Stored" before a fresh value is
+   used, say `list` can't tell which submission an entry holds, and say a failed store may
+   already have replaced the old value.
+3. **Filler stderr contract narrower than documented: fixed.** Code: a failed Playwright import
+   and a profile directory that can't be created now fail with a `fill-login: ` line and exit 3
+   instead of a Node diagnostic. README says failures start `fill-login: `, that usage and
+   install guidance add lines, lists every exit 3 cause, and lists `--help` as usage on stdout,
+   exit 0. The source's exit-code comment lists the same causes.
+4. **Heuristic described more precisely than implemented: fixed.** README and header now say
+   the URL compared is the one after `--url` loaded (before a two-step form's second page) and
+   that only the first password input and the first one-time-code input are checked. The
+   heading is now "Filling a login form with fill-login.mjs" and the opening says it fills and
+   submits; the advice to check the session stays. References in README, skill and header
+   updated.
+5. **What the example passes vs what the filler needs: fixed.** README says the example passes
+   both for a conventional form, the filler needs `url` plus either field, what it does with
+   only a username, only a password, or both when no username input is recognised, and that
+   detection is a fixed selector list.
+6. **The two `example-site` walkthroughs conflict: fixed.** The `put --generate` example now
+   passes `--url https://example.com`, so it already has what the filler needs. The filler
+   section says so, and says how to add a website to an existing item (`--replace` for
+   `put`-made items, the vault page for others).
+7. **`run` exit table omits vault-read failures: fixed.** Confirmed: `vault_keychain()` raises
+   exit 1 ("Couldn't find the login keychain."), and `keychain_get` has no handler for
+   `subprocess.TimeoutExpired`, so a hung `security` gives a traceback, exit 1. SPEC 6.2's
+   table gains "the vault couldn't be read: 3"; section 12 records the reference's 1 and the
+   traceback; README's `run` list states both. The help rule in SPEC and README now says `-h`
+   or `--help` as an argument of its own before `--`, and a field id after `--field`. The
+   traceback itself is left as is (a `keydrop` change, outside this docs round).
+8. **`put` audit and exit codes overstated: fixed.** Confirmed: argument, policy, field and
+   size refusals happen before the lock, and the pending and already-exists refusals in
+   `put_check` don't audit. SPEC 6.1 and README list the audited events (stored, replaced,
+   failed, keychain check failed, refused for origin) and the unaudited refusals. Section 12
+   now lists `--url` without `--username` as exit 2 and an invalid website or empty username
+   as exit 1; README says the same.
+9. **Skill env-var fallback runs the consumer after `get` fails: fixed.** The examples are now
+   `key="$(keydrop get ...)" && VAR="$key" some-command`. For an implementation without `run`
+   and a consumer that reads stdin, the skill shows a checked assignment piped through
+   `printf`, a shell builtin, so the value stays out of argv.
+10. **Test docs: fixed.** README says the browser cases run whenever a Playwright package
+    resolves and are skipped only when none does, that a missing Chromium then fails them, and
+    calls the path check a scan of command examples in the five named files. README and
+    CONTRIBUTING say a skipped browser run covers a doc change and a filler code change needs
+    them run.
+11. **Playwright lookup duplicated and implies too much isolation: fixed.** The header now
+    points to the README's "Playwright" paragraph instead of repeating the order. That
+    paragraph says the lookup is anchored to the filler's file and Node's module paths, that
+    directories above the checkout are searched, and that the current directory is searched
+    only when it is one of them or through a relative `NODE_PATH`.
+12. **Unrestricted-`run` warning repeated and inconsistent: fixed.** README (in the `put`
+    section) and SPEC 6.1 each state the condition once: no other way to change keydrop's
+    state or write to the vault, including through a permitted command, its arguments or its
+    configuration. README's `run` section and SPEC 6.2 refer back to it.
+
+Tests on this round, each at umask 022 and 077 (load average about 7.5); no rerun was needed.
+
+- `tests/keydrop-test`: `all passed`, exit 0, both umasks.
+- `tests/keydrop-home-test`: `all passed (0 failed)`, exit 0, both umasks.
+- `tests/keydrop-management-test`: `Ran 52 tests`, `OK`, exit 0, both umasks.
+- `tests/keydrop-review-test`: `Ran 40 tests`, `OK`, exit 0, both umasks.
+- `tests/fill-login-test`: `all passed`, exit 0, both umasks, browser cases skipped. With
+  `NODE_PATH` pointed at a local Playwright install: `all passed`, exit 0, including "fills,
+  submits and reports signed in", the six tracked-module cases and the new drift self-tests.

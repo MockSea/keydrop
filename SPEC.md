@@ -439,18 +439,22 @@ this machine (section 1).
   item's rotate-by date. `put` holds one lock (a `flock` in the state
   directory, which the pages also take around their writes) from these
   checks to its metadata write, so a page store can't land between the
-  origin check and the store. This guarantee holds only if the agent's
-  unprompted permissions are limited to `keydrop put` and `keydrop get`: the
-  origin is an unauthenticated field in a 0600 file owned by the same user,
-  so an agent with write access to the state directory, or a free shell
-  (`security add-generic-password -U`), can get around it. An unrestricted
-  `keydrop run` grant is a free shell: `run` launches any local command. A
-  harness that relies on this restriction MUST also restrict what `run` can
-  launch.
-- Every `put` (stored, replaced, refused for origin, failed) is a line in
-  `home-audit.log` as well as the request log, in the same
-  time/name/event shape and never with a value.
-- Exit status as above: 2 for a refusal, including an existing name.
+  origin check and the store. The origin is an unauthenticated field in a
+  0600 file owned by the same user, so this guarantee holds only while the
+  agent has no other way to modify keydrop's state or write to the vault:
+  not through write access to the state directory, not through a shell or
+  the vault's own tool (`security add-generic-password -U`), and not through
+  any command it may start, or that command's arguments or configuration. A
+  harness that relies on it MUST make sure of that. An unrestricted `run`
+  grant (6.2) is such a way, since `run` launches any local command.
+- `put` writes a line to `home-audit.log` as well as the request log, in
+  the same time/name/event shape and never with a value, when it stores,
+  replaces or fails to store, when it can't check the vault for the name,
+  and when it refuses for origin. Its refusals before that point (arguments,
+  name, policy, field values, size) and its refusals for a pending request
+  or an existing name without `--replace` write no log line.
+- Exit status as above: 2 for a refusal, including an existing name. The
+  reference's exceptions are in section 12.
 
 ### 6.2 `run`, a value to a command without printing it
 
@@ -458,8 +462,9 @@ this machine (section 1).
 stdin, so a requester can pass a value on without it appearing in its own
 output. Like `get` and `put` it opens no page and trusts whoever can already
 run commands as the owner on this machine (section 1). It launches any
-command it is given, so granting it unrestricted is granting a shell (see
-6.1). I14 is its invariant.
+command it is given, so granting it unrestricted is granting a shell, which
+breaks the condition 6.1's `--replace` guarantee depends on. I14 is its
+invariant.
 
 - **Arguments.** The first `--` ends keydrop's arguments; everything after
   it is the command and its arguments, passed as an argv list with no shell.
@@ -498,10 +503,12 @@ command it is given, so granting it unrestricted is granting a shell (see
   | the child was ended by signal N | 128 + N |
   | the item doesn't exist, or a field isn't held or is unknown | 1 |
   | a refused request: bad or missing arguments, no `--field` on a typed item | 2 |
+  | the vault couldn't be read | 3 |
   | the command wasn't found | 127 |
   | the command was found but couldn't be started | 126 |
 
-  `run -h` or `--help` before the `--` prints the usage and exits 0. A
+  `-h` or `--help` as an argument of its own before the `--` prints the
+  usage and exits 0; as the value of a `--field` it is a field id. A
   refused argument gets one error line, not the usage. Because the child's
   codes overlap keydrop's, a caller that needs to tell them apart reads
   stderr: keydrop's own failures are one line starting `keydrop: `. That is
@@ -1042,10 +1049,15 @@ and the spec, for whoever brings it into line:
   line would reach 4096 characters (5.4), before anything is written.
 - **`run`.** It writes no log or audit line for a `run`, as it writes none
   for a `get`. `get` without `--field` on a credential exits 1, where `run`
-  without `--field` exits 2 as 6.2 says.
+  without `--field` exits 2 as 6.2 says. A vault it can't read (no login
+  keychain found) exits 1, not 3, with one `keydrop: ` line, and a
+  `security` call that times out ends `run` with a Python traceback and
+  exit 1.
 - **Exit codes.** Refusals for a bad type or fields, a disabled type or
   field, and a bad name on `request` and `put` exit 2, as do `put`'s
-  refusals for its flags, an existing name, a pending request and size.
+  refusals for its flags (including `--url` without `--username`), an
+  existing name, a pending request and size. A field value the form would
+  reject, such as an invalid `--url` website or an empty username, exits 1.
   Apart from `run`, which follows 6.2, everything else that fails exits 1,
   including these refusals that section 6 puts at 2: an invalid or unparseable `--ttl` on `request` and `vault`, a
   bad name on `get`, a `--note` over 200 characters, a missing name on

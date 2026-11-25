@@ -39,7 +39,9 @@ before writing anything public.
      passing: `tests/keydrop-test`, `tests/keydrop-home-test`,
      `tests/keydrop-management-test` and `tests/keydrop-review-test`; for
      changes to `contrib/fill-login.mjs` or a doc that shows its command,
-     `tests/fill-login-test` as well.
+     `tests/fill-login-test` as well. For a doc change its browser cases may
+     be skipped; for a change to the filler's code, run it with Playwright
+     and Chromium installed so they run, and say so in the pull request.
 
 Small fixes (typos, broken links, clearer wording) can skip the issue.
 

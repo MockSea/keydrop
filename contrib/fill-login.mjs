@@ -18,30 +18,32 @@
 // The page it fills receives the values, as any login form does, and the
 // profile keeps whatever the site stores, such as session cookies.
 //
-// Start it by its absolute path in a checkout you reviewed (README, "Signing
-// a browser in with fill-login.mjs"), never a relative contrib/fill-login.mjs:
-// keydrop run starts the command in the caller's current directory.
+// Start it by its absolute path in a checkout you reviewed and left at the
+// reviewed commit (README, "Filling a login form with fill-login.mjs"), never
+// by a relative path: keydrop run starts the command in the caller's current
+// directory.
 //
 // It runs headed by default (--headless turns that off), because the person
 // usually has a second factor to enter. After submitting it waits SETTLE_MS,
-// then up to --timeout seconds for the page to leave the login flow: a URL
-// other than the form's, and no password or one-time-code input visible. That
-// is a heuristic, reported as "signed in" with exit 0; it doesn't prove the
-// site accepted the login.
+// then up to --timeout seconds for the page to look done with the login: its
+// URL differs from the one it had once --url loaded, and neither the first
+// password input nor the first one-time-code input on it is visible. That is
+// a heuristic, reported as "signed in" with exit 0; it doesn't prove the site
+// accepted the login.
 //
-// Playwright isn't bundled. `playwright`, then `playwright-core`, is resolved
-// from this file's directory upward, then node's global folders (NODE_PATH,
-// ~/.node_modules, ~/.node_libraries, <prefix>/lib/node), then
-// <prefix>/lib/node_modules, <prefix> being derived from process.execPath.
-// The current directory is never added: this process holds the credential,
-// so it mustn't import whatever project it happens to be started from. A
-// relative NODE_PATH entry still resolves against it; the README says to
-// leave NODE_PATH unset or absolute.
+// Playwright isn't bundled. Where it is looked for, and why NODE_PATH should
+// be unset or absolute, is in the README's "Playwright" paragraph; the lookup
+// is anchored to this file and node's module paths, never process.cwd().
+// Before loading it, the filler refuses a checkout that tracks a
+// node_modules entry or a package.json Node would read for this file: either
+// could supply a `playwright` that runs inside this process, holding the
+// credential, from a commit the filler review didn't show.
 
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const USAGE = `usage: keydrop run <name> --field username --field password --field url -- \\
   node /absolute/path/to/keydrop/contrib/fill-login.mjs --profile <dir> --url <login url>
@@ -69,7 +71,9 @@ const POLL_MS = 500;
 const DEFAULT_TIMEOUT_S = 300;    // long enough for a person to find their phone
 const STDIN_MAX = 64 * 1024;
 
-// Exit codes: 0 left the login flow, 1 didn't, 2 usage or input, 3 no Playwright.
+// Exit codes: 0 looked signed in, 1 didn't (or a signal), 2 usage or input,
+// 3 setup: the checkout tracks module files, Playwright missing or failing to
+// load, the profile directory can't be made, or the browser won't start.
 const EXIT = { ok: 0, failed: 1, usage: 2, setup: 3 };
 
 function status(line) {
@@ -162,6 +166,42 @@ async function readCredential() {
   return cred;
 }
 
+// Why this checkout can't be trusted to supply Playwright, or null. Node
+// resolves `playwright` from node_modules directories above this file, and
+// from a package.json above it that names itself playwright (self-reference).
+// Untracked ones are the person's own install; a tracked one arrived in a
+// commit. Not in a git checkout at all, nothing is tracked.
+function trackedModuleSource() {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  let top = null;
+  for (let d = here; ; d = path.dirname(d)) {
+    if (existsSync(path.join(d, ".git"))) { top = d; break; }
+    if (path.dirname(d) === d) return null;
+  }
+  // GIT_DIR and friends would point git at another repository.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+  let listing;
+  try {
+    listing = execFileSync("git", ["-C", top, "ls-files", "-z"],
+      { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 256 * 1024 * 1024 });
+  } catch {
+    return "couldn't list the checkout's tracked files with git";
+  }
+  const manifests = new Set();
+  for (let d = here; ; d = path.dirname(d)) {
+    manifests.add(path.relative(top, path.join(d, "package.json")).split(path.sep).join("/"));
+    if (d === top) break;
+  }
+  const tracked = listing.split("\0").filter(Boolean);
+  if (tracked.some((f) => f.split("/").includes("node_modules"))) {
+    return "the checkout tracks a node_modules entry";
+  }
+  if (tracked.some((f) => manifests.has(f))) {
+    return "the checkout tracks a package.json above contrib/fill-login.mjs";
+  }
+  return null;
+}
+
 async function loadPlaywright() {
   const prefix = path.dirname(path.dirname(process.execPath));
   // createRequire(base).resolve walks up from base, then NODE_PATH. None of
@@ -175,7 +215,10 @@ async function loadPlaywright() {
     for (const base of bases) {
       let resolved;
       try { resolved = createRequire(base).resolve(name); } catch { continue; }
-      const mod = await import(pathToFileURL(resolved).href);
+      let mod;
+      try { mod = await import(pathToFileURL(resolved).href); } catch {
+        fail("Playwright was found but failed to load", EXIT.setup);
+      }
       const chromium = mod.chromium ?? mod.default?.chromium;
       if (chromium) return chromium;
     }
@@ -260,13 +303,19 @@ async function main() {
   // The credential knows its site: refuse to type it into a different one.
   const stored = loginOrigin(cred.url, "the credential's url", opts.httpLocal);
   if (stored !== opts.origin) fail("--url is not the credential's site", EXIT.usage);
+  const untrusted = trackedModuleSource();
+  if (untrusted) fail(`${untrusted}; not loading Playwright from it`, EXIT.setup);
   const chromium = await loadPlaywright();
   if (!chromium) {
     fail("Playwright isn't installed. Install it in the keydrop checkout, e.g.\n"
       + "  npm install playwright && npx playwright install chromium\n"
       + "or globally, or point NODE_PATH at an install. The current directory isn't searched.", EXIT.setup);
   }
-  mkdirSync(opts.profile, { recursive: true, mode: 0o700 });   // it will hold session cookies
+  try {
+    mkdirSync(opts.profile, { recursive: true, mode: 0o700 });   // it will hold session cookies
+  } catch {
+    fail("couldn't create the --profile directory", EXIT.setup);
+  }
 
   let context;
   try {

@@ -108,9 +108,13 @@ implementation:
 2. Install with the README's steps, into `~/.local/bin/keydrop`: fetch, show
    the user the `git log -p` review (or the whole file on a first install),
    and install only the commit they read, never the working tree. Check that
-   `~/.local/bin` is on PATH. If you will use `contrib/fill-login.mjs`, show
-   them its changes in the same review before moving the checkout to that
-   commit: it runs from the checkout and receives the credential.
+   `~/.local/bin` is on PATH. If you will use `contrib/fill-login.mjs`, it
+   runs from the checkout and receives the credential: in the same review,
+   show them `git log -p HEAD.."$sha" -- contrib package.json` (the filler
+   and the files Node reads when loading Playwright for it), and after
+   moving the checkout to that commit run the README's two Install checks
+   (HEAD is exactly `$sha`; no local changes in `contrib` or
+   `package.json`). If either fails, stop and tell the user.
 3. Write `~/.config/keydrop/config.json` with at least
    `{"owner_login": "<the login the user confirmed>"}`. `config.example.json`
    lists every key.
@@ -216,9 +220,11 @@ When a task needs a secret you don't have:
    immediately, so poll gently or ask the user to tell you when it's done. The
    link expires after 15 minutes by default (`--ttl`, an hour at most). A name
    leaving `status` means the request ended, not that anything was stored: it
-   also ends on expiry, cancel or bad requests. When you need the value just
-   submitted, ask the user whether the page said "Stored", and if the name
-   isn't in `keydrop list`, ask again rather than carrying on.
+   also ends on expiry, cancel or bad requests. Before using a value just
+   submitted, ask the user whether the page said "Stored", and carry on only
+   when they say yes. `keydrop list` can't confirm it: an entry stored
+   earlier under the same name still shows there, and nothing says which
+   submission it holds. If they didn't see "Stored", send a new request.
 5. Consume the value without printing it. If the implementation has `run`
    (spec 6.2; `keydrop --help` lists it) and the consumer can read the value
    from stdin, use `run`: keydrop puts the value on the command's stdin, never
@@ -236,13 +242,21 @@ When a task needs a secret you don't have:
    the absolute path of the keydrop checkout the user told you about
    (`~/src/keydrop` is the README's example), never a relative `contrib/...`,
    and if you don't know where the checkout is, ask; never work it out from
-   the current directory. The README's "Signing a browser in with
-   fill-login.mjs" covers the rest: the credential it needs, what its
-   `signed in` does and doesn't prove, and where it finds Playwright. When the
-   consumer needs the value in an environment variable instead, use `get`:
+   the current directory. Run it only after the Install checks in step 2 of
+   "Get an implementation in place" passed. The README's "Filling a login
+   form with fill-login.mjs" covers the rest: the credential it needs, what
+   its `signed in` does and doesn't prove, and where it finds Playwright.
+   When the consumer needs the value in an environment variable instead, use
+   `get`, and start the consumer only if `get` succeeded:
 
-       OPENAI_API_KEY="$(keydrop get openai-api-key)" some-command
-       PASS="$(keydrop get staging-admin --field password)" some-command
+       key="$(keydrop get openai-api-key)" && OPENAI_API_KEY="$key" some-command
+       pass="$(keydrop get staging-admin --field password)" && PASS="$pass" some-command
+
+   If the implementation has no `run` and the consumer reads the value only
+   from stdin, feed it the same way, from a checked assignment through
+   `printf`, a shell builtin, so the value is never in a process's argv:
+
+       key="$(keydrop get openai-api-key)" && printf %s "$key" | some-command-that-reads-stdin
 
    Don't `echo` it, don't `cat` a file containing it, and don't put it in a
    file in the repo. If a command would print it, pick a different command;
