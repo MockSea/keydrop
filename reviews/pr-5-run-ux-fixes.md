@@ -884,3 +884,104 @@ Tests on this round, each at umask 022 and 077 (load average about 15 during the
 - `tests/fill-login-test`: `all passed`, exit 0, both umasks, browser cases skipped
   (Playwright isn't installed where the filler looks). The four new fixtures need no browser
   and ran.
+
+## Fix round 1125i: escape bytes in the review diff, Sol cold read of fa2f9bc
+
+Base fa2f9bc on card/key-7. Input: one Medium from the security re-review of fa2f9bc, and
+Sol's cold read of the fa2f9bc docs (items cited by number from that read).
+
+### Medium: the review diff passed terminal escape bytes through raw
+
+Fixed in the docs and in the filler.
+
+- Every review command now ends `| LC_ALL=C cat -v | less`: the README upgrade command, its
+  empty-tree form and SKILL step 2. One sentence in each says why: `cat -v` prints control and
+  non-ASCII bytes as `^[` and `M-` sequences, so an escape code can't hide a line, whatever
+  `LESS` is set to.
+- The filler refuses its own source, exit 3, if it holds any byte other than printable ASCII
+  (0x20 to 0x7e) and newline: `this file holds a byte other than printable ASCII and newline;
+  not running from it`. The filler has no tabs, so none are allowed. This also refuses a CR
+  and a bidi override (U+202E). Like the byte check, it can't stop a payload placed above it;
+  the `cat -v` in the review command is what covers that.
+- CP932 and CRLF rewrites are now refused by this check, since it runs first; the `ident`
+  fixture still reaches the index comparison.
+
+Repro, a commit adding `/* ESC[8m */ evil(); /* ESC[0m */`:
+
+- raw `git diff --text --no-textconv --no-ext-diff --no-renames HEAD~1 HEAD`: the bytes `033 [ 8
+  m` pass through (seen with `od -c`), exit 0.
+- piped through `LC_ALL=C cat -v`: `+/* ^[[8m */ evil(); /* ^[[0m */`, exit 0.
+
+Filler repro, dummy credential `{"username":"u@example.com","password":"dummy-pw",...}`, a
+checkout whose committed filler has that concealed line after `readCredential()` writing a
+marker:
+
+- fa2f9bc filler: `fill-login: Playwright isn't installed where this script looks. ...`, exit
+  3, marker written (the payload ran).
+- this round: `fill-login: this file holds a byte other than printable ASCII and newline; not
+  running from it`, exit 3, no marker.
+
+### Sol items
+
+- **8, fixed (doc command).** `test -z "$(git status --porcelain)"` passed when `git status`
+  failed with nothing on stdout. Repro with `git -C /nonexistent`: old form exit 0. The test
+  line is now `s=$(git -C ~/src/keydrop status --porcelain) && test -z "$s"`; same repro, exit
+  128. The README now says the line fails unless `git status` succeeds and prints nothing, and
+  that git compares files after its own conversions, so it can call clean a file whose bytes
+  differ; the filler checks its own bytes without conversions. SKILL step 2 matches.
+- **13 and 30, fixed.** README and SKILL now say the review diff shows changes committed
+  between its two commits, and the byte check catches disk against index for the filler, if
+  the filler reaches it.
+- **37, fixed.** The exit-code comment says 1 covers SIGINT, SIGTERM or SIGHUP after the
+  browser starts, and a signal that kills the filler shows as 128 plus its number from
+  `keydrop run`. README item 17 (`stopped`) says the same.
+- **39, fixed in code.** The filler now refuses, exit 3, when no `.git` is above it after Node
+  resolves symlinks: `this file isn't inside a git checkout; not running from it`. Nothing
+  documented running it standalone. A tracked symlink to a copy outside the checkout is
+  refused the same way. The comment at `main()` and the function comment now say the checks
+  can't tell whether the checkout is the reviewed commit. Repro: a loose copy of the filler,
+  fa2f9bc: Playwright-missing message, exit 3 (the checks were skipped); this round: the new
+  message, exit 3. `test_cwd_playwright_is_not_loaded` now puts its copy in a git checkout
+  and asserts it wasn't refused on checkout grounds, so it still tests module resolution.
+- **1, fixed.** README says the diff says nothing about local edits or a commit HEAD moved to
+  without the review.
+- **4, fixed.** README says the filler refuses a checkout that tracks a `.gitattributes`
+  anywhere, not only one the diff adds.
+- **9, 10, fixed.** Ignored files show nowhere "whoever wrote them"; on a failed check the
+  installed `keydrop` is "whatever the `install` line wrote".
+- **14, fixed.** "The filler's path checks skip untracked and ignored files."
+- **21, 22, fixed.** The `.gitattributes` refusal stops a tracked rule; `.git/info/attributes`
+  and git config aren't checked. "An unstaged edit to the filler counts as a difference."
+- **25, 31, fixed.** README's Playwright paragraph says npm reads tracked npm files before the
+  filler runs any check, and names `package.json` and `package-lock.json` instead of
+  `package*.json`, matching `.gitignore`.
+- **27, fixed.** The Tests section lists the new refusals.
+- **28, fixed.** SKILL step 2 tells the agent to give the user the command with the resolved
+  SHA written out.
+- **32, fixed.** SKILL says the filler doesn't recheck HEAD or `git status`.
+- **36, 38, fixed.** Header and function comment rewritten to claim only what the code checks.
+- **15, 34, not fixed, non-blocking.** "Never prints it" is about the filler's own output; the
+  browser-start line is already named, and output from pinned Playwright is out of scope.
+- **20, 24, not fixed, non-blocking.** Repetition between Install and "Reviewing and starting
+  it" is kept so each section reads alone.
+
+Break-it: the new `tests/fill-login-test` against the fa2f9bc filler exits 1, FAILED 7. The
+three content fixtures (ESC, CR, U+202E), the tracked symlink and the loose copy fail on
+outcome (each ran past the check). The CP932 and CRLF fixtures fail on message only: fa2f9bc
+refused them through the index comparison.
+
+Tests on this round, each at umask 022 and 077, load average 19 to 29 throughout:
+
+- `tests/keydrop-management-test`: `OK`, exit 0, both umasks.
+- `tests/keydrop-review-test`: `OK`, exit 0, both umasks.
+- `tests/fill-login-test`: `all passed`, exit 0, both umasks, browser cases skipped
+  (Playwright isn't installed where the filler looks). The new fixtures need no browser and
+  ran.
+- `tests/keydrop-test`: exit 1 in all four runs (batch and alone, both umasks), `TimeoutError:
+  timed out` in `http.client` on the first localhost request after `log: store-failed`; one
+  run also failed the ps-watcher positive control, which only fails when sampling is too
+  slow. The fa2f9bc tree, run alone at load 20, fails the same way at the same point.
+  `keydrop` and this test are unchanged this round.
+- `tests/keydrop-home-test`: exit 1 in all four runs: `nonnumeric port: 'None'` (home didn't
+  register within the test's 10 s), `KeyError: 'Web'` and `TimeoutError: timed out`. This
+  suite is unchanged and doesn't run the filler. Both suites need a rerun on a quiet host.

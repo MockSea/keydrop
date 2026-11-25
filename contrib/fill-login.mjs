@@ -36,14 +36,16 @@
 // be unset or absolute, is in the README's "Playwright" paragraph and at
 // loadPlaywright(). The current directory is searched only when it is one of
 // the directories Node walks or a relative NODE_PATH entry names it. Before
-// reading stdin, checkoutProblem() checks the nearest git checkout above this
-// file: this file's bytes must equal its index blob, and it refuses
-// non-ASCII paths, a tracked .gitattributes, tracked node_modules entries and
-// npm files (details at the function).
+// reading stdin, checkoutProblem() refuses this file if it holds a byte other
+// than printable ASCII or newline, or isn't inside a git checkout. In the
+// nearest checkout above it, this file's bytes must equal its index blob, and
+// it refuses non-ASCII paths, a tracked .gitattributes, tracked node_modules
+// entries and npm files (details at the function). None of this compares the
+// checkout with the commit that was reviewed.
 
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -73,11 +75,14 @@ const POLL_MS = 500;
 const DEFAULT_TIMEOUT_S = 300;    // long enough for a person to find their phone
 const STDIN_MAX = 64 * 1024;
 
-// Exit codes: 0 looked signed in, 1 didn't (or a signal), 2 usage or input,
-// 3 setup: git can't list the checkout's tracked files, this file differs
-// from its index blob or isn't tracked, the checkout tracks a non-ASCII path,
-// a .gitattributes, or module or npm files, Playwright missing or failing to load, the profile
-// directory can't be made, or the browser won't start.
+// Exit codes: 0 looked signed in; 1 didn't, or SIGINT, SIGTERM or SIGHUP
+// arrived after the browser started (any other signal that kills it shows as
+// 128 plus its number from keydrop run); 2 usage or input; 3 setup: this file
+// holds a control or non-ASCII byte or isn't in a git checkout, git can't list
+// the checkout's tracked files, this file differs from its index blob or isn't
+// tracked, the checkout tracks a non-ASCII path, a .gitattributes, or
+// node_modules or npm files, Playwright missing or failing to load, the
+// profile directory can't be made, or the browser won't start.
 const EXIT = { ok: 0, failed: 1, usage: 2, setup: 3 };
 
 function status(line) {
@@ -175,8 +180,13 @@ async function readCredential() {
 // runs `npm install` there.
 const NPM_FILES = ["package.json", "package-lock.json", "npm-shrinkwrap.json", ".npmrc"];
 
-// Why this checkout can't be trusted to run this file or supply Playwright,
-// or null. Looks at the nearest git checkout above this file and refuses:
+// A reason to refuse this file or its checkout, or null. It refuses:
+// - this file holding any byte other than printable ASCII and newline. A
+//   control byte such as ESC can hide a line from a person reading the diff
+//   in a terminal (the README's review command pipes through cat -v for that);
+// - this file not being inside a git checkout (no .git above it, after Node
+//   resolves symlinks), since none of the checks below could run.
+// In the nearest git checkout above this file it refuses:
 // - any tracked path with a non-ASCII character, because a case-insensitive
 //   filesystem (the macOS default) folds some non-ASCII letters to ASCII
 //   ones: it serves a tracked node_module\u017f (long s) as node_modules;
@@ -191,17 +201,23 @@ const NPM_FILES = ["package.json", "package-lock.json", "npm-shrinkwrap.json", "
 // - a tracked NPM_FILES entry in this file's directory or any directory up
 //   to the checkout's top.
 // The last three compare ASCII-lowercased, for Node_Modules or Package.json.
-// Untracked files are allowed. Outside a git checkout it returns null; when
-// git can't list the index it refuses. This runs inside the file it checks,
-// so it can't catch a changed copy whose new code runs before it: the review
-// diff is what catches that (README, "Install").
+// Untracked files are allowed, and when git can't list the index it refuses.
+// It doesn't know which commit was reviewed, so a checkout whose index holds
+// unreviewed but consistent content passes. It runs inside the file it
+// checks, so it can't catch a changed copy whose new code runs before it: the
+// review diff is what catches a committed change (README, "Install").
 function checkoutProblem() {
   const self = fileURLToPath(import.meta.url);
+  let source;
+  try { source = readFileSync(self); } catch { return "couldn't read this file"; }
+  if (source.some((b) => b !== 0x0a && (b < 0x20 || b > 0x7e))) {
+    return "this file holds a byte other than printable ASCII and newline";
+  }
   const here = path.dirname(self);
   let top = null;
   for (let d = here; ; d = path.dirname(d)) {
     if (existsSync(path.join(d, ".git"))) { top = d; break; }
-    if (path.dirname(d) === d) return null;
+    if (path.dirname(d) === d) return "this file isn't inside a git checkout";
   }
   // GIT_DIR and friends would point git at another repository.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
@@ -348,7 +364,8 @@ async function fill(page, opts, cred) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  // Before the credential is read: the checkout has to be what was reviewed.
+  // Before the credential is read. These checks can't tell whether the
+  // checkout is the commit that was reviewed; README, "Install" covers that.
   const untrusted = checkoutProblem();
   if (untrusted) fail(`${untrusted}; not running from it`, EXIT.setup);
   const cred = await readCredential();

@@ -15,12 +15,15 @@ What's asserted:
 3. The ordinary case fills, submits and reports "signed in".
 4. Started from a directory that has its own node_modules/playwright, the
    filler doesn't import it (the fake marks a file on import).
-5. In a git checkout that tracks a node_modules entry anywhere, or a
+5. A filler whose own file holds a byte other than printable ASCII and
+   newline (an ESC that conceals a line, a CR, a bidi override), or that sits
+   outside any git checkout (a copy, or a tracked symlink to one), exits 3
+   before reading stdin. In a git checkout that tracks a node_modules entry anywhere, or a
    package.json, package-lock.json, npm-shrinkwrap.json or .npmrc in contrib/
    or at the top, in any ASCII letter case, or any tracked path with a
    non-ASCII character, or a .gitattributes, it exits 3 before reading
    stdin; so it does when a .gitattributes rule (working-tree-encoding,
-   eol, ident) makes the filler on disk differ from its index blob. An
+   eol, ident) rewrites the filler on disk. An
    untracked node_modules/playwright there is still used.
 6. Every filler command shown in the docs starts it by an absolute path.
 
@@ -173,14 +176,29 @@ def test_refusals_without_a_browser():
           "the stdin hint names --field url")
 
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "NODE_PATH"}
+GIT_ENV.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+
+def git(repo, *args):
+    subprocess.run(["git", "-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                    "-c", "commit.gpgsign=false", *args],
+                   check=True, capture_output=True, env=GIT_ENV)
+
+
 def test_cwd_playwright_is_not_loaded():
-    # A copy of the filler with no node_modules above it, started from a
-    # project whose node_modules/playwright marks a file when imported. Only
-    # the global prefix (and NODE_PATH, unset here) may still supply one.
-    contrib = os.path.join(BASE, "isolated", "contrib")
+    # A copy of the filler in its own git checkout with no node_modules above
+    # it, started from a project whose node_modules/playwright marks a file
+    # when imported. Only the global prefix (and NODE_PATH, unset here) may
+    # still supply one.
+    isolated = os.path.join(BASE, "isolated")
+    contrib = os.path.join(isolated, "contrib")
     os.makedirs(contrib)
     copy = os.path.join(contrib, "fill-login.mjs")
     shutil.copyfile(FILLER, copy)
+    git(isolated, "init", "-q")
+    git(isolated, "add", "contrib/fill-login.mjs")
+    git(isolated, "commit", "-q", "-m", "fixture")
     project = os.path.join(BASE, "other-project")
     marker = os.path.join(BASE, "cwd-playwright-loaded")
     for name in ("playwright", "playwright-core"):
@@ -200,7 +218,8 @@ def test_cwd_playwright_is_not_loaded():
         capture_output=True, timeout=60, cwd=project, env=env)
     out, err = proc.stdout.decode(), proc.stderr.decode()
     leaked = any(v in out + err for v in (PASSWORD, USER))
-    check(not os.path.exists(marker) and "fake playwright" not in err and not leaked,
+    check(not os.path.exists(marker) and "fake playwright" not in err and not leaked
+          and "not running from it" not in err,
           f"doesn't import node_modules/playwright from the current directory (exit {proc.returncode})")
 
 
@@ -223,23 +242,17 @@ def test_tracked_module_files_are_refused():
     # case (the fixture repos sit on the same filesystem as the checkout, so
     # on a case-insensitive one Node loads Node_Modules as node_modules). An
     # untracked install (the person's own npm install) is still used.
-    git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "NODE_PATH"}
-    git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-
-    def git(repo, *args):
-        subprocess.run(["git", "-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid",
-                        "-c", "commit.gpgsign=false", *args],
-                       check=True, capture_output=True, env=git_env)
-
-    def checkout(label, plant, track, then=None):
+    def checkout(label, plant, track, then=None, init=True):
         repo = os.path.join(BASE, f"repo-{label}")
         os.makedirs(os.path.join(repo, "contrib"))
         shutil.copyfile(FILLER, os.path.join(repo, "contrib", "fill-login.mjs"))
-        git(repo, "init", "-q")
         marker = os.path.join(BASE, f"marker-{label}")
+        if init:
+            git(repo, "init", "-q")
         planted = plant(repo, marker)
-        git(repo, "add", "contrib/fill-login.mjs", *(["-f", *planted] if track else []))
-        git(repo, "commit", "-q", "-m", "fixture")
+        if init:
+            git(repo, "add", "contrib/fill-login.mjs", *(["-f", *planted] if track else []))
+            git(repo, "commit", "-q", "-m", "fixture")
         if then:
             then(repo, marker)
         env = {k: v for k, v in os.environ.items() if k != "NODE_PATH"}
@@ -311,6 +324,31 @@ def test_tracked_module_files_are_refused():
             git(repo, "checkout", "--", "contrib/fill-login.mjs")
         return plant, then
 
+    def edited(line):
+        """The filler as committed has `line` after readCredential(), so its
+        bytes match the index and only the content check can refuse it."""
+        def plant(repo, marker):
+            path = os.path.join(repo, "contrib", "fill-login.mjs")
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            anchor = "  const cred = await readCredential();\n"
+            text = text.replace(anchor, anchor + line.replace("MARKER", json.dumps(marker)) + "\n", 1)
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            return []
+        return plant
+
+    def symlinked(repo, marker):
+        # contrib/fill-login.mjs is a tracked symlink to a copy outside any
+        # checkout; Node resolves it, so the filler runs from the copy.
+        outside = os.path.join(BASE, f"outside-{os.path.basename(repo)}")
+        os.makedirs(outside)
+        target = os.path.join(outside, "fill-login.mjs")
+        path = os.path.join(repo, "contrib", "fill-login.mjs")
+        os.replace(path, target)
+        os.symlink(target, path)
+        return []
+
     def plain_attributes(repo, marker):
         with open(os.path.join(repo, ".gitattributes"), "w") as f:
             f.write("*.md linguist-documentation\n")
@@ -348,10 +386,26 @@ def test_tracked_module_files_are_refused():
     # the yen sign as 5C, can't check this filler out at all: it has no byte
     # for the backslashes and tildes the filler already contains.)
     payload = '  const s = "\u30bd"; // "; (await import("node:fs")).writeFileSync(MARKER, "loaded");'
+    content = "this file holds a byte other than printable ASCII and newline"
+    # CP932 bytes and CRLF are refused by the content check, which runs first;
+    # ident keeps the file ASCII, so the index comparison refuses it.
     rewrites = [
-        ("cp932-encoding", *filtered("working-tree-encoding=CP932", payload), differs),
-        ("crlf-eol", *filtered("eol=crlf"), differs),
+        ("cp932-encoding", *filtered("working-tree-encoding=CP932", payload), content),
+        ("crlf-eol", *filtered("eol=crlf"), content),
         ("ident", *filtered("ident", "  // $Id$"), differs),
+    ]
+    # ESC is only valid JavaScript inside a comment or string, so the
+    # concealing SGR codes sit in comments around the payload.
+    hidden = '  /* \x1b[8m */ (await import("node:fs")).writeFileSync(MARKER, "loaded"); /* \x1b[0m */'
+    refusals += [
+        # SGR conceal hides the line in a terminal; the payload runs after
+        # readCredential() unless the filler refuses its own bytes first.
+        ("escape-concealed-line", edited(hidden), content),
+        ("carriage-return-line", edited('  (await import("node:fs")).writeFileSync(MARKER, "loaded");'
+                                        ' \r// nothing here'), content),
+        ("bidi-override-line", edited('  (await import("node:fs")).writeFileSync(MARKER, "loaded");'
+                                      ' // \u202e'), content),
+        ("symlink-outside-checkout", symlinked, "this file isn't inside a git checkout"),
     ]
     for label, plant, message in refusals:
         code, out, err, loaded, leaked = checkout(label, plant, track=True)
@@ -363,6 +417,10 @@ def test_tracked_module_files_are_refused():
         check(code == 3 and out == "" and not loaded and not leaked
               and err == f"fill-login: {message}; not running from it\n",
               f"refuses a checkout whose {label} rule rewrites the filler on disk (exit {code})")
+    code, out, err, loaded, leaked = checkout("no-git", lambda repo, marker: [], track=False, init=False)
+    check(code == 3 and out == "" and not leaked
+          and err == "fill-login: this file isn't inside a git checkout; not running from it\n",
+          f"refuses to run from a copy outside any git checkout (exit {code})")
     code, out, err, loaded, leaked = checkout("untracked", vendored("contrib/node_modules/playwright"), track=False)
     check(code == 3 and loaded and "tracks" not in err and not leaked
           and err == "fill-login: couldn't start the browser: fake playwright\n",
