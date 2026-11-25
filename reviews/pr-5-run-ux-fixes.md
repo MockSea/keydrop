@@ -787,3 +787,100 @@ Tests on this round, each at umask 022 and 077:
 - `tests/fill-login-test`: `all passed`, exit 0, both umasks, browser cases skipped
   (Playwright isn't installed where the filler looks). The new non-ASCII fixtures need no
   browser and ran.
+
+## Fix round 1125h: checkout rules that rewrite the filler, rename detection
+
+Base 689b8b0 on card/key-7. Input: two findings from the security re-review of 689b8b0.
+
+### Medium: a `.gitattributes` rule made the checked-out filler differ from the reviewed blob
+
+Fixed in the filler, with a limit stated below. `trackedModuleSource()` is now
+`checkoutProblem()` and runs before stdin is read, not after. In the nearest git checkout
+above the filler it refuses, exit 3, with `...; not running from it`:
+
+- the filler's file on disk differing from its index blob: `git hash-object --no-filters
+  contrib/fill-login.mjs` against `git rev-parse --verify -q :contrib/fill-login.mjs`, or the
+  filler not being in the index;
+- any tracked `.gitattributes` (basename compared ASCII-lowercased);
+- the earlier checks (non-ASCII paths, node_modules, npm files), unchanged.
+
+I kept the `.gitattributes` refusal although the byte check covers the filler's own bytes:
+the filler runs from the checkout and is the one place that inspects it before the credential
+arrives, a rule can rewrite every other checked-out file too, and keydrop tracks none, so the
+refusal costs nothing today. `.lfsconfig` isn't refused separately: lfs needs a `filter=lfs`
+attribute, and a tracked `.gitattributes` is refused.
+
+The limit: the check runs inside the file it checks. A changed filler whose payload sits above
+the check (top level, or before `checkoutProblem()` in `main()`) runs it anyway. Only the
+review diff can catch that, so README and SKILL step 2 now say a diff that adds a
+`.gitattributes` is a reason not to install. Not tested; it follows from the order code runs.
+
+The brief's SHIFT_JIS shape doesn't apply to this filler as written: iconv's SHIFT_JIS has no
+byte for ASCII backslash or tilde, and the filler has both, so git prints `error: failed to
+encode 'contrib/fill-login.mjs' from UTF-8 to SHIFT_JIS`, leaves the file in UTF-8 and still
+exits 0. The same attack works with CP932, which keeps ASCII: the katakana `ソ` (U+30BD) is
+bytes `83 5C`, so `const s = "ソ"; // "; <payload>` reads as a comment in the diff and Node
+runs the payload. That is the fixture.
+
+New fixtures in `tests/fill-login-test`, each a second commit that adds the rule, then the
+filler is checked out again:
+
+- `working-tree-encoding=CP932` with the payload after `readCredential()`: exit 3, byte check
+  message, no marker.
+- `eol=crlf`: exit 3, byte check message.
+- `ident` with a `$Id$` line: exit 3, byte check message.
+- a harmless tracked `.gitattributes` (`*.md linguist-documentation`): exit 3, `the checkout
+  tracks a .gitattributes; not running from it`.
+
+The fixture doesn't assert `git status` is clean: in a checkout written in the same second as
+the index, git re-reads the file and reports ` M`; otherwise it reports nothing. So `status`
+can't be relied on either way.
+
+Break-it: the new test against the 689b8b0 filler exits 1, FAILED 19 (the 15 older refusals
+fail on the changed message suffix, the four new ones on outcome). With the 689b8b0 filler's
+one non-ASCII character (`ſ` in a comment, which CP932 can't encode) replaced by `s`, the CP932
+fixture there exits 3 with the Playwright-missing message and the marker written: the payload
+ran. The `eol` and `ident` fixtures exit 3 with the Playwright-missing message. I also made the
+filler pure ASCII (the comment now writes `ſ`), so nothing in it blocks an encoding.
+
+Repro by hand, dummy credential `{"username":"u@example.com","password":"dummy-pw",...}`, a
+checkout with the CP932 rule and payload as above, `--url https://127.0.0.1:9/login`:
+
+- 689b8b0 filler (ſ replaced): `fill-login: Playwright isn't installed where this script
+  looks. ...`, exit 3, marker written.
+- This round's filler: `fill-login: this file differs from its blob in the checkout's index (a
+  .gitattributes or core.autocrlf rule, or an edit); not running from it`, exit 3, no marker.
+
+A side effect for anyone editing the filler: an unstaged edit now counts as a difference, so
+`git add` it before running it. README says so.
+
+Docs: README's review paragraph says the diff shows files as git stores them, names the rules
+that change checked-out bytes, and says not to install a commit whose diff adds a
+`.gitattributes`. README "Install" and "Reviewing and starting it", the exit 3 list, SKILL
+step 2 and the filler header say what the filler now checks and that the byte check can't
+catch code running before it.
+
+### Low: rename detection hid a moved file's content
+
+Fixed. `--no-renames` is on the README upgrade command, its empty-tree variant and SKILL step 2.
+
+Repro: a commit that renames a tracked `notes.txt` holding
+`contrib/fill-login.mjs working-tree-encoding=CP932` to `.gitattributes`.
+
+- `git diff --text --no-textconv --no-ext-diff HEAD~1 HEAD`: `similarity index 100%`,
+  `rename from notes.txt`, `rename to .gitattributes`, no content, exit 0.
+- With `--no-renames`: `new file mode 100644` for `.gitattributes` with the
+  `+contrib/fill-login.mjs working-tree-encoding=CP932` line, and the deletion of `notes.txt`,
+  exit 0.
+
+Tests on this round, each at umask 022 and 077 (load average about 15 during the run):
+
+- `tests/keydrop-test`: at 022 the first run stopped with `TimeoutError: timed out` on the
+  vault `replace` POST (the test allows 5 s per request; `keydrop` is unchanged this round);
+  rerun alone, `all passed`, exit 0. At 077 `all passed`, exit 0.
+- `tests/keydrop-home-test`: `all passed (0 failed)`, exit 0, both umasks.
+- `tests/keydrop-management-test`: `Ran 52 tests`, `OK`, exit 0, both umasks.
+- `tests/keydrop-review-test`: `Ran 40 tests`, `OK`, exit 0, both umasks.
+- `tests/fill-login-test`: `all passed`, exit 0, both umasks, browser cases skipped
+  (Playwright isn't installed where the filler looks). The four new fixtures need no browser
+  and ran.

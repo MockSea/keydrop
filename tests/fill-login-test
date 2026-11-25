@@ -18,8 +18,10 @@ What's asserted:
 5. In a git checkout that tracks a node_modules entry anywhere, or a
    package.json, package-lock.json, npm-shrinkwrap.json or .npmrc in contrib/
    or at the top, in any ASCII letter case, or any tracked path with a
-   non-ASCII character, it exits 3 before importing anything;
-   an untracked node_modules/playwright there is still used.
+   non-ASCII character, or a .gitattributes, it exits 3 before reading
+   stdin; so it does when a .gitattributes rule (working-tree-encoding,
+   eol, ident) makes the filler on disk differ from its index blob. An
+   untracked node_modules/playwright there is still used.
 6. Every filler command shown in the docs starts it by an absolute path.
 
 In every case neither value appears in the filler's stdout or stderr.
@@ -229,7 +231,7 @@ def test_tracked_module_files_are_refused():
                         "-c", "commit.gpgsign=false", *args],
                        check=True, capture_output=True, env=git_env)
 
-    def checkout(label, plant, track):
+    def checkout(label, plant, track, then=None):
         repo = os.path.join(BASE, f"repo-{label}")
         os.makedirs(os.path.join(repo, "contrib"))
         shutil.copyfile(FILLER, os.path.join(repo, "contrib", "fill-login.mjs"))
@@ -238,6 +240,8 @@ def test_tracked_module_files_are_refused():
         planted = plant(repo, marker)
         git(repo, "add", "contrib/fill-login.mjs", *(["-f", *planted] if track else []))
         git(repo, "commit", "-q", "-m", "fixture")
+        if then:
+            then(repo, marker)
         env = {k: v for k, v in os.environ.items() if k != "NODE_PATH"}
         proc = subprocess.run(
             ["node", os.path.join(repo, "contrib", "fill-login.mjs"), "--profile",
@@ -279,6 +283,39 @@ def test_tracked_module_files_are_refused():
             return [rel]
         return plant
 
+    def filtered(attrs, line=None):
+        """A second commit adds a .gitattributes rule for the filler (and, with
+        `line`, puts it in the filler after readCredential()), then the filler
+        is checked out again so the rule applies to the file on disk. The
+        filler's blob is unchanged by the rule; only the checked-out bytes
+        differ. (`git status` can then be clean: whether it re-reads the file
+        depends on timestamps, so the fixture doesn't rely on it.)"""
+        def plant(repo, marker):
+            return []
+
+        def then(repo, marker):
+            path = os.path.join(repo, "contrib", "fill-login.mjs")
+            if line:
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                anchor = "  const cred = await readCredential();\n"
+                text = text.replace(anchor, anchor + line.replace("MARKER", json.dumps(marker)) + "\n", 1)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+            git(repo, "add", "contrib/fill-login.mjs")     # staged as written, before the rule exists
+            with open(os.path.join(repo, ".gitattributes"), "w") as f:
+                f.write(f"contrib/fill-login.mjs {attrs}\n")
+            git(repo, "add", ".gitattributes")
+            git(repo, "commit", "-q", "-m", "attributes")
+            os.remove(path)
+            git(repo, "checkout", "--", "contrib/fill-login.mjs")
+        return plant, then
+
+    def plain_attributes(repo, marker):
+        with open(os.path.join(repo, ".gitattributes"), "w") as f:
+            f.write("*.md linguist-documentation\n")
+        return [".gitattributes"]
+
     modules = "the checkout tracks a node_modules entry"
     npm = ("the checkout tracks an npm file (package.json, package-lock.json, npm-shrinkwrap.json"
            " or .npmrc) in contrib/ or above it")
@@ -301,12 +338,31 @@ def test_tracked_module_files_are_refused():
         ("root-long-s-node-modules", vendored("node_module\u017f/playwright"), non_ascii),
         ("root-long-s-package-json", renamed(".", "package.j\u017fon"), non_ascii),
         ("contrib-kelvin-package-json", renamed("contrib", "pac\u212aage.json"), non_ascii),
+        ("root-gitattributes", plain_attributes, "the checkout tracks a .gitattributes"),
+    ]
+    differs = ("this file differs from its blob in the checkout's index (a .gitattributes or"
+               " core.autocrlf rule, or an edit)")
+    # In CP932 the katakana U+30BD is bytes 83 5C, and 5C is a backslash: the
+    # review diff shows a comment after the string, while Node reads 83 as an
+    # invalid byte, then an escaped quote, and runs the import. (SHIFT_JIS, with
+    # the yen sign as 5C, can't check this filler out at all: it has no byte
+    # for the backslashes and tildes the filler already contains.)
+    payload = '  const s = "\u30bd"; // "; (await import("node:fs")).writeFileSync(MARKER, "loaded");'
+    rewrites = [
+        ("cp932-encoding", *filtered("working-tree-encoding=CP932", payload), differs),
+        ("crlf-eol", *filtered("eol=crlf"), differs),
+        ("ident", *filtered("ident", "  // $Id$"), differs),
     ]
     for label, plant, message in refusals:
         code, out, err, loaded, leaked = checkout(label, plant, track=True)
         check(code == 3 and out == "" and not loaded and not leaked
-              and err == f"fill-login: {message}; not loading Playwright from it\n",
+              and err == f"fill-login: {message}; not running from it\n",
               f"refuses a checkout with tracked {label} before importing it (exit {code})")
+    for label, plant, then, message in rewrites:
+        code, out, err, loaded, leaked = checkout(label, plant, track=True, then=then)
+        check(code == 3 and out == "" and not loaded and not leaked
+              and err == f"fill-login: {message}; not running from it\n",
+              f"refuses a checkout whose {label} rule rewrites the filler on disk (exit {code})")
     code, out, err, loaded, leaked = checkout("untracked", vendored("contrib/node_modules/playwright"), track=False)
     check(code == 3 and loaded and "tracks" not in err and not leaked
           and err == "fill-login: couldn't start the browser: fake playwright\n",

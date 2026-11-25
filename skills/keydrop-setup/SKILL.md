@@ -109,9 +109,14 @@ implementation:
 2. Install with the README's steps, into `~/.local/bin/keydrop`. Fetch and
    resolve `$sha`, then give the user the review command to run in their own
    terminal and read there: `git -C ~/src/keydrop diff --text --no-textconv
-   --no-ext-diff HEAD "$sha"`, or the README's empty-tree form on a first
-   install. Don't run it yourself and don't relay or summarise the diff: on
-   a first install it is the whole tree, and the review is theirs. Wait for
+   --no-ext-diff --no-renames HEAD "$sha"`, or the README's empty-tree form
+   on a first install. Don't run it yourself and don't relay or summarise
+   the diff: on a first install it is the whole tree, and the review is
+   theirs. Tell them the diff shows files as git stores them, and a
+   `.gitattributes` rule can change the bytes a checkout writes; keydrop
+   tracks none, so a diff that adds one is a reason not to install. The
+   filler checks its own bytes against git's index and refuses a tracked
+   `.gitattributes`, but only the diff shows a changed filler. Wait for
    their yes, then install only that `$sha`, never the working tree. Check
    that `~/.local/bin` is on PATH. Then
    run the README's `merge --ff-only` and its `test` line (HEAD is exactly

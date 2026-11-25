@@ -36,9 +36,10 @@
 // be unset or absolute, is in the README's "Playwright" paragraph and at
 // loadPlaywright(). The current directory is searched only when it is one of
 // the directories Node walks or a relative NODE_PATH entry names it. Before
-// loading it, trackedModuleSource() checks the index of the nearest git
-// checkout above this file and refuses non-ASCII paths, tracked
-// node_modules entries and npm files (details at the function).
+// reading stdin, checkoutProblem() checks the nearest git checkout above this
+// file: this file's bytes must equal its index blob, and it refuses
+// non-ASCII paths, a tracked .gitattributes, tracked node_modules entries and
+// npm files (details at the function).
 
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -73,8 +74,9 @@ const DEFAULT_TIMEOUT_S = 300;    // long enough for a person to find their phon
 const STDIN_MAX = 64 * 1024;
 
 // Exit codes: 0 looked signed in, 1 didn't (or a signal), 2 usage or input,
-// 3 setup: git can't list the checkout's tracked files, the checkout tracks
-// module or npm files, Playwright missing or failing to load, the profile
+// 3 setup: git can't list the checkout's tracked files, this file differs
+// from its index blob or isn't tracked, the checkout tracks a non-ASCII path,
+// a .gitattributes, or module or npm files, Playwright missing or failing to load, the profile
 // directory can't be made, or the browser won't start.
 const EXIT = { ok: 0, failed: 1, usage: 2, setup: 3 };
 
@@ -173,19 +175,29 @@ async function readCredential() {
 // runs `npm install` there.
 const NPM_FILES = ["package.json", "package-lock.json", "npm-shrinkwrap.json", ".npmrc"];
 
-// Why this checkout can't be trusted to supply Playwright, or null. Checks the
-// index of the nearest git checkout above this file and refuses:
+// Why this checkout can't be trusted to run this file or supply Playwright,
+// or null. Looks at the nearest git checkout above this file and refuses:
 // - any tracked path with a non-ASCII character, because a case-insensitive
 //   filesystem (the macOS default) folds some non-ASCII letters to ASCII
-//   ones: it serves a tracked node_moduleſ (long s) as node_modules;
+//   ones: it serves a tracked node_module\u017f (long s) as node_modules;
+// - this file on disk differing byte for byte from its blob in the index
+//   (`git hash-object --no-filters` against `git rev-parse :<path>`), or not
+//   being in the index. A checkout filter, such as a working-tree-encoding,
+//   eol, ident or lfs attribute, or core.autocrlf, can make the file Node runs
+//   differ from the blob a review diff showed;
+// - a tracked .gitattributes anywhere: it can do the same to every other
+//   checked-out file, and keydrop tracks none;
 // - a tracked path with a node_modules component anywhere;
 // - a tracked NPM_FILES entry in this file's directory or any directory up
 //   to the checkout's top.
-// The last two compare ASCII-lowercased, for Node_Modules or Package.json.
+// The last three compare ASCII-lowercased, for Node_Modules or Package.json.
 // Untracked files are allowed. Outside a git checkout it returns null; when
-// git can't list the index it refuses.
-function trackedModuleSource() {
-  const here = path.dirname(fileURLToPath(import.meta.url));
+// git can't list the index it refuses. This runs inside the file it checks,
+// so it can't catch a changed copy whose new code runs before it: the review
+// diff is what catches that (README, "Install").
+function checkoutProblem() {
+  const self = fileURLToPath(import.meta.url);
+  const here = path.dirname(self);
   let top = null;
   for (let d = here; ; d = path.dirname(d)) {
     if (existsSync(path.join(d, ".git"))) { top = d; break; }
@@ -193,12 +205,36 @@ function trackedModuleSource() {
   }
   // GIT_DIR and friends would point git at another repository.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+  const git = (...args) => execFileSync("git", ["-C", top, ...args],
+    { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 256 * 1024 * 1024 });
   let listing;
   try {
-    listing = execFileSync("git", ["-C", top, "ls-files", "-z"],
-      { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 256 * 1024 * 1024 });
+    listing = git("ls-files", "-z");
   } catch {
     return "couldn't list the checkout's tracked files with git";
+  }
+  const tracked = listing.split("\0").filter(Boolean);
+  if (tracked.some((f) => /[^\x00-\x7f]/.test(f))) {
+    return "the checkout tracks a path with a non-ASCII character";
+  }
+  const rel = path.relative(top, self).split(path.sep).join("/");
+  let onDisk, inIndex;
+  try {
+    onDisk = git("hash-object", "--no-filters", "--", rel).trim();
+    inIndex = git("rev-parse", "--verify", "-q", `:${rel}`).trim();
+  } catch {
+    return "this file isn't in the checkout's index";
+  }
+  if (!onDisk || onDisk !== inIndex) {
+    return "this file differs from its blob in the checkout's index (a .gitattributes or"
+      + " core.autocrlf rule, or an edit)";
+  }
+  const folded = tracked.map((f) => f.toLowerCase());
+  if (folded.some((f) => f.split("/").at(-1) === ".gitattributes")) {
+    return "the checkout tracks a .gitattributes";
+  }
+  if (folded.some((f) => f.split("/").includes("node_modules"))) {
+    return "the checkout tracks a node_modules entry";
   }
   const watched = new Set();
   for (let d = here; ; d = path.dirname(d)) {
@@ -206,14 +242,6 @@ function trackedModuleSource() {
       watched.add(path.relative(top, path.join(d, name)).split(path.sep).join("/").toLowerCase());
     }
     if (d === top) break;
-  }
-  const tracked = listing.split("\0").filter(Boolean);
-  if (tracked.some((f) => /[^\x00-\x7f]/.test(f))) {
-    return "the checkout tracks a path with a non-ASCII character";
-  }
-  const folded = tracked.map((f) => f.toLowerCase());
-  if (folded.some((f) => f.split("/").includes("node_modules"))) {
-    return "the checkout tracks a node_modules entry";
   }
   if (folded.some((f) => watched.has(f))) {
     return "the checkout tracks an npm file (package.json, package-lock.json, npm-shrinkwrap.json"
@@ -320,12 +348,13 @@ async function fill(page, opts, cred) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  // Before the credential is read: the checkout has to be what was reviewed.
+  const untrusted = checkoutProblem();
+  if (untrusted) fail(`${untrusted}; not running from it`, EXIT.setup);
   const cred = await readCredential();
   // The credential knows its site: refuse to type it into a different one.
   const stored = loginOrigin(cred.url, "the credential's url", opts.httpLocal);
   if (stored !== opts.origin) fail("--url is not the credential's site", EXIT.usage);
-  const untrusted = trackedModuleSource();
-  if (untrusted) fail(`${untrusted}; not loading Playwright from it`, EXIT.setup);
   const chromium = await loadPlaywright();
   if (!chromium) {
     fail("Playwright isn't installed where this script looks. The README's \"Playwright\""

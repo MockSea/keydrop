@@ -40,18 +40,23 @@ exactly the commit you read.
     mkdir -p ~/.local/bin
     git -C ~/src/keydrop fetch -q origin
     sha=$(git -C ~/src/keydrop rev-parse origin/main) && echo "$sha"
-    git -C ~/src/keydrop diff --text --no-textconv --no-ext-diff HEAD "$sha"
+    git -C ~/src/keydrop diff --text --no-textconv --no-ext-diff --no-renames HEAD "$sha"
     t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && rm -f "$t"
 
 The `diff` line is the review: every file that differs between the commit
 your checkout is on and `$sha`, including `keydrop`, `contrib/` and
 top-level files such as `.npmrc` or `package.json` that npm and Node read.
-The three flags print every file as text, so a `.gitattributes` in the
-commit can't reduce a file to "Binary files differ". If you finished these
+The flags print every file as text, so a `.gitattributes` in the commit
+can't reduce a file to "Binary files differ", and print a renamed file as a
+deletion and an addition, so its content shows. The diff shows each file as
+git stores it, which is not always the bytes a checkout writes: a
+`.gitattributes` rule (such as `working-tree-encoding`, `eol`, `ident` or an
+lfs filter) changes them on checkout. keydrop tracks no `.gitattributes`, so
+if the diff adds one, don't install that commit. If you finished these
 steps last time, the checkout is on the commit you installed then. On a
 first install the diff shows at most what landed since you cloned, so read
 the whole tree instead: `git -C ~/src/keydrop diff --text --no-textconv
---no-ext-diff 4b825dc642cb6eb9a060e54bf8d69288fbee4904 "$sha"` (that hash
+--no-ext-diff --no-renames 4b825dc642cb6eb9a060e54bf8d69288fbee4904 "$sha"` (that hash
 is git's empty tree). The last line installs `$sha`, the commit you read, not whatever
 `origin/main` points at by then, and never the working tree, so a branch, an
 uncommitted edit or a push that lands while you're reading can't end up
@@ -78,10 +83,14 @@ That matters for `contrib/fill-login.mjs`, which runs from this checkout,
 not from an installed copy: use it only while both lines pass, and don't
 edit or switch branches in the checkout afterwards. The filler doesn't run
 these checks itself, since it can't know which commit you reviewed. Before
-it loads Playwright, it reads git's index and refuses to start if the
-checkout tracks any path with a non-ASCII character, a `node_modules` entry
-anywhere, or a `package.json`, `package-lock.json`, `npm-shrinkwrap.json` or
-`.npmrc` in `contrib/` or at the top, in any letter case. The non-ASCII rule
+it reads the credential, it checks the checkout and refuses to start if its
+own file on disk differs byte for byte from its blob in git's index, or if
+the checkout tracks any path with a non-ASCII character, a `.gitattributes`
+anywhere, a `node_modules` entry anywhere, or a `package.json`,
+`package-lock.json`, `npm-shrinkwrap.json` or `.npmrc` in `contrib/` or at
+the top, in any letter case. The byte check catches a checkout rule that
+rewrote the filler; it can't catch a changed filler whose new code runs
+before the check, which only the review diff shows. The non-ASCII rule
 is there because macOS's case-insensitive filesystem also folds some
 non-ASCII letters: it serves `package.jſon` (a long s) to a lookup for
 `package.json`. The filler doesn't look at untracked or ignored files.
@@ -411,8 +420,9 @@ Exit 2 is bad arguments or input: an unexpected or missing argument, a
 `internal:`, a `--url` that isn't https (or local http with
 `--allow-http-localhost`), bad stdin, or a `--url` that isn't the
 credential's site. Exit 3 is setup: git can't list the checkout's tracked
-files, the checkout tracks module or npm files (see "Reviewing and starting
-it"), Playwright is missing or fails to load, the `--profile` directory
+files, the filler differs from its index blob or isn't in the index, the
+checkout tracks a non-ASCII path, a `.gitattributes`, or module or npm files
+(see "Reviewing and starting it"), Playwright is missing or fails to load, the `--profile` directory
 can't be created, or the browser won't start. `--help` prints the usage on
 stdout and exits 0. `run` passes the filler's status back as its own, so 1
 and 2 also overlap keydrop's: read stdout for the filler's status lines, and
@@ -422,14 +432,21 @@ stderr for a `keydrop: ` or `fill-login: ` line.
 credential, and it runs from the checkout, so review it with `keydrop` and
 use it only while the checkout passes the two checks in Install (at `$sha`,
 nothing in `git status`). Don't edit or switch branches in that checkout
-afterwards. Before loading Playwright, the filler reads the index of the
-nearest git checkout above it and exits 3 if git can't list it, or if it
-tracks any path with a non-ASCII character, a `node_modules` entry
-anywhere, or a `package.json`, `package-lock.json`, `npm-shrinkwrap.json` or
-`.npmrc` in `contrib/` or at the top, in any letter case. Node could load a tracked
-`node_modules` or `package.json` as `playwright`, and npm reads the other
-files when you install it. Files you made yourself with `npm install` are
-untracked and allowed. Outside a git checkout the filler skips this check.
+afterwards. Before reading stdin, the filler looks at the nearest git
+checkout above it and exits 3 if git can't list it; if the filler's own file
+differs from its blob in the index (`git hash-object --no-filters` against
+`git rev-parse :contrib/fill-login.mjs`) or isn't in the index; or if the
+checkout tracks any path with a non-ASCII character, a `.gitattributes`
+anywhere, a `node_modules` entry anywhere, or a `package.json`,
+`package-lock.json`, `npm-shrinkwrap.json` or `.npmrc` in `contrib/` or at
+the top, in any letter case. A `.gitattributes` rule or `core.autocrlf` can
+make the checked-out filler differ from the blob the review diff showed;
+the byte check refuses that, and the `.gitattributes` refusal covers the
+other files. An edit to the filler counts as a difference until you `git
+add` it. Node could load a tracked `node_modules` or `package.json` as
+`playwright`, and npm reads the other files when you install it. Files you
+made yourself with `npm install` are untracked and allowed. Outside a git
+checkout the filler skips these checks.
 
 Always start it by its absolute path in your keydrop checkout
 (`~/src/keydrop/contrib/fill-login.mjs` in these examples). `keydrop run`
