@@ -217,7 +217,7 @@ you trust with it.
 to a site:
 
     keydrop run example-site --field username --field password --field url -- \
-      node contrib/fill-login.mjs --profile ~/.local/state/browser-profiles/example-site \
+      node ~/src/keydrop/contrib/fill-login.mjs --profile ~/.local/state/browser-profiles/example-site \
         --url https://example.com/login
 
 It opens `--url` in a Chromium window using the persistent profile in
@@ -255,6 +255,13 @@ order: next to `contrib/` (the checkout and its parent directories), then
 never searches the current directory, so running it from inside another
 project won't load that project's `node_modules`: the filler holds the
 password, and only code you installed for it should run in that process.
+
+For the same reason, always start the filler by its absolute path in your
+keydrop checkout (`~/src/keydrop/contrib/fill-login.mjs` in these examples;
+`git -C <checkout> rev-parse --show-toplevel` prints yours). `keydrop run`
+starts the command from the current directory, so a relative
+`contrib/fill-login.mjs` would run whatever file of that name the directory
+you're standing in has, and hand it the credential.
 
 Its exit status, which `run` passes back as its own: 0 signed in, 1 didn't
 (no form, timed out, window closed, stopped), 2 usage or input (including a

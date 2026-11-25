@@ -4,7 +4,7 @@
 // keydrop itself.
 //
 //   keydrop run example-site --field username --field password --field url -- \
-//     node contrib/fill-login.mjs --profile ~/.local/state/browser-profiles/example-site \
+//     node ~/src/keydrop/contrib/fill-login.mjs --profile ~/.local/state/browser-profiles/example-site \
 //       --url https://example.com/login
 //
 // stdin is one JSON object with `password` and/or `username`, and `url`, the
@@ -13,6 +13,10 @@
 // before each field is filled. The values go into the page's form fields and
 // nowhere else: never argv, never the environment, never this script's
 // output, not even their lengths. Output is status lines only.
+//
+// Start it by its absolute path (above, a checkout at ~/src/keydrop), never a
+// relative contrib/fill-login.mjs: keydrop run starts the command in the
+// caller's current directory, which may ship a file of that name.
 //
 // It runs headed, because the person usually has a second factor to enter.
 // The window stays open until the page has left the login flow (no password
@@ -31,7 +35,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const USAGE = `usage: keydrop run <name> --field username --field password --field url -- \\
-  node fill-login.mjs --profile <dir> --url <login url>
+  node /absolute/path/to/keydrop/contrib/fill-login.mjs --profile <dir> --url <login url>
     [--user-selector <css>] [--pass-selector <css>] [--timeout <seconds>] [--headless]
     [--allow-http-localhost]   (testing only: also accept http://localhost and 127.0.0.1)`;
 

@@ -217,12 +217,17 @@ When a task needs a secret you don't have:
 
        keydrop run openai-api-key -- some-command-that-reads-stdin
        keydrop run staging-admin --field username --field password --field url -- \
-         node contrib/fill-login.mjs --profile ~/.local/state/browser-profiles/staging-admin \
+         node ~/src/keydrop/contrib/fill-login.mjs --profile ~/.local/state/browser-profiles/staging-admin \
            --url https://staging.example.com/login
 
    A credential goes as one JSON object of the fields you name. The second
    line signs a browser profile in (README, "Handing a value to a command
-   without printing it"); it needs the credential's `url` field. When the
+   without printing it"); it needs the credential's `url` field. Start the
+   filler by the absolute path of the keydrop checkout (`~/src/keydrop` is the
+   README's example; use wherever it was cloned), never a relative
+   `contrib/...`: `run` starts the command in your current directory, so a
+   relative path runs whatever that directory ships and hands it the
+   credential, the same reason the filler never loads Playwright from there. When the
    consumer needs the value in an environment variable instead, use `get`:
 
        OPENAI_API_KEY="$(keydrop get openai-api-key)" some-command

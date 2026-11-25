@@ -25,7 +25,7 @@ the credential is piped in directly, as `keydrop run` would.
 
     tests/fill-login-test
 """
-import json, os, secrets, shutil, subprocess, sys, tempfile, threading
+import json, os, re, secrets, shutil, subprocess, sys, tempfile, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
@@ -196,6 +196,23 @@ def test_cwd_playwright_is_not_loaded():
           f"doesn't import node_modules/playwright from the current directory (exit {proc.returncode})")
 
 
+def test_docs_start_the_filler_by_absolute_path():
+    # keydrop run starts the command in the caller's current directory, so a
+    # documented `node contrib/fill-login.mjs` would run whatever file of that
+    # name the cwd ships. Every documented invocation uses an absolute path.
+    root = os.path.dirname(HERE)
+    must_show = {"README.md", os.path.join("skills", "keydrop-setup", "SKILL.md"),
+                 os.path.join("contrib", "fill-login.mjs")}
+    for rel in sorted(must_show | {"SPEC.md", "CONTRIBUTING.md"}):
+        with open(os.path.join(root, rel)) as f:
+            paths = re.findall(r"\bnode\s+(\S*fill-login\.mjs)", f.read())
+        if rel in must_show:
+            check(paths, f"{rel} shows the filler command")
+        bad = [p for p in paths if not p.startswith(("/", "~/"))]
+        check(not bad, f"{rel} starts the filler by absolute path"
+              + (f" (relative: {bad})" if bad else ""))
+
+
 def test_in_the_browser(base):
     common = ["--allow-http-localhost", "--headless", "--timeout", "10"]
 
@@ -255,9 +272,10 @@ def playwright_available():
 
 
 def main():
+    test_docs_start_the_filler_by_absolute_path()
     if not shutil.which("node"):
-        print("skip all: node isn't installed")
-        return 0
+        print("skip the rest: node isn't installed")
+        return 1 if FAILS else 0
     server = ThreadingHTTPServer(("127.0.0.1", 0), Page)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:

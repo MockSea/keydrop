@@ -249,3 +249,37 @@ Tests on the merge (load average about 9 to 11):
 - `tests/fill-login-test`: `all passed`, exit 0, browser cases skipped. With `NODE_PATH` pointed at
   a local Playwright: `all passed`, exit 0, including "fills, submits and reports signed in".
 - `tests/keydrop-home-test`: run once, `all passed (0 failed)`, exit 0.
+
+## Fix round 1125c: the documented filler command uses an absolute path
+
+Security recheck of 7b701f7..da4a09f (Medium): the README, the setup skill and the filler's own
+header and usage showed `keydrop run ... -- node contrib/fill-login.mjs ...`. `run` starts the
+command with `subprocess.Popen(cmd, shell=False)` and no `cwd`, so that path resolved against the
+caller's current directory, and a cloned project shipping its own `contrib/fill-login.mjs` would
+get the credential JSON on stdin.
+
+- Every documented invocation now reads `node ~/src/keydrop/contrib/fill-login.mjs`, the checkout
+  path the README's install section already uses. The filler's usage text reads
+  `node /absolute/path/to/keydrop/contrib/fill-login.mjs`, since it can't know the clone's path.
+- README (filler section), the skill's `run` step and the filler's header comment each say to
+  start the filler by absolute path, never a relative `contrib/...`, for the same reason
+  Playwright is never loaded from the current directory. The README names
+  `git -C <checkout> rev-parse --show-toplevel` for finding the path.
+- `keydrop run` is unchanged. Refusing a relative argv[0] would miss this case (argv[0] is
+  `node`, found on PATH), and keydrop can't tell which later argument is a script without
+  knowing every interpreter's flags. Refusing `./tool` would also break running a trusted local
+  script. The command is the caller's choice, as the README already says.
+- New check in `tests/fill-login-test`: README, SPEC, CONTRIBUTING, the skill and the filler are
+  scanned for `node <path>fill-login.mjs`; each path must start with `/` or `~/`, and README, the
+  skill and the filler must show the command at least once. It runs even without node. Against
+  the da4a09f docs it fails 3 checks (README, the skill, and the filler's header and usage).
+
+Tests on this round (load average about 5 to 6):
+
+- `tests/keydrop-test`: `all passed`, exit 0.
+- `tests/keydrop-management-test`: `Ran 52 tests`, `OK`, exit 0.
+- `tests/keydrop-review-test`: `Ran 40 tests`, `OK`, exit 0.
+- `tests/fill-login-test`: `all passed`, exit 0, including the 8 new doc checks; browser cases
+  skipped (no Playwright where the filler looks).
+- `tests/keydrop-home-test`: run once, `all passed (0 failed)`, exit 0. It runs the README
+  install block, which this round doesn't touch.
