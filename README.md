@@ -78,6 +78,7 @@ in effect.
 
     keydrop request <name> [--note "what it's for"] [--ttl 15m] [--http]
                     [--type secret|credential|<template>] [--fields totp,url,notes]
+                    [--schema <file>] [--template <service>]
     keydrop vault [--ttl 15m] [--http]
     keydrop get <name> [--field F]
     keydrop run <name> [--field F]... -- <cmd> [args...]
@@ -87,7 +88,7 @@ in effect.
     keydrop status
     keydrop cancel <name>          (cancel vault ends a vault session)
     keydrop home                   always-on vault page, for launchd
-    keydrop home --new-link | --stop | --unlock
+    keydrop home --new-link | --stop | --unlock  [--force]
     keydrop config
 
 Names are lowercase letters, digits, `.`, `_` and `-`, up to 64 characters.
@@ -124,7 +125,9 @@ the value itself (say, the password for an account it is signing up for),
 
 `--generate` makes a 24-character password (`--length` 12 to 128) of letters,
 digits and `-_.!@#%+=`, with at least one of each. `--stdin` reads the value
-from a pipe, or prompts without echo at a terminal. Neither ever takes the
+from a pipe, or prompts without echo at a terminal. From a pipe, one trailing
+newline is dropped, as `echo` adds one, so a value that must end in a newline
+(some PEM files) loses it. Neither ever takes the
 value as an argument, and `put` never prints it: read it back with `get`.
 `--username` stores a credential exactly as the form would, so policy has to
 allow credentials. `--url <site>` (only with `--username`) adds the
@@ -134,7 +137,8 @@ that already exists unless given `--replace`. `--replace` only works on items
 `put` made: anything stored or changed through a page stays out of its reach,
 whatever the flags, as long as the agent can only run `keydrop put` and `get`
 (one that can edit keydrop's state folder or run `security` itself can get
-around it). Every `put` is written to `home-audit.log`.
+around it). Every `put` that stores, replaces or fails, or is refused
+because `put` didn't make the item, is written to `home-audit.log`.
 
 ### Credentials and other typed items
 
@@ -152,10 +156,15 @@ refuses, so a careless `get` can't print a username next to its password.
 `notes`) a request may ask for; leave it out to allow all three. A refused
 request exits 2 and opens nothing.
 
-`--type` also takes a built-in template (`api-key`, `username-password`,
-`aws`, `google-oauth`, `stripe` and others), and `--fields '<JSON list>'` or
-`--schema <file>` proposes any fields an agent needs; the owner can edit the
-proposed fields on the page before storing. The type, field names and an
+`--type` (or `--template`) also takes a built-in template (`api-key`,
+`username-password`, `aws`, `google-oauth`, `stripe` and others), and `--fields '<JSON list>'` or
+`--schema <file>` proposes any fields an agent needs. The request page shows
+exactly those fields, and refuses a submit that tries to change them, so the
+item stored is the one the agent can read back; editing fields is on the
+vault and home pages' add and rotate forms. With credentials on, a request
+with no `--type` whose name is a multi-field template (`keydrop request aws`)
+proposes that template's fields, and `get` then needs `--field`; a name like
+`github`, whose template has one field, stays a plain secret. The type, field names and an
 optional rotate-by date are kept in `items.json` in the state dir (mode
 0600), never the values. The vault and home pages search items, flag overdue
 rotations and show recent activity.
@@ -166,11 +175,13 @@ state dir. One keychain item holds about 1.9 KB once encoded, because
 goes on it as hex. A bigger item is refused before anything is written, and
 an existing value stays as it was.
 
-Every value input, on the request page and on the vault and home pages,
-also takes a text file in its place: paste or pick, not both. The file is
-stored byte for byte, and the page shows the limit next to the picker. A
-field in a `--fields` or `--schema` list can set `"input": "file"` to show
-the picker first, for a key that usually arrives as a file:
+A plain secret's input, on the request page and on the vault and home pages,
+also takes a text file in its place: paste or pick, not both. A field in a
+`--fields` or `--schema` list is typed, unless it sets `"input": "file"`:
+then it is a file picker and nothing else, because a multi-line key pasted
+into a one-line input loses its line breaks in the browser and would be
+stored damaged. A file is stored byte for byte, and the page shows the limit
+next to the picker:
 
     keydrop request push-key --fields '[
       {"name": "private_key", "label": "Private key", "kind": "secret",
@@ -313,8 +324,13 @@ What it defends against:
   counts; 5 of those in 24 hours lock it until `keydrop home --unlock`.
   Anything else gets a bare 404 and isn't counted.
 - **Browsers on the Mac.** An exact Host allowlist stops DNS rebinding. Form
-  tokens and Fetch Metadata stop cross-site posts, and a cross-site request
-  can't run up strikes on the home page.
+  tokens, on every page including the one-shot request, and Fetch Metadata
+  and exact Origin checks stop cross-site posts, so a site that learns a link
+  can't submit its own value through the owner's browser. A cross-site
+  request can't run up strikes on the home page.
+- **Slow clients.** Every request has a deadline for its whole duration and
+  the link's own end, so a client trickling bytes can't hold a page open or
+  land a write after the link expired.
 - **A loopback port left open to the tailnet.** Under userspace networking,
   tailscaled forwards tailnet traffic to `127.0.0.1:<same port>` when serve
   doesn't claim it. keydrop uses the same port on both sides, listens only
@@ -353,6 +369,7 @@ don't put secrets in them.
     tests/keydrop-home-test
     tests/keydrop-management-test
     tests/fill-login-test
+    tests/keydrop-review-test
 
 No suite touches a real keychain or a real tailnet. `security` is a fake
 (`tests/fakes.py`) that keeps items in a JSON file, and `tailscale` is a stub

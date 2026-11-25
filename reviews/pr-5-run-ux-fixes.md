@@ -211,3 +211,41 @@ Tests on this commit (load average about 9.5):
 - `tests/keydrop-test`: `all passed`, exit 0.
 - `tests/keydrop-home-test`: run once as asked, `all passed (0 failed)`, exit 0. The rate-limit
   checks that flaked last time passed.
+
+## Fix round 1125b: merge origin/main
+
+`origin/main` (e824563, which includes PR 7 / KEY-8) is merged into `card/key-7` with a merge
+commit on top of 5256ccf. PR 5's commits are unchanged.
+
+Conflicts and how each was resolved:
+
+- `keydrop`, imports: union of both lists (`errno`, `threading` from PR 5; `io`, `math`, `socket`
+  from main).
+- `keydrop`, exception classes: both kept. `RunStartError` (PR 5) sits above `BAD_FORM`,
+  `BadForm`, `FieldError` and `Expired` (main).
+- `tests/keydrop-management-test`, imports: union (`signal`, `subprocess` from PR 5;
+  `email.message`, `math` from main).
+- `README.md`, test list: both kept, `tests/fill-login-test` and `tests/keydrop-review-test`.
+- `SPEC.md` 10.2: main's C-29 (file input only on a plain secret or an `"input": "file"` field)
+  replaces PR 5's older copy of C-29, and PR 5's C-30 to C-33 follow it.
+- `SPEC.md` 12: PR 5's `run` bullet kept, then main's longer exit-codes bullet. `run` is added to
+  the commands whose bad arguments print the usage and exit 2 (checked: `keydrop run --bogus`
+  and bare `keydrop run` both exit 2). Main's `config` bullet kept.
+
+One change outside the conflict markers: main's form validator now names the field label in its
+messages, so an invalid `put --url` prints `keydrop: Website doesn't look right.` (exit 1) where
+7b701f7 printed `A URL doesn't look right.`. Main wins. PR 5's
+`test_url_stores_the_website_field` now expects `Website` and is otherwise unchanged. The 7b701f7
+output quoted above is left as it was observed.
+
+`contrib/fill-login.mjs` and `tests/fill-login-test` are identical to 5256ccf.
+
+Tests on the merge (load average about 9 to 11):
+
+- `tests/keydrop-test`: `all passed`, exit 0.
+- `tests/keydrop-management-test`: before the test change, 2 subtest failures (`'URL' not found in
+  "keydrop: Website doesn't look right.\n"`); after it, `Ran 52 tests`, `OK`, exit 0.
+- `tests/keydrop-review-test`: `Ran 40 tests`, `OK`, exit 0.
+- `tests/fill-login-test`: `all passed`, exit 0, browser cases skipped. With `NODE_PATH` pointed at
+  a local Playwright: `all passed`, exit 0, including "fills, submits and reports signed in".
+- `tests/keydrop-home-test`: run once, `all passed (0 failed)`, exit 0.
