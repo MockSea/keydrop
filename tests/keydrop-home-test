@@ -1109,7 +1109,7 @@ def test_install_line():
     check(re.search(r"install [0-9a-f]{40}\? \[y/N\]", r.stdout) is not None,
           "install line asks before installing")
     check(got is not None and oct(os.stat(installed).st_mode & 0o777) == "0o755", "installed 0755")
-    for tag, answer in (("n", "n\n"), ("empty", ""), ("yes", "yes\n")):
+    for tag, answer in (("n", "n\n"), ("empty", ""), ("yes", "yes\n"), ("padded", " y \n")):
         r, got, _ = run(tag, answer)
         check(got is None and "+reviewed" in r.stdout,
               f"install block installs nothing when the answer is {answer!r} ({got!r})")

@@ -40,12 +40,14 @@ exactly the commit you read.
     mkdir -p ~/.local/bin
     sha= && git -C ~/src/keydrop fetch -q origin && sha=$(git -C ~/src/keydrop rev-parse --verify -q 'origin/main^{commit}') && echo "$sha"
     d=$(mktemp) && git -C ~/src/keydrop diff --text --no-textconv --no-ext-diff --no-renames HEAD "$sha" > "$d" && LC_ALL=C cat -vt "$d" | fold -w "$(tput cols || echo 80)" | less -+S || sha=; rm -f "$d"
-    test -n "$sha" && printf 'install %s? [y/N] ' "$sha" && read -r a && test "$a" = y && t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && rm -f "$t"
+    test -n "$sha" && printf 'install %s? [y/N] ' "$sha" && IFS= read -r a && test "$a" = y && t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && rm -f "$t"
 
-The first line leaves `$sha` empty unless the fetch and the lookup both
-succeed. The `diff` line empties it again if git or the pager fails. The
-last line installs nothing when it's empty, and otherwise asks
-`install <sha>? [y/N]` and installs only if you type `y`, so quitting the
+The line beginning `sha=` leaves `$sha` empty unless the fetch and the
+lookup both succeed. The `diff` line empties it again if `mktemp`, git or
+the pager fails. It doesn't check `cat` or `fold`: the pipeline's status is
+the pager's. The last line installs nothing when `$sha` is empty, and
+otherwise asks `install <sha>? [y/N]` and installs only if the whole answer
+is `y`, so quitting the
 pager on a diff you don't like and answering anything else installs
 nothing. The `diff`
 line is the review: the net change between the commit your checkout is on

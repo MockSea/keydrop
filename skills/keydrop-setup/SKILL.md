@@ -107,7 +107,7 @@ implementation:
 
 1. Clone the repo, for example to `~/src/keydrop`.
 2. Install with the README's steps, into `~/.local/bin/keydrop`. Run its
-   first line to fetch and resolve `$sha`, and stop if it prints nothing.
+   line beginning `sha=` to fetch and resolve `$sha`, and stop if it prints nothing.
    Then give the user the review command to run in their own terminal and
    read there, with the checkout's current commit (`git -C ~/src/keydrop
    rev-parse HEAD`) in place of `<base>` and the resolved SHA in place of
@@ -117,10 +117,13 @@ implementation:
    cat -vt "$d" | fold -w "$(tput cols || echo 80)" | less -+S; rm -f "$d"`.
    On a first install, use git's empty tree
    `4b825dc642cb6eb9a060e54bf8d69288fbee4904` as `<base>`. `cat -vt` shows
-   escape codes and tabs as visible text, and `fold` with `less -+S` wraps
-   every line at their screen width, so an escape code can't hide a line and
-   padding can't push the end of one off screen. If git fails they see its
-   error rather than an empty pager. Don't run it
+   escape codes and tabs as visible text, so an escape code can't hide a
+   line. `fold` breaks lines at the screen width measured when the command
+   starts, and `less -+S` turns off a `-S` in their `LESS` setting, so lines
+   wrap instead of running off screen. Typing `-S` with line numbers on, or
+   narrowing the window while reading, can still hide the last columns of a
+   line. If git fails they see its error rather than an empty pager; the
+   command doesn't check `cat` or `fold`. Don't run it
    yourself and don't relay or summarise the diff. Tell them the diff shows
    files as git stores them, and a `.gitattributes` rule can change the
    bytes a checkout writes; keydrop tracks none, so a diff that adds one is a
