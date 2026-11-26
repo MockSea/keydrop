@@ -114,7 +114,10 @@ implementation:
    `<sha>`, both written out, since your shell variables don't exist in
    their terminal: `d=$(mktemp) && git -C ~/src/keydrop diff --text
    --no-textconv --no-ext-diff --no-renames <base> <sha> > "$d" && LC_ALL=C
-   cat -vt "$d" | fold -w "$(tput cols || echo 80)" | less -+S; rm -f "$d"`.
+   cat -vt "$d" | fold -w "$(tput cols || echo 80)" | less -+S; rc=$?; rm -f
+   "$d"; echo "review exit $rc"`. Its last line, `review exit 0`, means
+   `mktemp`, git and the pager all succeeded; any other number means the
+   review failed.
    On a first install, use git's empty tree
    `4b825dc642cb6eb9a060e54bf8d69288fbee4904` as `<base>`. `cat -vt` shows
    escape codes and tabs as visible text, so an escape code can't hide a
@@ -122,16 +125,19 @@ implementation:
    starts, and `less -+S` turns off a `-S` in their `LESS` setting, so lines
    wrap instead of running off screen. Typing `-S` with line numbers on, or
    narrowing the window while reading, can still hide the last columns of a
-   line. If git fails they see its error rather than an empty pager; the
-   command doesn't check `cat` or `fold`. Don't run it
+   line. If git fails they see its error rather than an empty pager. By
+   default the command doesn't check `cat` or `fold`, since the pipeline's
+   status is the pager's (with `pipefail` set, theirs counts too). Don't run it
    yourself and don't relay or summarise the diff. Tell them the diff shows
    files as git stores them, and a `.gitattributes` rule can change the
    bytes a checkout writes; keydrop tracks none, so a diff that adds one is a
    reason not to install. The diff shows the net change between the two
    commits; the filler's own checks compare its file on disk with git's
    index and refuse a tracked `.gitattributes`, and can't see a change
-   placed above them. Wait for their yes, then install only that `$sha`,
-   never the working tree. Check that `~/.local/bin` is on PATH. Then run
+   placed above them. Ask them for the command's last line and whether to
+   install. Install only if they report `review exit 0` and say yes, and
+   then only that `$sha`, never the working tree; otherwise stop. Check that
+   `~/.local/bin` is on PATH. Only after the install succeeds, run
    the README's `merge --ff-only` once and its `test` line (HEAD is exactly
    `$sha`, and `git status --porcelain --untracked-files=all` succeeds and
    prints nothing). If either fails, stop and tell the user;
@@ -170,10 +176,13 @@ dependencies to what the machine already has.
 Before the user relies on it:
 
 1. **Fakes first.** Build a fake vault and a stub transport (spec 10.1) and
-   run every check in spec 10.2 that applies. For the reference, that is
-   `tests/keydrop-test`, `tests/keydrop-home-test`,
+   run every check in spec 10.2 that applies. For the reference, the suites
+   are `tests/keydrop-test`, `tests/keydrop-home-test`,
    `tests/keydrop-management-test` and `tests/keydrop-review-test`, plus
-   `tests/fill-login-test` if you will use the filler. Never
+   `tests/fill-login-test` if you will use the filler. They cover C-19 (the
+   exact copy and status of every state in spec 7.2) only in part: check
+   the rest by hand, opening each state's page and comparing its copy and
+   status with 7.2. Never
    point a test, or any experiment of yours, at the real vault or the
    real transport.
 2. **One real round trip** with a throwaway name (spec 10.3): `keydrop

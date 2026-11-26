@@ -1044,17 +1044,22 @@ def test_peer_flood(page, token):
 def test_install_line():
     """The documented install line takes keydrop from origin/main, not from
     the working tree or an unpushed commit, and only after a `y` at its
-    prompt. Run for real against a throwaway HOME with its own clone and bare
-    origin."""
+    prompt; the merge block after it moves the checkout only after an
+    install. Run for real against a throwaway HOME with its own clone and
+    bare origin."""
     with open(README) as f:
-        blocks = re.findall(r"(?:^    \S.*\n)+", f.read(), re.M)
-    blocks = [b for b in blocks if "install -m 0755" in b]
-    check(len(blocks) == 1, "README documents one install block")
-    if len(blocks) != 1:
+        all_blocks = re.findall(r"(?:^    \S.*\n)+", f.read(), re.M)
+    blocks = [b for b in all_blocks if "install -m 0755" in b]
+    merges = [b for b in all_blocks if "merge --ff-only" in b]
+    check(len(blocks) == 1 and len(merges) == 1, "README documents one install block and one merge block")
+    if len(blocks) != 1 or len(merges) != 1:
         return
     lines = [l[4:] for l in blocks[0].splitlines()]
+    merge_lines = [l[4:] for l in merges[0].splitlines()]
 
-    def run(tag, answer, before_diff=None):
+    def run(tag, answer, before_diff=None, clean=False):
+        """clean: the clone is on origin/main's first commit with no local
+        changes, and the merge block runs after the install block."""
         home = os.path.join(BASE, f"install-home-{tag}")
         origin = os.path.join(BASE, f"origin-{tag}.git")
         clone = os.path.join(home, "src", "keydrop")
@@ -1081,9 +1086,10 @@ def test_install_line():
             f.write("reviewed\n")
         subprocess.run(git + ["-C", other, "commit", "-qam", "reviewed"], **q)
         subprocess.run(git + ["-C", other, "push", "-q", "origin", "HEAD:main"], **q)
-        commit("unpushed\n", False)
-        with open(target, "w") as f:
-            f.write("uncommitted\n")
+        if not clean:
+            commit("unpushed\n", False)
+            with open(target, "w") as f:
+                f.write("uncommitted\n")
         # While the user reads the log, another push lands and gets fetched.
         g = " ".join(shlex.quote(a) for a in git)
         late = (f"printf 'unreviewed\\n' > {shlex.quote(os.path.join(other, 'keydrop'))} && "
@@ -1093,9 +1099,11 @@ def test_install_line():
         at = next(i for i, l in enumerate(lines) if "install -m 0755" in l)
         dl = next(i for i, l in enumerate(lines) if " diff " in l)
         pre = lines[:dl] + ([before_diff] if before_diff else [])
-        script = "\n".join(pre + lines[dl:at] + [late] + lines[at:]) + "\n"
+        script = "\n".join(pre + lines[dl:at] + [late] + lines[at:] + (merge_lines if clean else [])) + "\n"
+        head = lambda c: subprocess.run(git + ["-C", c, "rev-parse", "HEAD"], **q).stdout.decode().strip()
         r = subprocess.run(["/bin/bash", "-e", "-c", script], input=answer,
                            capture_output=True, text=True, env=env)
+        r.head = head(clone) if clean else None
         installed = os.path.join(home, ".local", "bin", "keydrop")
         got = open(installed).read() if os.path.exists(installed) else None
         return r, got, installed
@@ -1118,6 +1126,20 @@ def test_install_line():
     r, got, _ = run("baddiff", "y\n", before_diff=fail_diff)
     check(got is None and "[y/N]" not in r.stdout,
           f"install block neither asks nor installs when git diff fails ({got!r}, {r.stderr.strip()[-120:]!r})")
+    # Install, merge and test blocks in turn, from a clean clone that origin is ahead of.
+    # other-clone's log is old, reviewed ($sha), then the late push.
+    r, got, _ = run("merge-y", "y\n", clean=True)
+    reviewed = subprocess.run(["/usr/bin/git", "-C", os.path.join(BASE, "other-clone-merge-y"), "rev-parse", "HEAD~1"],
+                              capture_output=True, text=True).stdout.strip()
+    check(r.returncode == 0 and got == "reviewed\n" and r.head == reviewed,
+          f"after a y, the merge moves the checkout to the installed commit and the test line passes "
+          f"(exit {r.returncode}, {got!r}, {r.stderr.strip()[-160:]!r})")
+    r, got, _ = run("merge-n", "n\n", clean=True)
+    first = subprocess.run(["/usr/bin/git", "-C", os.path.join(BASE, "other-clone-merge-n"), "rev-parse", "HEAD~2"],
+                           capture_output=True, text=True).stdout.strip()
+    check(r.returncode != 0 and got is None and r.head == first,
+          f"after an n, nothing is installed, the merge leaves the checkout where it was and the "
+          f"test line fails (exit {r.returncode}, {got!r}, head moved: {r.head != first})")
 
 
 OWNER_RAW = f"Tailscale-User-Login: {KD.OWNER_LOGIN}\r\nSec-Fetch-Site: same-origin\r\n"

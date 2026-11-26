@@ -40,16 +40,17 @@ exactly the commit you read.
     mkdir -p ~/.local/bin
     sha= && git -C ~/src/keydrop fetch -q origin && sha=$(git -C ~/src/keydrop rev-parse --verify -q 'origin/main^{commit}') && echo "$sha"
     d=$(mktemp) && git -C ~/src/keydrop diff --text --no-textconv --no-ext-diff --no-renames HEAD "$sha" > "$d" && LC_ALL=C cat -vt "$d" | fold -w "$(tput cols || echo 80)" | less -+S || sha=; rm -f "$d"
-    test -n "$sha" && printf 'install %s? [y/N] ' "$sha" && IFS= read -r a && test "$a" = y && t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && rm -f "$t"
+    test -n "$sha" && printf 'install %s? [y/N] ' "$sha" && IFS= read -r a && test "$a" = y && t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && rm -f "$t" || sha=
 
 The line beginning `sha=` leaves `$sha` empty unless the fetch and the
 lookup both succeed. The `diff` line empties it again if `mktemp`, git or
-the pager fails. It doesn't check `cat` or `fold`: the pipeline's status is
-the pager's. The last line installs nothing when `$sha` is empty, and
-otherwise asks `install <sha>? [y/N]` and installs only if the whole answer
-is `y`, so quitting the
-pager on a diff you don't like and answering anything else installs
-nothing. The `diff`
+the pager fails. By default it doesn't check `cat` or `fold`, since the
+pipeline's status is the pager's (with `pipefail` set, theirs counts too).
+The last line installs nothing when `$sha` is empty, and otherwise asks
+`install <sha>? [y/N]` and installs only if the whole answer is `y`, so
+quitting the pager on a diff you don't like and answering anything else
+installs nothing. Whenever it doesn't install, it empties `$sha`, so the
+`merge` below does nothing. The `diff`
 line is the review: the net change between the commit your checkout is on
 and `$sha`, as changed lines with some context, in every file that differs,
 including `keydrop`, `contrib/` and top-level files such as `.npmrc` or
@@ -86,13 +87,14 @@ installed. `~/.local/bin` needs to be on your PATH.
 Then move the checkout to `$sha` and check it, so the next review starts
 from what's installed:
 
-    git -C ~/src/keydrop merge --ff-only "$sha"
+    test -n "$sha" && git -C ~/src/keydrop merge --ff-only "$sha"
     test "$(git -C ~/src/keydrop rev-parse HEAD)" = "$sha" && s=$(git -C ~/src/keydrop status --porcelain --untracked-files=all) && test -z "$s"
 
-The `merge` is a one-time step: it moves the checkout forward to `$sha`,
+The `merge` is a one-time step. It runs only when `$sha` is set, which
+after the install line means the install succeeded. It moves the checkout forward to `$sha`,
 fails if the checkout has diverged from `$sha`, and does nothing if the
 checkout already contains `$sha`. The `test` line is the check to repeat:
-it fails unless HEAD is exactly `$sha`, `git status` succeeds, and it prints
+it fails unless `$sha` is set and HEAD is exactly `$sha`, `git status` succeeds, and it prints
 nothing: no staged change, no tracked file that git sees as edited, and no
 untracked file outside git's excludes (`.gitignore`, `.git/info/exclude` and
 your global excludes file). `--untracked-files=all` overrides a
@@ -101,10 +103,12 @@ checkout conversions, so it can call a file clean whose bytes on disk differ fro
 checks its own bytes without conversions. Ignored files (`node_modules/`,
 `package.json`, `package-lock.json`, `__pycache__/`) don't show there,
 whoever wrote them, and the filler allows them too; a fetch or merge doesn't
-create them, so delete any you didn't make before installing Playwright. If
-either line fails, the installed `keydrop` is whatever the `install` line wrote; move
-the checkout to `$sha` and clear the local changes before using the filler
-from it.
+create them, so delete any you didn't make before installing Playwright. If you
+declined the install, `$sha` is empty, the `merge` does nothing and the
+`test` line fails: the checkout and the installed `keydrop` are as they
+were. If either line fails after an install, the installed `keydrop` is the
+one the `install` line wrote; move the checkout to `$sha` and clear the
+local changes before using the filler from it.
 
 That matters for `contrib/fill-login.mjs`, which runs from this checkout,
 not from an installed copy: use it only while the `test` line passes, and don't
@@ -124,7 +128,7 @@ check has the same limit: both run in `main()`, after any top-level code in
 the file has already run. The non-ASCII rule
 is there because macOS's case-insensitive filesystem also folds some
 non-ASCII letters: it serves `package.jſon` (a long s) to a lookup for
-`package.json`. The filler's path checks skip untracked and ignored files.
+`package.json`. The path checks inspect tracked paths.
 
 ## Configure
 
@@ -669,9 +673,14 @@ doc that shows its command:
 
 No suite touches a real keychain or a real tailnet. `security` is a fake
 (`tests/fakes.py`) that keeps items in a JSON file, and `tailscale` is a stub
-that keeps the serve config in another JSON file. Pages run on 127.0.0.1, and
-the suites send the headers serve would set. They do bind loopback ports and
-spawn background processes, and they need `plutil` and `git`.
+that keeps the serve config in another JSON file. `keydrop-test` and
+`keydrop-home-test` run pages on 127.0.0.1 ports, send the headers serve
+would set, and spawn background processes. `keydrop-review-test` binds no
+port: it sends each request over a socket pair straight into the page's
+handler. `keydrop-management-test` uses no sockets. `keydrop-home-test` also
+needs `plutil`, `git` and `/usr/sbin/lsof`. Its install case runs the
+README's install block with `less` writing into a pipe, so it checks the
+diff the block prints and its install prompt, not paging in a terminal.
 
 `tests/fill-login-test` always scans the command examples in `README.md`,
 `SPEC.md`, `CONTRIBUTING.md`, the skill and the filler's own header for a
