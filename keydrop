@@ -172,8 +172,9 @@ path in KEYDROP_CONFIG), and environment variables, which win over the file:
     state_dir        KEYDROP_STATE_DIR       default ~/.local/state/keydrop
     launchd_label    KEYDROP_LAUNCHD_LABEL   default local.keydrop.home
     home_port        KEYDROP_HOME_PORT       default 9443
-    tailscale        KEYDROP_TAILSCALE       default: tailscale on PATH, else the first of
-                                             TAILSCALE_CANDIDATES that exists
+    tailscale        KEYDROP_TAILSCALE       used as given when set (not checked); unset:
+                                             tailscale on PATH, else the first of
+                                             TAILSCALE_CANDIDATES that is an executable file
     tailscale_socket KEYDROP_TS_SOCKET       passed as --socket only when set
 
 Test-only overrides: KEYDROP_SECURITY (the `security` binary) and
@@ -262,10 +263,12 @@ LOG_FILE = os.path.join(STATE_DIR, "keydrop.log")
 META_FILE = os.path.join(STATE_DIR, "meta.json")
 ROUTES_FILE = os.path.join(STATE_DIR, "routes.json")   # the ledger: every route keydrop made
 TS_SOCKET = os.path.expanduser(CONFIG["tailscale_socket"]) if CONFIG["tailscale_socket"] else ""
-# Tried in order when the tailscale key is unset and PATH has no tailscale
-# (launchd's PATH has no Homebrew directory): Homebrew on Apple Silicon,
-# Homebrew on Intel or the standalone app's CLI launcher, then the CLI bundled
-# in the Mac app. None found: TAILSCALE is "" and pages refuse to start.
+# Tried in order when the tailscale setting is empty and PATH has no tailscale
+# (for example a launchd job whose PATH lacks the Homebrew directory):
+# Homebrew on Apple Silicon, Homebrew on Intel or the Standalone app's optional
+# CLI integration, then the CLI bundled in the App Store app. Each must be an
+# executable file. None found: TAILSCALE is "" and pages refuse to start.
+# A nonempty tailscale setting is returned as given, without these checks.
 TAILSCALE_CANDIDATES = ("/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale",
                         "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
 
@@ -1117,7 +1120,8 @@ def ts(*args, timeout=15):
     if not TAILSCALE:
         raise FileNotFoundError("no tailscale binary found; set the tailscale config key")
     sock = [f"--socket={TS_SOCKET}"] if TS_SOCKET else []
-    # TAILSCALE_BE_CLI: the Mac app's bundled binary runs as the CLI, never the GUI.
+    # TAILSCALE_BE_CLI=1 asks the Mac app's bundled binary to run in CLI mode
+    # (Tailscale's documented switch; not tested against the bundled app here).
     return subprocess.run([TAILSCALE, *sock, *args],
                           stdin=subprocess.DEVNULL, capture_output=True,
                           text=True, timeout=timeout,
