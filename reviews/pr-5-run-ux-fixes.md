@@ -1164,3 +1164,45 @@ index, which is the behaviour under test. They pass once committed.
   filler.
 - `test_install_line`, the one test that runs the changed README block, was never reached in
   a full home run. Run on its own at umask 077 it passes all nine checks.
+
+## Fix round 1125l: wording from Sol's cold read of 29d09bb
+
+Base b62a14a on card/key-7. Input: Sol's cold read of the 1125k README and SKILL changes,
+two BLOCKING and two NIT, all about what the documented commands claim.
+
+### 1 (BLOCKING): the pager pipeline's status is the pager's
+
+Fixed in wording, not with `pipefail`. README now says the `diff` line empties `$sha` if
+`mktemp`, git or the pager fails, and that it doesn't check `cat` or `fold` because the
+pipeline's status is the pager's. SKILL step 2 says the review command doesn't check `cat`
+or `fold`.
+
+Why not `pipefail`: quitting `less` before the end of a long diff kills `cat` or `fold` with
+SIGPIPE, so with `pipefail` the `diff` line would empty `$sha` and refuse the install after a
+normal review. Checked in zsh: `setopt pipefail; cat -vt big | fold -w 80 | head -1` returns
+141. Setting it in the pasted block would also change the user's shell for the rest of the
+session.
+
+The `; rm -f "$d"` at the end masks the line's status, but `|| sha=` runs before it, so the
+install line still sees the failure. No change there.
+
+### 2 (BLOCKING): SKILL claimed padding cannot push text off screen
+
+Fixed. SKILL step 2 now says what README does: `fold` uses the width measured when the
+command starts, `less -+S` turns off a `-S` in `LESS`, and typing `-S` with line numbers on,
+or narrowing the window while reading, can still hide the last columns of a line.
+
+### 3 (NIT): `read -r a` trims spaces, so ` y ` approved
+
+Fixed: the install line uses `IFS= read -r a`, and README says it installs only if the whole
+answer is `y`. Checked in zsh and bash: with input ` y `, `read -r a` approves and
+`IFS= read -r a` refuses.
+
+`test_install_line` adds the answer ` y ` to the answers that must install nothing. Run alone
+at umask 077 (load 18): against the b62a14a README, 1 failure (` y ` installed); against this
+README, 0 failures, exit 0.
+
+### 4 (NIT): "first line" pointed at `mkdir -p`
+
+Fixed: README says "the line beginning `sha=`", and SKILL step 2 says "its line beginning
+`sha=`".
