@@ -187,7 +187,7 @@ const NPM_FILES = ["package.json", "package-lock.json", "npm-shrinkwrap.json", "
 // A reason to refuse this file or its checkout, or null. It refuses:
 // - this file holding any byte other than printable ASCII and newline. A
 //   control byte such as ESC can hide a line from a person reading the diff
-//   in a terminal (the README's review command pipes through cat -v for that);
+//   in a terminal (the README's review command pipes through cat -vt for that);
 // - this file not being inside a git checkout (no .git above it, after Node
 //   resolves symlinks), since none of the checks below could run.
 // In the nearest git checkout above this file it refuses:

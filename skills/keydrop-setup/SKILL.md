@@ -114,11 +114,13 @@ implementation:
    `<sha>`, both written out, since your shell variables don't exist in
    their terminal: `d=$(mktemp) && git -C ~/src/keydrop diff --text
    --no-textconv --no-ext-diff --no-renames <base> <sha> > "$d" && LC_ALL=C
-   cat -vt "$d" | fold -w 80 | less; rm -f "$d"`. On a first install, use
-   git's empty tree `4b825dc642cb6eb9a060e54bf8d69288fbee4904` as `<base>`.
-   `cat -vt` shows escape codes and tabs as visible text and `fold` keeps
-   every line on screen, so nothing can hide a line or the end of one, and
-   if git fails they see its error rather than an empty pager. Don't run it
+   cat -vt "$d" | fold -w "$(tput cols || echo 80)" | less -+S; rm -f "$d"`.
+   On a first install, use git's empty tree
+   `4b825dc642cb6eb9a060e54bf8d69288fbee4904` as `<base>`. `cat -vt` shows
+   escape codes and tabs as visible text, and `fold` with `less -+S` wraps
+   every line at their screen width, so an escape code can't hide a line and
+   padding can't push the end of one off screen. If git fails they see its
+   error rather than an empty pager. Don't run it
    yourself and don't relay or summarise the diff. Tell them the diff shows
    files as git stores them, and a `.gitattributes` rule can change the
    bytes a checkout writes; keydrop tracks none, so a diff that adds one is a

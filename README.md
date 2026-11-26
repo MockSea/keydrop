@@ -39,11 +39,15 @@ exactly the commit you read.
 
     mkdir -p ~/.local/bin
     sha= && git -C ~/src/keydrop fetch -q origin && sha=$(git -C ~/src/keydrop rev-parse --verify -q 'origin/main^{commit}') && echo "$sha"
-    d=$(mktemp) && git -C ~/src/keydrop diff --text --no-textconv --no-ext-diff --no-renames HEAD "$sha" > "$d" && LC_ALL=C cat -vt "$d" | fold -w 80 | less; rm -f "$d"
-    test -n "$sha" && t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && rm -f "$t"
+    d=$(mktemp) && git -C ~/src/keydrop diff --text --no-textconv --no-ext-diff --no-renames HEAD "$sha" > "$d" && LC_ALL=C cat -vt "$d" | fold -w "$(tput cols || echo 80)" | less -+S || sha=; rm -f "$d"
+    test -n "$sha" && printf 'install %s? [y/N] ' "$sha" && read -r a && test "$a" = y && t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && rm -f "$t"
 
 The first line leaves `$sha` empty unless the fetch and the lookup both
-succeed, and the last line installs nothing when it's empty. The `diff`
+succeed. The `diff` line empties it again if git or the pager fails. The
+last line installs nothing when it's empty, and otherwise asks
+`install <sha>? [y/N]` and installs only if you type `y`, so quitting the
+pager on a diff you don't like and answering anything else installs
+nothing. The `diff`
 line is the review: the net change between the commit your checkout is on
 and `$sha`, as changed lines with some context, in every file that differs,
 including `keydrop`, `contrib/` and top-level files such as `.npmrc` or
@@ -54,11 +58,14 @@ as text, so a `.gitattributes` in the commit can't reduce a file to "Binary
 files differ", and print a renamed file as a deletion and an addition, so
 its content shows. `cat -vt` prints control and non-ASCII bytes, tabs
 included, as visible `^[`, `^I` and `M-` sequences, so an escape code in a
-file can't hide a line from you in the terminal. `fold -w 80` breaks every
-line at 80 columns, so a line padded out past the edge of the screen can't
-hide its end, whatever your `LESS` setting or pager says about wrapping;
-`less -+S` would only override the setting less starts with, not `-S`
-typed while reading. The diff shows each file as
+file can't hide a line from you in the terminal. `fold` breaks every line
+at your terminal's width (`tput cols`, or 80 if that fails), and `less -+S`
+turns off a `-S` in your `LESS` setting, so a line padded out past the edge
+of the screen wraps instead of hiding its end. The two cover different
+cases: `fold` still holds if you type `-S` while reading, and `-+S` holds
+when line numbers (`-N`) take some of the width. Typing `-S` with line
+numbers on, or narrowing the window while reading, can still hide the last
+columns of a line. The diff shows each file as
 git stores it, which is not always the bytes a checkout writes: a
 `.gitattributes` rule (such as `working-tree-encoding`, `eol`, `ident` or an
 lfs filter) changes them on checkout. keydrop tracks no `.gitattributes`, so
