@@ -1296,3 +1296,19 @@ SKILL doesn't repeat the install line, so it is unchanged.
 - keydrop-test: exit 1 both times, `TimeoutError` on a localhost request, first in
   `test_vault_local`, then in `test_spec_credential`. This round changes only README.md and
   keydrop-home-test, and keydrop-test reads neither. It passed on a79b6f8 at load 12 to 21.
+
+## Fix round 1125o
+
+Base 3b94df2 on card/key-7. Input: Sol's recheck of 324696e. README prose under the install
+commands only. The command lines and tests are unchanged.
+
+- "removes its temporary file afterwards" now says the line tries to remove it and that the
+  attempt never changes `$sha`, whether or not it works. The sentence about emptying `$t`
+  first, so it only targets a file the line made, stays.
+- "installs only if the whole answer is `y`" now says it installs only if the answer `read`
+  returns is `y`, which is what `test "$a" = y` checks.
+- Sol's blocker 2 (`~/.local/bin/keydrop` being a directory) is out of scope by decision and
+  not acted on.
+
+Tests: not run. keydrop-home-test reads only the README's indented command blocks, and those
+are byte-identical to 3b94df2 (checked by diffing the indented lines before and after).

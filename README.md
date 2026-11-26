@@ -47,12 +47,13 @@ lookup both succeed. The `diff` line empties it again if `mktemp`, git or
 the pager fails. By default it doesn't check `cat` or `fold`, since the
 pipeline's status is the pager's (with `pipefail` set, theirs counts too).
 The last line installs nothing when `$sha` is empty, and otherwise asks
-`install <sha>? [y/N]` and installs only if the whole answer is `y`, so
-quitting the pager on a diff you don't like and answering anything else
-installs nothing. Whenever it doesn't install, it empties `$sha`, so the
-`merge` below does nothing. It removes its temporary file afterwards, and
-whether that removal works doesn't affect `$sha`: it starts by emptying `$t`,
-so it only ever removes a file it made itself. The `diff`
+`install <sha>? [y/N]` and installs only if the answer `read` returns is
+`y`, so quitting the pager on a diff you don't like and answering anything
+else installs nothing. Whenever it doesn't install, it empties `$sha`, so
+the `merge` below does nothing. Afterwards it tries to remove its temporary
+file, and that attempt never changes `$sha`, whether or not it works. It
+starts by emptying `$t`, so it only ever targets a file it made itself. The
+`diff`
 line is the review: the net change between the commit your checkout is on
 and `$sha`, as changed lines with some context, in every file that differs,
 including `keydrop`, `contrib/` and top-level files such as `.npmrc` or
