@@ -1077,3 +1077,90 @@ All seven checked against 0694cb3; all seven hold.
   difference with the same outcome for anyone installing Playwright.
 - **9, not fixed, non-blocking.** Sol calls the existing `status` text accurate shorthand; the
   reap is internal.
+
+## Fix round 1125k: pager width, install prompt
+
+Base ea0d025 on card/key-7. Input: two Lows from the security re-review of ea0d025, both in
+the documented commands, and the leftover `cat -v` in a filler comment.
+
+### Low 1: `fold -w 80` only covered terminals at least 80 columns wide
+
+Fixed in the docs (README install block and prose, SKILL step 2). The pager line is now
+`LC_ALL=C cat -vt "$d" | fold -w "$(tput cols || echo 80)" | less -+S`, so both fixes the
+review offered are in, because each covers a case the other misses:
+
+- `fold` to the terminal width holds if `-S` is typed while reading.
+- `less -+S` holds when `LESS` has `-S` together with `-N`: line numbers take about eight
+  columns, so a line folded to the full width is still cut.
+- Not covered, and README says so: typing `-S` with line numbers on, or narrowing the window
+  while reading.
+
+`tput cols` is written without `2>/dev/null`. macOS's `tput` reads the window size from its
+stderr, so with stderr sent to `/dev/null` it falls back to terminfo's 80 on any terminal.
+Checked in a 70-column pseudo-terminal: `$(tput cols 2>/dev/null || echo 80)` prints 80,
+`$(tput cols || echo 80)` prints 70. With no `TERM`, `tput` fails and the `|| echo 80` branch
+gives 80 (its error goes to stderr).
+
+The "whatever your `LESS` setting" claim is gone. README now says what each part covers and
+what still hides a line end.
+
+Repro: a file whose one line is 63 or 72 `x` then `PAYLOAD`, paged in a 70-column
+pseudo-terminal (Python `pty`, `TERM=xterm`), quit with `q`, counting `PAYLOAD` on screen:
+
+| pipeline | LESS=-S | LESS=-SN |
+|---|---|---|
+| `fold -w 80 \| less` (ea0d025), 72 x | 0 (hidden) | 0 (hidden) |
+| `fold -w "$(tput cols 2>/dev/null \|\| echo 80)" \| less`, 72 x | 0 (hidden) | 0 (hidden) |
+| `fold -w "$(tput cols \|\| echo 80)" \| less`, 63 x | 1 | 0 (hidden) |
+| `fold -w "$(tput cols \|\| echo 80)" \| less -+S`, 72 x and 63 x | 1 | 1 |
+
+### Low 2 (pre-existing): installing didn't depend on the review
+
+Fixed in the README install block:
+
+- The `diff` line ends `|| sha=`, so a failed `mktemp`, git or pager empties `$sha`.
+- The install line is now `test -n "$sha" && printf 'install %s? [y/N] ' "$sha" && read -r a
+  && test "$a" = y && ...`, so it installs only after a typed `y`.
+- SKILL step 2 is unchanged: the agent already waits for the user's yes.
+
+Repro, zsh on a 70-column pseudo-terminal: a throwaway HOME, a clone, and an origin with a
+commit adding `bad`. The README block runs as one `zsh -f -c` script. The driver quits the
+pager with `q` once the diff shows, then answers the prompt.
+
+- ea0d025 block, answer `n`: no prompt, installed `bad`, exit 0. Same with `y`.
+- New block, answer `n`: prompt `install <sha>? [y/N]`, nothing installed, exit 1.
+- New block, answer `y`: prompt, installed `bad`, exit 0.
+
+`keydrop-home-test`'s `test_install_line` now feeds `y` on stdin and adds four cases, each in
+its own throwaway HOME: answers `n`, empty and `yes` install nothing, and a `git` function
+that fails only `diff` gets no prompt and no install. Against the ea0d025 README the test
+reports 5 failures (the prompt check, the three answers, the failed diff); against this
+README, 0.
+
+### Filler comment
+
+`contrib/fill-login.mjs` line 190 now says the review command pipes through `cat -vt`.
+
+### Tests
+
+Run on 29d09bb (this round's code commit). A first run on the uncommitted tree failed three
+fill-login-test checks with exit 3: the filler refuses its own file when it differs from the
+index, which is the behaviour under test. They pass once committed.
+
+| suite | umask 077 | umask 022 |
+|---|---|---|
+| fill-login-test | exit 0 | exit 0 |
+| keydrop-management-test | exit 0 | exit 0 |
+| keydrop-review-test | exit 0 | exit 0 |
+| keydrop-test | exit 1 (load 26 to 37); retry exit 1 (load 13 to 30) | exit 1 (load 30 to 43) |
+| keydrop-home-test | exit 1 (load 26 to 29); retry exit 1 (load 13 to 23) | exit 1 (load 28 to 34) |
+
+- The load averages in this run were two to three times those of the 1125j run.
+- keydrop-test: the first runs time out on a localhost request in `test_local_flow`. On the
+  retry, the only failure is the ps watcher control, which polls `ps` for 5 seconds for a
+  canary on argv.
+- keydrop-home-test: timeouts on localhost requests in `test_stale_after_restart` (077),
+  a `get` (022) and `test_route_check_home` (retry). None of these read the README or the
+  filler.
+- `test_install_line`, the one test that runs the changed README block, was never reached in
+  a full home run. Run on its own at umask 077 it passes all nine checks.
