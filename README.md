@@ -40,7 +40,7 @@ exactly the commit you read.
     mkdir -p ~/.local/bin
     sha= && git -C ~/src/keydrop fetch -q origin && sha=$(git -C ~/src/keydrop rev-parse --verify -q 'origin/main^{commit}') && echo "$sha"
     d=$(mktemp) && git -C ~/src/keydrop diff --text --no-textconv --no-ext-diff --no-renames HEAD "$sha" > "$d" && LC_ALL=C cat -vt "$d" | fold -w "$(tput cols || echo 80)" | less -+S || sha=; rm -f "$d"
-    test -n "$sha" && printf 'install %s? [y/N] ' "$sha" && IFS= read -r a && test "$a" = y && t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && rm -f "$t" || sha=
+    t=; test -n "$sha" && printf 'install %s? [y/N] ' "$sha" && IFS= read -r a && test "$a" = y && t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop || sha=; test -z "$t" || rm -f "$t"
 
 The line beginning `sha=` leaves `$sha` empty unless the fetch and the
 lookup both succeed. The `diff` line empties it again if `mktemp`, git or
@@ -50,7 +50,9 @@ The last line installs nothing when `$sha` is empty, and otherwise asks
 `install <sha>? [y/N]` and installs only if the whole answer is `y`, so
 quitting the pager on a diff you don't like and answering anything else
 installs nothing. Whenever it doesn't install, it empties `$sha`, so the
-`merge` below does nothing. The `diff`
+`merge` below does nothing. It removes its temporary file afterwards, and
+whether that removal works doesn't affect `$sha`: it starts by emptying `$t`,
+so it only ever removes a file it made itself. The `diff`
 line is the review: the net change between the commit your checkout is on
 and `$sha`, as changed lines with some context, in every file that differs,
 including `keydrop`, `contrib/` and top-level files such as `.npmrc` or
