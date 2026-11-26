@@ -1206,3 +1206,64 @@ README, 0 failures, exit 0.
 
 Fixed: README says "the line beginning `sha=`", and SKILL step 2 says "its line beginning
 `sha=`".
+
+## Fix round 1125m
+
+Base d3cb291 on card/key-7. Input: Sol's cold review of d3cb291, three BLOCKING and three NIT.
+Fixes in a79b6f8.
+
+### 1 (BLOCKING): declining the install still let the merge advance the checkout
+
+Fixed. The install line now ends in `|| sha=`, so any run that doesn't install (an empty
+`$sha`, an answer other than `y`, or a failed `mktemp`, `git show` or `install`) empties
+`$sha`. The merge line is now `test -n "$sha" && git -C ~/src/keydrop merge --ff-only "$sha"`.
+The `test` line already failed on an empty `$sha` (HEAD never equals the empty string); README
+now says so. README also says that after a declined install the checkout and the installed
+`keydrop` are as they were.
+
+`test_install_line` runs the install block and then the merge block from a clean clone that
+origin is ahead of:
+
+- Answer `y`: exit 0, `keydrop` installed as the reviewed commit, checkout HEAD is that commit.
+- Answer `n`: exit 1, nothing installed, checkout HEAD unchanged.
+
+Run alone at umask 077: against the d3cb291 README the `n` case fails (exit 0, HEAD moved);
+against this README all 12 checks pass, exit 0.
+
+### 2 (BLOCKING): the SKILL review command's status was `rm -f`'s
+
+Fixed. The command now ends `less -+S; rc=$?; rm -f "$d"; echo "review exit $rc"`. The user
+runs it in their own terminal, so its exit status never reaches the agent; the printed line
+does. SKILL step 2 tells the agent to ask for that line and install only on `review exit 0`
+plus a yes, and to run the merge only after the install succeeds.
+
+Checked in zsh and bash against this repo: a valid base prints `review exit 0`; a base that
+doesn't exist prints `review exit 128`.
+
+### 3 (BLOCKING): "path checks skip untracked and ignored files"
+
+Fixed. The filler lists paths with `git ls-files -z`, so a tracked file is checked even when
+an ignore rule matches it. README now says "The path checks inspect tracked paths."
+
+### 4 (NIT): the pipeline's status is the pager's only by default
+
+Fixed in README and SKILL: by default the line doesn't check `cat` or `fold`, and with
+`pipefail` set their status counts too.
+
+### 5 (NIT): the test paragraph called every suite loopback
+
+Fixed. README now says keydrop-test and keydrop-home-test run pages on 127.0.0.1 ports;
+keydrop-review-test binds no port and uses socket pairs; keydrop-management-test uses no
+sockets. keydrop-home-test needs `plutil`, `git` and `/usr/sbin/lsof`, and its install case
+pipes `less` output, so it checks the printed diff and the prompt, not paging in a terminal.
+
+### 6 (NIT): SKILL implied the suites cover every Spec 10.2 check
+
+Fixed. SKILL step 4 says the suites cover C-19 (exact copy and status of every 7.2 state)
+only in part, and to check the rest by hand by opening each state's page and comparing it
+with 7.2.
+
+### Tests (a79b6f8, umask 077, load 12 to 21)
+
+All five exit 0: fill-login-test, keydrop-management-test, keydrop-review-test, keydrop-test,
+keydrop-home-test (including both new merge checks).
