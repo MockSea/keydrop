@@ -23,19 +23,27 @@ needed to build, run or test, and is left alone.
 
 ### What the fix does
 
-- `TAILSCALE_CANDIDATES` lists `/opt/homebrew/bin/tailscale`,
-  `/usr/local/bin/tailscale` (Homebrew on Intel, and the standalone Tailscale
-  app's CLI launcher) and `/Applications/Tailscale.app/Contents/MacOS/Tailscale`
-  (the CLI bundled in the Mac app, per Tailscale's macOS CLI docs).
-  `find_tailscale()` uses the `tailscale` key, else `tailscale` on PATH, else
-  the first candidate that is an executable file, else "".
-- With none found, `request`, `vault` and `home` refuse to start with a
-  message naming the `tailscale` key; `ts()` raises instead of running an
-  empty path; `keydrop config` shows "(not found ...)".
-- `ts()` sets `TAILSCALE_BE_CLI=1`, so the Mac app's bundled binary runs as
-  the CLI rather than opening the GUI.
-- The docstring and README "Configure" describe the lookup and recommend
-  setting `tailscale` to a full path under launchd.
+- `TAILSCALE_CANDIDATES` lists `/opt/homebrew/bin/tailscale` (Homebrew on
+  Apple Silicon), `/usr/local/bin/tailscale` (Homebrew on Intel, and where the
+  Standalone Tailscale app installs its optional CLI integration) and
+  `/Applications/Tailscale.app/Contents/MacOS/Tailscale` (the CLI bundled in
+  the App Store app, per Tailscale's macOS CLI docs).
+- `find_tailscale()` returns a nonempty `tailscale` setting (config file or
+  `KEYDROP_TAILSCALE`) as given, without checking it. Only when the setting is
+  empty does it look further: `tailscale` on PATH, else the first candidate
+  that is a file and executable, else "". A wrong configured path is not
+  caught at startup; commands that talk to Tailscale then fail with
+  `tailscale not reachable`.
+- When the lookup returns "", `request`, `vault` and `home` refuse to start
+  with a message naming the `tailscale` setting; `ts()` raises instead of
+  running an empty path; `keydrop config` shows "(not found ...)".
+- `ts()` passes `TAILSCALE_BE_CLI=1` in the child's environment, which
+  Tailscale documents as the way to make the App Store app's bundled binary
+  run in CLI mode. That was not tested against the bundled app (see below).
+- The docstring and README "Configure" describe the lookup. The README notes
+  that the supplied LaunchAgent sets no PATH, and recommends setting
+  `tailscale` to a full path when the job's PATH lacks the Homebrew directory
+  and the binary is elsewhere.
 - `tests/keydrop-management-test` gains `TailscaleLookup` (5 tests).
 
 Not verified: the Mac app path against a real install (no Tailscale app on
@@ -53,24 +61,33 @@ Clone: `git clone -b card/key-10 /Users/<user>/projects/keydrop` into an empty
 scratch HOME as `~/src/keydrop` (a local clone, so `origin` is the local
 repository). Every command ran under `env -i` with only `HOME` (the scratch
 directory), `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `TMPDIR` and `LANG`, so
-python3 was `/usr/bin/python3` 3.9.6. The README install block was run with
-`origin/card/key-10` in place of `origin/main`, since this branch is not on
-main yet. Checked at commit `2701b06` (the fix; this note is docs only).
+python3 was `/usr/bin/python3` 3.9.6. That PATH does not include
+`~/.local/bin`, so the installed copy was run by its absolute path,
+`~/.local/bin/keydrop`, rather than as bare `keydrop`. The README install
+block was run with `origin/card/key-10` in place of `origin/main`, since this
+branch is not on main yet. Checked at commit `36b1935` (this note, committed
+after it, is docs only).
 
 | Command | Exit |
 |---|---|
 | `mkdir -p ~/.local/bin` | 0 |
 | `git -C ~/src/keydrop fetch -q origin` | 0 |
-| `sha=$(git -C ~/src/keydrop rev-parse origin/card/key-10)` | 0, 2701b06c |
+| `sha=$(git -C ~/src/keydrop rev-parse origin/card/key-10)` | 0, 36b19356 |
 | `git -C ~/src/keydrop log -p HEAD.."$sha" -- keydrop` | 0, empty (first install) |
-| `t=$(mktemp) && git ... show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && rm -f "$t"` | 0 |
+| `t=$(mktemp) && git ... show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop` | 0 |
 | `git -C ~/src/keydrop merge --ff-only "$sha"` | 0 |
-| `keydrop config`, no config file | 0; tailscale found at `/opt/homebrew/bin/tailscale` through the candidate list (not on PATH) |
-| `keydrop config` with `{"owner_login": "you@example.com"}` | 0 |
-| `keydrop status` | 0, "no pending requests" |
-| `tests/keydrop-test` | 0, all passed, 222 s, load 12.6 |
-| `tests/keydrop-home-test` | 0, all passed (0 failed), 238 s |
-| `tests/keydrop-management-test` | 0, 46 tests OK |
-| `tests/keydrop-review-test` | 0, 40 tests OK |
+| `~/.local/bin/keydrop config`, no config file | 0; tailscale found at `/opt/homebrew/bin/tailscale` through the candidate list (not on PATH) |
+| `~/.local/bin/keydrop config` with `{"owner_login": "you@example.com"}` | 0 |
+| `~/.local/bin/keydrop status` | 0, "no pending requests" |
+| `tests/keydrop-test` (first run) | 1, 114 s, load about 22: `socket.timeout: timed out` from urllib after "kdtest-outside-* item deleted" (the 5-second HTTP timeout) |
+| `tests/keydrop-home-test` (first run) | 1, 533 s: `FAIL past 60 requests a minute: bare 429`, `FAIL flooded wrong-token requests aren't counted`, then `socket.timeout: timed out` |
+| `tests/keydrop-management-test` | 0, 46 tests OK, 131 s |
+| `tests/keydrop-review-test` | 0, 40 tests OK, 37 s |
+@@RERUN@@
 
-No failure output.
+Both first-run failures are the load flake the repo's test notes describe
+(5-second HTTP timeout; `test_flood`'s two rate-limit checks); other test
+suites were running on the same machine at the time. The only change since
+`2701b06`, where all four suites passed, is comments and the module
+docstring: the parsed code of `keydrop` is identical and `tests/` is
+unchanged.

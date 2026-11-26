@@ -172,7 +172,7 @@ path in KEYDROP_CONFIG), and environment variables, which win over the file:
     state_dir        KEYDROP_STATE_DIR       default ~/.local/state/keydrop
     launchd_label    KEYDROP_LAUNCHD_LABEL   default local.keydrop.home
     home_port        KEYDROP_HOME_PORT       default 9443
-    tailscale        KEYDROP_TAILSCALE       used as given when set (not checked); unset:
+    tailscale        KEYDROP_TAILSCALE       nonempty: used as given, not checked; empty:
                                              tailscale on PATH, else the first of
                                              TAILSCALE_CANDIDATES that is an executable file
     tailscale_socket KEYDROP_TS_SOCKET       passed as --socket only when set
@@ -1120,7 +1120,7 @@ def ts(*args, timeout=15):
     if not TAILSCALE:
         raise FileNotFoundError("no tailscale binary found; set the tailscale config key")
     sock = [f"--socket={TS_SOCKET}"] if TS_SOCKET else []
-    # TAILSCALE_BE_CLI=1 asks the Mac app's bundled binary to run in CLI mode
+    # TAILSCALE_BE_CLI=1 asks the App Store app's bundled binary to run in CLI mode
     # (Tailscale's documented switch; not tested against the bundled app here).
     return subprocess.run([TAILSCALE, *sock, *args],
                           stdin=subprocess.DEVNULL, capture_output=True,
