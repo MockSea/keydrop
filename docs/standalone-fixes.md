@@ -83,11 +83,15 @@ after it, is docs only).
 | `tests/keydrop-home-test` (first run) | 1, 533 s: `FAIL past 60 requests a minute: bare 429`, `FAIL flooded wrong-token requests aren't counted`, then `socket.timeout: timed out` |
 | `tests/keydrop-management-test` | 0, 46 tests OK, 131 s |
 | `tests/keydrop-review-test` | 0, 40 tests OK, 37 s |
-@@RERUN@@
+| `tests/keydrop-test` (rerun, new clone at 586459e) | 1, 64 s, load about 17: same `socket.timeout` at the same submit (test line 536) |
+| `tests/keydrop-home-test` (rerun, new clone at 586459e) | 1, 295 s: `socket.timeout: timed out` |
+| Control: `tests/keydrop-test` in the same clean environment at `e824563` (origin/main), `2701b06` and `586459e` | 1, 1, 1 (load 15 to 24); each a `socket.timeout` from the 5-second HTTP timeout, at different steps (test lines 676, 676, 984) |
 
 Both first-run failures are the load flake the repo's test notes describe
 (5-second HTTP timeout; `test_flood`'s two rate-limit checks); other test
 suites were running on the same machine at the time. The only change since
 `2701b06`, where all four suites passed, is comments and the module
 docstring: the parsed code of `keydrop` is identical and `tests/` is
-unchanged.
+unchanged. origin/main fails the same way under the same load, and the
+failing step moves between runs. keydrop-test and keydrop-home-test still
+need a clean run on a quiet machine (load under about 15) before merge.
