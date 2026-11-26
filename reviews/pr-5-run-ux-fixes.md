@@ -1267,3 +1267,32 @@ with 7.2.
 
 All five exit 0: fill-login-test, keydrop-management-test, keydrop-review-test, keydrop-test,
 keydrop-home-test (including both new merge checks).
+
+## Fix round 1125n
+
+Base 9517a9d on card/key-7. Input: Sol's recheck (all six 1125m items fixed) and one new
+blocker. Fix in 324696e.
+
+### 1 (BLOCKING): a failed `rm -f "$t"` emptied `$sha` after a good install
+
+`... && install ... && rm -f "$t" || sha=` ran `sha=` when the install succeeded and only the
+removal failed, so the merge was skipped though the binary had been replaced. The line is now
+`t=; test -n "$sha" && ... && install -m 0755 "$t" ~/.local/bin/keydrop || sha=; test -z "$t" || rm -f "$t"`.
+It empties `$t` first, so a `$t` left from an earlier run is never removed, and it never calls
+`rm` with an empty argument. README's description says the removal doesn't affect `$sha`.
+SKILL doesn't repeat the install line, so it is unchanged.
+
+`test_install_line` adds a case: `rm` fails on the temp file after an install, run without
+`bash -e` as in an interactive shell. Run alone at umask 077:
+
+- Against the 9517a9d README: it fails (exit 1, binary installed, merge skipped).
+- Against this README: every check passes, exit 0.
+
+### Tests (324696e, umask 077, load 15 to 24, with another pod's keydrop suites running)
+
+- fill-login-test, keydrop-management-test, keydrop-review-test: exit 0.
+- keydrop-home-test: the first run had 3 rate-limit timing failures and passed every install
+  check, including the new one. The retry exited 0.
+- keydrop-test: exit 1 both times, `TimeoutError` on a localhost request, first in
+  `test_vault_local`, then in `test_spec_credential`. This round changes only README.md and
+  keydrop-home-test, and keydrop-test reads neither. It passed on a79b6f8 at load 12 to 21.
