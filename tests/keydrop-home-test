@@ -1165,6 +1165,17 @@ def test_install_line():
               f"when ~/.local/bin/keydrop is a {'directory' if tag == 'dir' else 'link to a directory'}, "
               f"nothing is installed into it, it doesn't ask, and the merge doesn't run "
               f"(exit {r.returncode}, inside {inside}, head moved: {r.head != first})")
+    # The directory appears while the prompt is open, after the check:
+    # install(1) puts the file inside it and succeeds, and the cmp after it
+    # empties $sha so the merge doesn't run.
+    late_dir = 'read() { mkdir -p ~/.local/bin/keydrop; builtin read "$@"; }'
+    r, got, installed = run("merge-dir-at-prompt", "y\n", before_diff=late_dir, clean=True, errexit=False)
+    first = subprocess.run(["/usr/bin/git", "-C", os.path.join(BASE, "other-clone-merge-dir-at-prompt"), "rev-parse", "HEAD~2"],
+                           capture_output=True, text=True).stdout.strip()
+    check(r.returncode != 0 and got is None and os.path.isdir(installed) and r.head == first
+          and "[y/N]" in r.stdout,
+          f"when ~/.local/bin/keydrop becomes a directory while the prompt is open, the merge doesn't run "
+          f"(exit {r.returncode}, head moved: {r.head != first})")
     r, got, _ = run("merge-n", "n\n", clean=True)
     first = subprocess.run(["/usr/bin/git", "-C", os.path.join(BASE, "other-clone-merge-n"), "rev-parse", "HEAD~2"],
                            capture_output=True, text=True).stdout.strip()
