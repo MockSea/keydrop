@@ -1312,3 +1312,79 @@ commands only. The command lines and tests are unchanged.
 
 Tests: not run. keydrop-home-test reads only the README's indented command blocks, and those
 are byte-identical to 3b94df2 (checked by diffing the indented lines before and after).
+
+## Round 1129
+
+Base ec61175 on card/key-7. Input: the 2026-11-29 review sweep's KEY-7 items and Sol's blocker 2
+from the 1125n recheck, which this round no longer treats as out of scope.
+
+### 1. An inherited DEBUG reached Playwright and the browser
+
+`DEBUG=pw:api` logs each `fill()` with its argument, and `DEBUG_FILE` writes that log to disk.
+Checked against playwright-core 1.64.1 with a dummy value: the log line is
+`pw:api   fill("dummy-secret-9f3a")`. The filler now deletes `DEBUG`, `DEBUG_FILE`, `PWDEBUG`
+and `PWDEBUGIMPL` from `process.env` before `loadPlaywright()`. The browser inherits that
+environment. The README's filler section says so.
+
+fill-login-test adds two checks:
+
+- `test_debug_env_is_dropped`: a fake playwright in an untracked node_modules records which of
+  the four variables it sees at import and in the environment given to the browser. Both lists
+  must be empty.
+- In `test_in_the_browser`: a real login under `DEBUG=pw:*` and `DEBUG_FILE`. Neither value may
+  appear in stderr or the debug file.
+
+Break-it, with the delete line removed: both fail. The fake saw all four variables at import
+and at launch, and the debug file grew to 1,280,646 bytes. With the line in place, all pass and
+the debug file is 0 bytes.
+
+### 2. `~/.local/bin/keydrop` as a directory let the install "succeed"
+
+macOS `install` has no `-T`, so a directory target gets the file put inside it and exits 0.
+`$sha` stayed set and the merge ran. The install line now has two guards:
+
+- Before the prompt, it refuses with `~/.local/bin/keydrop is a directory; not installing`
+  when the path is a directory or a link to one.
+- After `install`, it runs `cmp -s "$t" ~/.local/bin/keydrop`. If the path became a directory
+  while the prompt was open, the comparison fails, which empties `$sha` and skips the merge.
+
+test_install_line adds three cases: a directory, a link to a directory, and a directory created
+by an overridden `read` at the prompt. Break-it:
+
+- On the ec61175 README the first two fail: exit 0, a `tmp.*` file inside the directory, HEAD
+  moved.
+- On the 5310abb README, which had only the pre-prompt check, the third fails: exit 0, HEAD moved.
+
+### 3. run's no-field test matched any exit 2
+
+`test_credential_without_field_is_refused` now asserts the exact stderr,
+`keydrop: Credentials require run <name> --field <name> (one or more).`. That message is printed
+only at keydrop:2813.
+
+### Sol
+
+- sol-1129 (5310abb), with A and C clean:
+  - Blocker: the directory check ran only before the prompt. Fixed in cde7dbd with the `cmp`.
+  - Nit: "only ever targets a file it made" was too strong. Narrowed to the path this run's
+    `mktemp` returned.
+- sol-1129-recheck (cde7dbd): the prompt-time race is closed, and the new case fails on 5310abb.
+  - Blocker against the claim "`$sha` is set iff an executable is at the path": declined.
+    It names a byte-identical 0644 file swapped in between `install` and `cmp`, or a removal
+    or `chmod` after `cmp`. Each is the user changing their own `~/.local/bin` during or after
+    the line, which no line can rule out. The README doesn't make the "iff" claim.
+  - Nits: say the directory check runs before the prompt, and that a failed comparison leaves
+    the copied file in the directory and skips the merge. Both done, in prose only.
+
+### Tests (final tree, umask default)
+
+The host load didn't stay under 8. It dropped to 7.87 at 22:05 and was back to 9.5 by the time
+keydrop-test started.
+
+| suite | load (1 min) | result |
+|---|---|---|
+| fill-login-test, Playwright 1.64.1 via absolute NODE_PATH, chromium-1248 | 10 to 13 | exit 0, 68 ok, 0 skipped |
+| keydrop-home-test (cde7dbd, same command blocks) | 9.6 to 13.4 | exit 0, 490 ok |
+| keydrop-test (cde7dbd) | 9.5 to 9.6 | exit 1 after 161 ok: `TimeoutError`, the 5 s urlopen on a vault `delete-confirm` POST in `test_vault_local` |
+| keydrop-test, urlopen timeout raised to 30 s locally (not committed) | 11.8 to 13 | exit 0, 310 ok |
+| keydrop-management-test | about 12 | exit 0, 52 tests |
+| keydrop-review-test | about 12 | exit 0 |
