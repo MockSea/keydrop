@@ -74,6 +74,7 @@ const SETTLE_MS = 2_000;          // after a submit, before looking at the resul
 const POLL_MS = 500;
 const DEFAULT_TIMEOUT_S = 300;    // long enough for a person to find their phone
 const STDIN_MAX = 64 * 1024;
+const DEBUG_VARS = ["DEBUG", "DEBUG_FILE", "PWDEBUG", "PWDEBUGIMPL"];
 
 // Exit codes: 0 looked signed in; 1 didn't, or SIGINT, SIGTERM or SIGHUP
 // arrived after the browser started (before that, or any other signal that
@@ -376,6 +377,11 @@ async function main() {
   // The credential knows its site: refuse to type it into a different one.
   const stored = loginOrigin(cred.url, "the credential's url", opts.httpLocal);
   if (stored !== opts.origin) fail("--url is not the credential's site", EXIT.usage);
+  // Playwright's debug logging reads these when it loads, and the browser
+  // inherits this process's environment. DEBUG=pw:api logs each fill() with
+  // its value and DEBUG_FILE writes that log to a file, so an inherited one
+  // would record the password; PWDEBUG opens the inspector on every action.
+  for (const k of DEBUG_VARS) delete process.env[k];
   const chromium = await loadPlaywright();
   if (!chromium) {
     fail("Playwright isn't installed where this script looks. The README's \"Playwright\""

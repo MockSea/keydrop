@@ -1057,9 +1057,10 @@ def test_install_line():
     lines = [l[4:] for l in blocks[0].splitlines()]
     merge_lines = [l[4:] for l in merges[0].splitlines()]
 
-    def run(tag, answer, before_diff=None, clean=False, errexit=True):
+    def run(tag, answer, before_diff=None, clean=False, errexit=True, prep=None):
         """clean: the clone is on origin/main's first commit with no local
-        changes, and the merge block runs after the install block."""
+        changes, and the merge block runs after the install block. prep(home)
+        runs after the throwaway HOME is made."""
         home = os.path.join(BASE, f"install-home-{tag}")
         origin = os.path.join(BASE, f"origin-{tag}.git")
         clone = os.path.join(home, "src", "keydrop")
@@ -1068,6 +1069,8 @@ def test_install_line():
         env = {"HOME": home, "PATH": "/usr/bin:/bin", "TMPDIR": os.path.join(BASE, f"install-tmp-{tag}")}
         os.makedirs(env["TMPDIR"])
         os.makedirs(os.path.join(home, ".local", "bin"))
+        if prep:
+            prep(home)
         q = dict(capture_output=True, env=env, check=True)
         subprocess.run(git + ["init", "-q", "--bare", "-b", "main", origin], **q)
         subprocess.run(git + ["clone", "-q", origin, clone], **q)
@@ -1105,7 +1108,7 @@ def test_install_line():
                            capture_output=True, text=True, env=env)
         r.head = head(clone) if clean else None
         installed = os.path.join(home, ".local", "bin", "keydrop")
-        got = open(installed).read() if os.path.exists(installed) else None
+        got = open(installed).read() if os.path.isfile(installed) else None
         return r, got, installed
 
     r, got, installed = run("y", "y\n")
@@ -1143,6 +1146,25 @@ def test_install_line():
     check(r.returncode == 0 and got == "reviewed\n" and r.head == reviewed and "rm broke" in r.stderr,
           f"a failed temp-file removal after the install doesn't stop the merge "
           f"(exit {r.returncode}, {got!r}, {r.stderr.strip()[-160:]!r})")
+    # ~/.local/bin/keydrop is a directory, or a link to one: install(1) would
+    # put the file inside it and succeed. The line refuses before asking, and
+    # the merge doesn't run.
+    def as_dir(home):
+        os.makedirs(os.path.join(home, ".local", "bin", "keydrop"))
+
+    def as_dir_link(home):
+        os.makedirs(os.path.join(home, "elsewhere"))
+        os.symlink(os.path.join(home, "elsewhere"), os.path.join(home, ".local", "bin", "keydrop"))
+    for tag, prep in (("dir", as_dir), ("dir-link", as_dir_link)):
+        r, got, installed = run(f"merge-{tag}", "y\n", clean=True, errexit=False, prep=prep)
+        first = subprocess.run(["/usr/bin/git", "-C", os.path.join(BASE, f"other-clone-merge-{tag}"), "rev-parse", "HEAD~2"],
+                               capture_output=True, text=True).stdout.strip()
+        inside = os.listdir(os.path.realpath(installed)) if os.path.isdir(installed) else None
+        check(r.returncode != 0 and inside == [] and "[y/N]" not in r.stdout and r.head == first
+              and "~/.local/bin/keydrop is a directory; not installing" in r.stderr,
+              f"when ~/.local/bin/keydrop is a {'directory' if tag == 'dir' else 'link to a directory'}, "
+              f"nothing is installed into it, it doesn't ask, and the merge doesn't run "
+              f"(exit {r.returncode}, inside {inside}, head moved: {r.head != first})")
     r, got, _ = run("merge-n", "n\n", clean=True)
     first = subprocess.run(["/usr/bin/git", "-C", os.path.join(BASE, "other-clone-merge-n"), "rev-parse", "HEAD~2"],
                            capture_output=True, text=True).stdout.strip()

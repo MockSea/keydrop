@@ -26,10 +26,14 @@ What's asserted:
    eol, ident) rewrites the filler on disk. An
    untracked node_modules/playwright there is still used.
 6. Every filler command shown in the docs starts it by an absolute path.
+7. An inherited DEBUG, DEBUG_FILE, PWDEBUG or PWDEBUGIMPL never reaches
+   Playwright or the browser's environment (a fake playwright records what
+   it sees), and with Playwright installed a login run under DEBUG=pw:* and
+   DEBUG_FILE leaves neither value in stderr or the debug file.
 
 In every case neither value appears in the filler's stdout or stderr.
 
-Part 1, 4 and 5 need only `node` (and 5 needs `git`); 6 needs neither. Part 2 and 3 need Playwright with Chromium where
+Part 1, 4, 5 and 7's fake need only `node` (5 and 7 need `git`); 6 needs neither. Part 2, 3 and 7's login run need Playwright with Chromium where
 the filler can find it (next to the repo, NODE_PATH or node's global
 modules; never the current directory) and are skipped otherwise. Nothing touches a keychain:
 the credential is piped in directly, as `keydrop run` would.
@@ -120,9 +124,10 @@ class Page(BaseHTTPRequestHandler):
             self.send(DONE)
 
 
-def filler(args, cred, timeout=90):
+def filler(args, cred, timeout=90, env=None):
     proc = subprocess.run(["node", FILLER, *args], input=json.dumps(cred).encode(),
-                          capture_output=True, timeout=timeout)
+                          capture_output=True, timeout=timeout,
+                          env={**os.environ, **env} if env else None)
     out, err = proc.stdout.decode(), proc.stderr.decode()
     leaked = any(v in out + err for v in (PASSWORD, USER))
     return proc.returncode, out, err, leaked
@@ -427,6 +432,56 @@ def test_tracked_module_files_are_refused():
           f"uses an untracked node_modules/playwright in the checkout (exit {code})")
 
 
+DEBUG_VARS = ("DEBUG", "DEBUG_FILE", "PWDEBUG", "PWDEBUGIMPL")
+
+
+def test_debug_env_is_dropped():
+    # An inherited DEBUG=pw:api logs each fill() with its value, and
+    # DEBUG_FILE writes that log to disk. A fake playwright in an untracked
+    # node_modules records which of the four variables it sees when the
+    # filler imports it and in the environment the browser would get.
+    repo = os.path.join(BASE, "repo-debug-env")
+    contrib = os.path.join(repo, "contrib")
+    os.makedirs(contrib)
+    shutil.copyfile(FILLER, os.path.join(contrib, "fill-login.mjs"))
+    git(repo, "init", "-q")
+    git(repo, "add", "contrib/fill-login.mjs")
+    git(repo, "commit", "-q", "-m", "fixture")
+    pkg = os.path.join(contrib, "node_modules", "playwright")
+    os.makedirs(pkg)
+    marker = os.path.join(BASE, "debug-env-seen")
+    with open(os.path.join(pkg, "package.json"), "w") as f:
+        json.dump({"name": "playwright", "version": "0.0.0", "main": "index.js"}, f)
+    with open(os.path.join(pkg, "index.js"), "w") as f:
+        f.write(f"const names = {json.dumps(DEBUG_VARS)};\n"
+                "const seen = (env) => names.filter((k) => k in env);\n"
+                "const atImport = seen(process.env);\n"
+                "module.exports = { chromium: { launchPersistentContext(dir, o) {\n"
+                f"  require('fs').writeFileSync({json.dumps(marker)}, JSON.stringify("
+                "{ atImport, atLaunch: seen((o && o.env) || process.env) }));\n"
+                "  throw new Error('fake playwright'); } } };\n")
+    debug_file = os.path.join(BASE, "debug-env.log")
+    env = {k: v for k, v in os.environ.items() if k != "NODE_PATH"}
+    env.update(DEBUG="pw:*", DEBUG_FILE=debug_file, PWDEBUG="1", PWDEBUGIMPL="1")
+    proc = subprocess.run(
+        ["node", os.path.join(contrib, "fill-login.mjs"), "--profile",
+         os.path.join(BASE, "profile-debug-env"), "--headless", "--timeout", "5",
+         "--url", "https://127.0.0.1:9/login"],
+        input=json.dumps(cred("https://127.0.0.1:9/")).encode(),
+        capture_output=True, timeout=60, cwd=BASE, env=env)
+    out, err = proc.stdout.decode(), proc.stderr.decode()
+    leaked = any(v in out + err for v in (PASSWORD, USER))
+    try:
+        with open(marker) as f:
+            seen = json.load(f)
+    except (OSError, ValueError):
+        seen = None
+    check(proc.returncode == 3 and seen == {"atImport": [], "atLaunch": []} and not leaked
+          and err == "fill-login: couldn't start the browser: fake playwright\n",
+          f"drops an inherited DEBUG, DEBUG_FILE, PWDEBUG and PWDEBUGIMPL before Playwright"
+          f" loads (exit {proc.returncode}, seen {seen})")
+
+
 def filler_paths(text):
     """Every fill-login.mjs token on a logical line that mentions `keydrop run`
     or has `node` as a word (`/opt/homebrew/bin/node` and `"node"` count),
@@ -524,6 +579,22 @@ def test_in_the_browser(base):
           and fields == {"username": [USER], "password": [PASSWORD]},
           f"fills, submits and reports signed in (exit {code})")
 
+    # The same login with Playwright's debug log on, to a file: pw:api would
+    # log the fill() value if the variables reached Playwright.
+    debug_file = os.path.join(BASE, "debug-browser.log")
+    code, out, err, leaked = filler(
+        ["--profile", os.path.join(BASE, "profile-debug"), "--url", f"{base}/login", *common],
+        cred(f"{base}/"), env={"DEBUG": "pw:*", "DEBUG_FILE": debug_file})
+    try:
+        with open(debug_file, errors="replace") as f:
+            logged = f.read()
+    except OSError:
+        logged = ""
+    check(code == 0 and out == "filled\nsigned in\n" and err == "" and not leaked
+          and PASSWORD not in logged and USER not in logged,
+          f"with DEBUG=pw:* and DEBUG_FILE inherited, neither value is logged (exit {code},"
+          f" {len(logged)} bytes in DEBUG_FILE)")
+
 
 def playwright_available():
     probe = ("import('node:module').then(({createRequire}) => {"
@@ -548,6 +619,7 @@ def main():
         test_refusals_without_a_browser()
         test_cwd_playwright_is_not_loaded()
         test_tracked_module_files_are_refused()
+        test_debug_env_is_dropped()
         if playwright_available():
             test_in_the_browser(f"http://127.0.0.1:{server.server_address[1]}")
         else:

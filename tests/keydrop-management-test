@@ -794,9 +794,10 @@ class Run(unittest.TestCase):
 
     def test_credential_without_field_is_refused(self):
         proc = self.keydrop("run", "run-cred", *self.recorder())
-        self.assertEqual((proc.returncode, proc.stdout), (2, b""))
-        self.assertIn(b"--field", proc.stderr)
-        self.assertNotIn(b"Traceback", proc.stderr)
+        # A message only `run` prints, so a keydrop without `run` (exit 2 on
+        # an unknown command) doesn't pass this.
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr),
+                         (2, b"", b"keydrop: Credentials require run <name> --field <name> (one or more).\n"))
         self.assertIsNone(self.seen("stdin"), "the child must not start")
         self.assert_no_leak(proc, self.PASSWORD)
 

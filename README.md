@@ -40,14 +40,16 @@ exactly the commit you read.
     mkdir -p ~/.local/bin
     sha= && git -C ~/src/keydrop fetch -q origin && sha=$(git -C ~/src/keydrop rev-parse --verify -q 'origin/main^{commit}') && echo "$sha"
     d=$(mktemp) && git -C ~/src/keydrop diff --text --no-textconv --no-ext-diff --no-renames HEAD "$sha" > "$d" && LC_ALL=C cat -vt "$d" | fold -w "$(tput cols || echo 80)" | less -+S || sha=; rm -f "$d"
-    t=; test -n "$sha" && printf 'install %s? [y/N] ' "$sha" && IFS= read -r a && test "$a" = y && t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop || sha=; test -z "$t" || rm -f "$t"
+    t=; test -n "$sha" && { test ! -d ~/.local/bin/keydrop || { echo '~/.local/bin/keydrop is a directory; not installing' >&2; false; }; } && printf 'install %s? [y/N] ' "$sha" && IFS= read -r a && test "$a" = y && t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop || sha=; test -z "$t" || rm -f "$t"
 
 The line beginning `sha=` leaves `$sha` empty unless the fetch and the
 lookup both succeed. The `diff` line empties it again if `mktemp`, git or
 the pager fails. By default it doesn't check `cat` or `fold`, since the
 pipeline's status is the pager's (with `pipefail` set, theirs counts too).
-The last line installs nothing when `$sha` is empty, and otherwise asks
-`install <sha>? [y/N]` and installs only if the answer `read` returns is
+The last line installs nothing when `$sha` is empty. It also installs
+nothing, and says so without asking, when `~/.local/bin/keydrop` is a
+directory or a link to one, since `install` would put the file inside it and
+succeed. Otherwise it asks `install <sha>? [y/N]` and installs only if the answer `read` returns is
 `y`, so quitting the pager on a diff you don't like and answering anything
 else installs nothing. Whenever it doesn't install, it empties `$sha`, so
 the `merge` below does nothing. Afterwards it tries to remove its temporary
@@ -429,7 +431,10 @@ time before that.
 The filler reads the credential only from stdin, never from its arguments or
 environment, and never prints it or its length. The page it fills receives
 the username and password, as any login form does, and the profile directory
-keeps whatever the site stores there, such as session cookies.
+keeps whatever the site stores there, such as session cookies. Before it
+loads Playwright it removes `DEBUG`, `DEBUG_FILE`, `PWDEBUG` and
+`PWDEBUGIMPL` from its environment, which the browser inherits, because
+Playwright's `DEBUG=pw:api` log prints each value it types.
 
 **What it reports.** Operational outcomes are status lines on stdout. The
 filler writes nothing to stderr for them, but Node and Playwright share its
