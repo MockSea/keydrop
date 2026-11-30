@@ -1336,17 +1336,20 @@ fill-login-test adds two checks:
 
 Break-it, with the delete line removed: both fail. The fake saw all four variables at import
 and at launch, and the debug file grew to 1,280,646 bytes. With the line in place, all pass and
-the debug file is 0 bytes.
+the test read nothing from the debug file (the run reports 0 bytes, which the test also reports
+when no file was made).
 
 ### 2. `~/.local/bin/keydrop` as a directory let the install "succeed"
 
 macOS `install` has no `-T`, so a directory target gets the file put inside it and exits 0.
 `$sha` stayed set and the merge ran. The install line now has two guards:
 
-- Before the prompt, it refuses with `~/.local/bin/keydrop is a directory; not installing`
-  when the path is a directory or a link to one.
-- After `install`, it runs `cmp -s "$t" ~/.local/bin/keydrop`. If the path became a directory
-  while the prompt was open, the comparison fails, which empties `$sha` and skips the merge.
+- When `$sha` is set, before the prompt, it refuses with
+  `~/.local/bin/keydrop is a directory; not installing` when the path is a directory or a link
+  to one.
+- After a `y` and a successful `install`, it runs `cmp -s "$t" ~/.local/bin/keydrop`. Any failed
+  comparison empties `$sha` and skips the merge, and nothing is rolled back. If the path became
+  a directory while the prompt was open, the copy `install` put inside it stays there.
 
 test_install_line adds three cases: a directory, a link to a directory, and a directory created
 by an overridden `read` at the prompt. Break-it:
@@ -1373,7 +1376,13 @@ only at keydrop:2813.
     or `chmod` after `cmp`. Each is the user changing their own `~/.local/bin` during or after
     the line, which no line can rule out. The README doesn't make the "iff" claim.
   - Nits: say the directory check runs before the prompt, and that a failed comparison leaves
-    the copied file in the directory and skips the merge. Both done, in prose only.
+    the copied file in the directory and skips the merge. Both done, in prose only (27af360).
+- sol-1129-head (27af360), prose only. The SHAs, test names and keydrop:2813 check out.
+  - Blocker: the prose read as if only the directory case cleared `$sha`, when any failed
+    `cmp` does, with no rollback. Reworded.
+  - Nits: the directory check needs `$sha` set, and the copy into the directory needs a `y` and
+    a successful `install`. "The debug file is 0 bytes" also covered no file being made.
+    All reworded, in prose only.
 
 ### Tests (final tree, umask default)
 

@@ -46,16 +46,18 @@ The line beginning `sha=` leaves `$sha` empty unless the fetch and the
 lookup both succeed. The `diff` line empties it again if `mktemp`, git or
 the pager fails. By default it doesn't check `cat` or `fold`, since the
 pipeline's status is the pager's (with `pipefail` set, theirs counts too).
-The last line installs nothing when `$sha` is empty. Before asking, it
-also installs nothing, and says so, when `~/.local/bin/keydrop` is a
-directory or a link to one, since `install` would put the file inside it and
+The last line installs nothing when `$sha` is empty. When `$sha` is set,
+it checks before asking: if `~/.local/bin/keydrop` is a directory or a link
+to one, it says so and installs nothing, since `install` would put the file inside it and
 succeed. Otherwise it asks `install <sha>? [y/N]` and installs only if the
 answer `read` returns is `y`, so quitting the pager on a diff you don't like
 and answering anything else installs nothing. After installing it compares
-`~/.local/bin/keydrop` with the commit's `keydrop` (`cmp`). If the path
-became a directory while the prompt was open, `install` has already copied a
-file into that directory, which the line leaves there; the comparison fails,
-which empties `$sha` and skips the merge. Whenever it doesn't install, it empties `$sha`, so the `merge`
+`~/.local/bin/keydrop` with the commit's `keydrop` (`cmp`). If that
+comparison fails, for any reason, it empties `$sha` so the merge is skipped,
+and it undoes nothing: whatever `install` wrote stays where it is. For
+example, if you answered `y` after the path became a directory while the
+prompt was open, `install` copied a file into that directory and the copy
+stays there. Whenever it doesn't install, it empties `$sha`, so the `merge`
 below does nothing. Afterwards it tries to remove its temporary
 file, and that attempt never changes `$sha`, whether or not it works. It
 starts by emptying `$t`, so it only targets the path this run's `mktemp`
