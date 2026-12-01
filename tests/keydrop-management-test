@@ -713,6 +713,60 @@ class Put(unittest.TestCase):
         self.assertNotIn("put-mismatch", KD.read_items())
 
 
+class TailscaleLookup(unittest.TestCase):
+    """Where keydrop finds the tailscale CLI: the config key, then PATH, then
+    TAILSCALE_CANDIDATES in order; none found refuses every page."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(dir=BASE.name)
+        self.empty_path = os.path.join(self.dir, "empty-path")
+        os.mkdir(self.empty_path)
+
+    def exe(self, name):
+        path = os.path.join(self.dir, name)
+        Path(path).write_text("#!/bin/sh\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def find(self, key="", candidates=(), path=None):
+        with patch.dict(KD.CONFIG, tailscale=key), \
+             patch.object(KD, "TAILSCALE_CANDIDATES", tuple(candidates)), \
+             patch.dict(os.environ, PATH=path or self.empty_path):
+            return KD.find_tailscale()
+
+    def test_config_key_wins(self):
+        on_path = os.path.dirname(self.exe("tailscale"))
+        self.assertEqual(self.find(key="/x/ts", path=on_path), "/x/ts")
+
+    def test_path_before_candidates(self):
+        on_path = self.exe("tailscale")
+        cand = self.exe("cand")
+        self.assertEqual(self.find(candidates=[cand], path=self.dir), on_path)
+
+    def test_first_existing_executable_candidate(self):
+        missing = os.path.join(self.dir, "missing")
+        plain = os.path.join(self.dir, "plain")
+        Path(plain).write_text("")
+        good = self.exe("good")
+        later = self.exe("later")
+        self.assertEqual(self.find(candidates=[missing, plain, good, later]), good)
+
+    def test_none_found_is_empty_and_pages_refuse(self):
+        self.assertEqual(self.find(candidates=[os.path.join(self.dir, "missing")]), "")
+        with patch.object(KD, "TAILSCALE", ""):
+            with self.assertRaisesRegex(KD.KeydropError, "Set tailscale in"):
+                KD.require_owner()
+            with self.assertRaises(OSError):
+                KD.ts("status")
+            self.assertIsNone(KD.serve_status())
+            self.assertIn("not found", "\n".join(KD.config_lines()))
+
+    def test_default_candidates(self):
+        self.assertEqual(KD.TAILSCALE_CANDIDATES[0], "/opt/homebrew/bin/tailscale")
+        self.assertIn("/usr/local/bin/tailscale", KD.TAILSCALE_CANDIDATES)
+        self.assertIn("/Applications/Tailscale.app/Contents/MacOS/Tailscale", KD.TAILSCALE_CANDIDATES)
+
+
 # The child for Run: records exactly what it was given, in files under argv[1],
 # so nothing it saw reaches keydrop's stdout. argv[2], when present, is the exit code.
 RECORDER = r"""

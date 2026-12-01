@@ -177,7 +177,9 @@ path in KEYDROP_CONFIG), and environment variables, which win over the file:
     state_dir        KEYDROP_STATE_DIR       default ~/.local/state/keydrop
     launchd_label    KEYDROP_LAUNCHD_LABEL   default local.keydrop.home
     home_port        KEYDROP_HOME_PORT       default 9443
-    tailscale        KEYDROP_TAILSCALE       default: tailscale on PATH
+    tailscale        KEYDROP_TAILSCALE       nonempty: used as given, not checked; empty:
+                                             tailscale on PATH, else the first of
+                                             TAILSCALE_CANDIDATES that is an executable file
     tailscale_socket KEYDROP_TS_SOCKET       passed as --socket only when set
 
 Test-only overrides: KEYDROP_SECURITY (the `security` binary) and
@@ -266,7 +268,29 @@ LOG_FILE = os.path.join(STATE_DIR, "keydrop.log")
 META_FILE = os.path.join(STATE_DIR, "meta.json")
 ROUTES_FILE = os.path.join(STATE_DIR, "routes.json")   # the ledger: every route keydrop made
 TS_SOCKET = os.path.expanduser(CONFIG["tailscale_socket"]) if CONFIG["tailscale_socket"] else ""
-TAILSCALE = CONFIG["tailscale"] or shutil.which("tailscale") or "/opt/homebrew/bin/tailscale"
+# Tried in order when the tailscale setting is empty and PATH has no tailscale
+# (for example a launchd job whose PATH lacks the Homebrew directory):
+# Homebrew on Apple Silicon, Homebrew on Intel or the Standalone app's optional
+# CLI integration, then the CLI bundled in the App Store app. Each must be an
+# executable file. None found: TAILSCALE is "" and pages refuse to start.
+# A nonempty tailscale setting is returned as given, without these checks.
+TAILSCALE_CANDIDATES = ("/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale",
+                        "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+
+
+def find_tailscale():
+    if CONFIG["tailscale"]:
+        return CONFIG["tailscale"]
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    for path in TAILSCALE_CANDIDATES:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return ""
+
+
+TAILSCALE = find_tailscale()
 SECURITY = os.environ.get("KEYDROP_SECURITY", "/usr/bin/security")
 
 SERVICE_PREFIX = CONFIG["service_prefix"]
@@ -358,6 +382,9 @@ def require_owner():
     """Every page pins the owner's login. With none configured there is
     nothing to pin to, so nothing serves: never fall back to open."""
     require_config()
+    if not TAILSCALE:
+        raise KeydropError(f"no tailscale binary found on PATH or in {', '.join(TAILSCALE_CANDIDATES)}. "
+                           f"Set tailscale in {CONFIG_PATH} (or KEYDROP_TAILSCALE) to its full path")
     if not OWNER_LOGIN:
         raise KeydropError(f"no owner login configured. Set owner_login in {CONFIG_PATH} "
                            "(or KEYDROP_OWNER_LOGIN) to the tailnet login allowed to submit values, "
@@ -1113,10 +1140,15 @@ def write_note(name, note):
 # ---------- tailscale ----------
 
 def ts(*args, timeout=15):
+    if not TAILSCALE:
+        raise FileNotFoundError("no tailscale binary found; set the tailscale config key")
     sock = [f"--socket={TS_SOCKET}"] if TS_SOCKET else []
+    # TAILSCALE_BE_CLI=1 asks the App Store app's bundled binary to run in CLI mode
+    # (Tailscale's documented switch; not tested against the bundled app here).
     return subprocess.run([TAILSCALE, *sock, *args],
                           stdin=subprocess.DEVNULL, capture_output=True,
-                          text=True, timeout=timeout)
+                          text=True, timeout=timeout,
+                          env={**os.environ, "TAILSCALE_BE_CLI": "1"})
 
 
 def tailnet_host(plain_http=False, http_hint=True):
@@ -3417,7 +3449,7 @@ def config_lines():
             f"state_dir        {STATE_DIR}",
             f"launchd_label    {LAUNCHD_LABEL}",
             f"home_port        {HOME_PORT}",
-            f"tailscale        {TAILSCALE}",
+            f"tailscale        {TAILSCALE or '(not found: request, vault and home will refuse to start)'}",
             f"tailscale_socket {TS_SOCKET or '(default)'}"]
 
 

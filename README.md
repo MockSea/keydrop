@@ -163,6 +163,19 @@ no default. Without it, `request`, `vault` and `home` refuse to start; keydrop
 never falls back to accepting any login. `keydrop config` prints the settings
 in effect.
 
+`tailscale` is the path to the Tailscale CLI. A nonempty value, from the
+file or from `KEYDROP_TAILSCALE`, is used as given and not checked: if it is
+wrong, keydrop does not search further, and commands that talk to Tailscale
+fail with `tailscale not reachable`. When it is empty, keydrop uses
+`tailscale` on PATH, else the first of `/opt/homebrew/bin/tailscale`,
+`/usr/local/bin/tailscale` and the CLI inside the App Store app
+(`/Applications/Tailscale.app/Contents/MacOS/Tailscale`) that is an
+executable file. If none is, `request`, `vault` and `home` refuse to start
+and name the key. The supplied LaunchAgent sets no PATH, so the home page
+gets launchd's default; if that PATH lacks your Homebrew directory and the
+binary is somewhere other than the locations above, set `tailscale` to the
+full path.
+
 ## Use
 
     keydrop request <name> [--note "what it's for"] [--ttl 15m] [--http]
