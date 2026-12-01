@@ -5,7 +5,8 @@ keychain without anyone pasting it into a chat, a terminal history or a
 config file. A local tool or an agent asks for a key by name. keydrop
 prints a one-shot link on your tailnet, and the page behind it is a single
 password field (or, for a typed item such as a credential, the fields that
-type needs). You open the link on a device signed in to your tailnet,
+type needs). You open the link on a device signed in to your tailnet as
+the owner (`owner_login` in the config; any other login gets a blank page),
 paste the value, or pick a text file such as a `.pem` or `.p8` key, and
 submit, and the page shuts itself down. The tool then
 reads the value back with `keydrop get <name>`.
@@ -614,8 +615,15 @@ To remove it, run `keydrop home --stop` first, then `launchctl bootout
 gui/$(id -u)/local.keydrop.home`. Don't remove the home port's serve route by
 hand while the page is up.
 
+If the link stops loading, `keydrop status` says whether the page is
+stopped or locked, and since when. The page also prints that reason to
+stderr (`home.launchd.log` under the plist above) before it exits, and
+`keydrop.log` in the state dir has a `strike n/5` line for each bad request.
+
 `keydrop home --new-link` replaces the link without a restart. The old one
-stops working.
+stops working, and each visit to it counts as a bad request. In the owner's
+browser, a bad request on the home page gets a page saying the link isn't
+valid and how many of the 5 are used.
 
 ## Threat model
 
@@ -637,7 +645,9 @@ What it defends against:
   link early. On the home page those failures count only when the request
   carries the owner's login and exactly one `Sec-Fetch-Site` header,
   `same-origin` or `none`; 5 of those in 24 hours lock it until `keydrop
-  home --unlock`. Failures that don't count still get their answer: a bare
+  home --unlock`. A wrong token that counts gets a 404 page saying the link
+  isn't valid and how many strikes are used; only the owner's own browser
+  gets that far. Failures that don't count still get their answer: a bare
   404 for a wrong token, no owner login or a cross-site request, 400 or 413
   for a malformed or oversized form, 403 for a bad form token, and 429 past
   the per-minute limit.

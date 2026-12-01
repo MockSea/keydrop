@@ -156,8 +156,12 @@ request counts toward the lockout only if it carries the owner's login and
 the browser's own Sec-Fetch-Site says same-origin or none; anything else (a
 cross-site request, an <img> on some page, a request with no Fetch Metadata)
 gets a bare 404 and no strike, so a web page the owner happens to visit can't
-lock them out of their own page. Browsers send no Fetch Metadata over plain HTTP, so
-home is HTTPS only and refuses --http. It binds 127.0.0.1:HOME_PORT, the
+lock them out of their own page. A request that does count gets a 404 that
+says the link isn't valid and how many strikes are left (S-BAD-LINK), since
+only the owner's own browser gets that far; each strike is logged. A lockout
+or a stop prints why on stderr, which is launchd's log, before exiting 0.
+Browsers send no Fetch Metadata over plain HTTP, so home is HTTPS only and
+refuses --http. It binds 127.0.0.1:HOME_PORT, the
 port its route claims. Besides the per-request route check, it reads `serve
 status` every WATCH_INTERVAL seconds while idle, so a page nobody is using
 doesn't sit on a port netstack would now forward to; the request check is the
@@ -1530,7 +1534,7 @@ a{{color:var(--accent)}}
 button{{color:#10231e}}
 button.del{{color:white}}}}
 @media(max-width:650px){{main{{padding:28px 18px}}header{{padding:18px}}h1{{font-size:28px}}.toolbar{{flex-wrap:wrap;gap:6px}}.toolbar label{{min-width:160px}}.metrics{{gap:18px}}.metrics strong{{font-size:22px}}table,tbody,tr,td{{display:block}}thead{{display:none}}tr{{border-bottom:1px solid var(--line);padding:16px}}td{{padding:5px 0;border:0}}td[data-label]:before{{content:attr(data-label) "  ";font-size:12px;color:var(--muted)}}.row-actions{{margin-top:8px}}.field-grid{{grid-template-columns:1fr}}}}</style></head>
-<body><header><strong>◈ keydrop</strong><span>PRIVATE / TAILNET</span></header><main>{body}</main></body></html>"""
+<body><header><strong>◈ keydrop</strong><span>PRIVATE / OWNER ONLY</span></header><main>{body}</main></body></html>"""
 
 
 # Discourage the browser and password managers from offering to save the
@@ -1693,8 +1697,27 @@ def render_entry(action, csrf, name="", schema=None, act="add", rotate_by="", er
         + vault_form(action, csrf, "back", "", "Back", "quiet") + '</div>')
 
 
-def render_message(text):
-    return PAGE.format(body=f"<h1>{html.escape(text)}</h1>")
+def render_message(text, detail=""):
+    return PAGE.format(body=f"<h1>{html.escape(text)}</h1>"
+                       + (f"<p>{html.escape(detail)}</p>" if detail else ""))
+
+
+# How every home "stays down" message says to bring the page back. --unlock
+# prints the kickstart line with the configured label, so it isn't repeated.
+HOME_BACK = "keydrop home --unlock on the Mac, then the launchctl kickstart line it prints"
+
+
+def render_bad_link(strikes):
+    """S-BAD-LINK: the owner's own browser on a replaced or mistyped home link."""
+    hours = HOME_BAD_WINDOW // 3600
+    if strikes >= MAX_BAD:
+        return render_message("This link isn't valid.",
+                              f"That was bad request {MAX_BAD} of {MAX_BAD} in {hours} hours, so this "
+                              f"page is now locked. To bring it back, run {HOME_BACK}.")
+    return render_message("This link isn't valid.",
+                          f"It may be an old bookmark that keydrop home --new-link replaced, or "
+                          f"mistyped. That was bad request {strikes} of {MAX_BAD} in {hours} hours; "
+                          f"at {MAX_BAD} this page locks until keydrop home --unlock is run on the Mac.")
 
 
 def vault_form(action, csrf, act, fields, button, cls="", enctype=""):
@@ -2998,7 +3021,7 @@ def status_lines():
     for flag in ("locked", "stopped"):
         if st.get(flag):
             out.append(f"{HOME}\t{flag} since {when(st[flag].get('at'))} ({st[flag].get('why', '')})"
-                       "\tkeydrop home --unlock clears it")
+                       f"\tbring it back with {HOME_BACK}")
     return out
 
 # ---------- home ----------
@@ -3077,6 +3100,19 @@ class HomeHandler(VaultHandler):
         self._send(429, b"", "text/plain")
         return False
 
+    def _not_found(self, path):
+        """Reached only past the login pin (a request without the owner's
+        login is answered by _login_refused). A strike-eligible failure here
+        is the owner's own browser on a replaced or mistyped link, so it gets
+        S-BAD-LINK: what happened and how many strikes are left. Nobody else
+        sees it, so it confirms nothing to them. Auto-fetch paths and
+        requests without Fetch Metadata keep the bare 404 and no strike."""
+        if path.startswith(AUTO_FETCH) or not self._strike_eligible() or not login_ok(self.headers):
+            self._send(404, b"", "text/plain")
+            return
+        self.server.bad += 1
+        self._send(404, render_bad_link(self.server.bad).encode())
+
     def _login_refused(self, path):
         """No strike. serve overwrites Tailscale-User-Login from WhoIs, so a
         request without the owner's login can never get in, and counting it
@@ -3100,7 +3136,7 @@ class Home(Vault):
     handler = HomeHandler
     title, done_label = "keydrop", "Stop this page"
     done_outcome = "stopped"
-    done_message = "Stopped. It stays down until keydrop home --unlock is run on the Mac."
+    done_message = f"Stopped. To bring it back, run {HOME_BACK}."
     label = "home"
 
     def __init__(self, pin=True, port=None):
@@ -3150,17 +3186,22 @@ class Home(Vault):
 
     @bad.setter
     def bad(self, value):
+        added = []
+
         def add(st):
             now = time.time()
             strikes = recent(st.get("bad"), HOME_BAD_WINDOW, now)
             more = value - self._strike_count(st, now)
             if more <= 0:
                 return st
+            added[:] = range(len(strikes) + 1, len(strikes) + more + 1)
             strikes = strikes + [now] * more
             locked = st.get("locked") or (
                 {"at": now, "why": f"{len(strikes)} bad requests"} if len(strikes) >= MAX_BAD else None)
             return dict(st, bad=strikes, locked=locked)
         update_home(add)
+        for n in added:
+            log(HOME, f"strike {n}/{MAX_BAD}")
 
     def refusal(self):
         st = read_home()
@@ -3255,14 +3296,35 @@ def watch_interval():
 
 
 def home_new_link():
-    """Mints the path token, keeps only its SHA-256, prints the URL once.
-    Whoever runs this sees the token; nothing else ever does."""
+    """Mints the path token, keeps only its SHA-256, and returns the URL and
+    whether it replaced an earlier link. Whoever runs this sees the token;
+    nothing else ever does."""
     ensure_state()
     host = tailnet_host(http_hint=False)
     token = secrets.token_urlsafe(32)
-    update_home(lambda st: dict(st, token_sha256=hashlib.sha256(token.encode()).hexdigest()))
+    old = []
+
+    def mint(st):
+        old.append(bool(st.get("token_sha256")))
+        return dict(st, token_sha256=hashlib.sha256(token.encode()).hexdigest())
+    update_home(mint)
     log(HOME, "new link")
-    return f"https://{host}:{HOME_PORT}/{token}"
+    return f"https://{host}:{HOME_PORT}/{token}", old[0]
+
+
+def home_running():
+    return any(r.get("kind") == "home" and not r.get("teardown_failed") and alive(r["pid"])
+               for r in read_pending())
+
+
+def home_down_line(st):
+    """Why the page is down, for stderr (launchd's log), or None if it isn't
+    stopped or locked."""
+    for flag in ("locked", "stopped"):
+        if st.get(flag):
+            return (f"keydrop home: {flag} ({st[flag].get('why', '')}); "
+                    f"bring it back with {HOME_BACK}")
+    return None
 
 
 def home():
@@ -3270,11 +3332,10 @@ def home():
     means "stay down" (launchd's KeepAlive only restarts on failure)."""
     ensure_state()
     st = read_home()
-    for flag in ("locked", "stopped"):
-        if st.get(flag):
-            print(f"keydrop home: {flag} ({st[flag].get('why', '')}); "
-                  "`keydrop home --unlock` on the Mac clears it", file=sys.stderr)
-            return 0
+    down = home_down_line(st)
+    if down:
+        print(down, file=sys.stderr)
+        return 0
     if not st.get("token_sha256"):
         print("keydrop home: no link yet; run `keydrop home --new-link` first", file=sys.stderr)
         return 0
@@ -3301,10 +3362,18 @@ def home():
     if outcome == "stopped":
         mark_stopped("the page's Stop button")
     if outcome in ("stopped", "locked-out") or outcome.startswith(("cancelled", "refused")):
+        # Exit 0 leaves launchd's job down; say why in its log.
+        down = home_down_line(read_home())
+        if down:
+            print(down, file=sys.stderr)
         return 0
     if outcome == "route-gone":
-        raise KeydropError(f"the serve route for :{HOME_PORT} went away while the page was up; "
-                           "closed the listener so netstack can't forward peers to it")
+        if serve_status() is None:
+            raise KeydropError(f"couldn't read `tailscale serve status` (is tailscaled up?), so the "
+                               f"serve route for :{HOME_PORT} couldn't be confirmed; closed the "
+                               "listener so netstack can't forward peers to it")
+        raise KeydropError(f"the serve route for :{HOME_PORT} went away or was repointed while the "
+                           "page was up; closed the listener so netstack can't forward peers to it")
     if report and report != "ok":
         raise KeydropError(report)
     raise KeydropError(f"home page ended: {outcome}")
@@ -3422,16 +3491,23 @@ def home_cli(rest):
     if not flags & {"--stop", "--unlock"}:
         require_owner()
     if "--new-link" in flags:
-        print(home_new_link())
-        print("Bookmark it. This is the only time it's shown; --new-link again replaces it.",
-              file=sys.stderr)
+        url, replaced = home_new_link()
+        print(url)
+        print("Bookmark it. This is the only time it's shown; --new-link again replaces it.\n"
+              f"It opens only on a device signed in to the tailnet as {OWNER_LOGIN}.", file=sys.stderr)
+        if replaced:
+            print(f"The old link no longer works, and each visit to it counts as a bad request: "
+                  f"{MAX_BAD} in {HOME_BAD_WINDOW // 3600} hours lock the page.", file=sys.stderr)
+        if not home_running():
+            print("If the LaunchAgent is already loaded, start the page with: "
+                  f"launchctl kickstart gui/$(id -u)/{LAUNCHD_LABEL}", file=sys.stderr)
         return 0
     if "--stop" in flags:
         if not home_stop():
             print("keydrop: stop flag set, but couldn't confirm the serve route is gone "
                   "(is tailscaled up?); run --stop again", file=sys.stderr)
             return 1
-        print("home page stopped; it stays down until `keydrop home --unlock`")
+        print(f"home page stopped; bring it back with {HOME_BACK}")
         return 0
     if "--unlock" in flags:
         home_unlock()
