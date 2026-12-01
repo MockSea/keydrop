@@ -497,7 +497,9 @@ class VaultLocking(unittest.TestCase):
 
     def test_delete_holds_the_lock_from_check_to_metadata(self):
         KD.keychain_store("locked-del", "v")
-        seen = self.probe(lambda: self.h._act("/t", "delete-confirm", {"name": ["locked-del"]}),
+        self.h._act("/t", "delete", {"name": ["locked-del"]})
+        offer = re.search(r'name="offer" value="([^"]+)"', self.responses[-1][1].decode()).group(1)
+        seen = self.probe(lambda: self.h._act("/t", "delete-confirm", {"name": ["locked-del"], "offer": [offer]}),
                           (KD.STORE, "exists"), (KD.STORE, "delete"), (KD, "write_item_meta"), (KD, "write_note"))
         self.assertEqual(self.responses[-1][0], 303, self.responses)
         self.assertIn(("delete", "held"), seen)

@@ -9,7 +9,7 @@ adapter's limits.
 
     tests/keydrop-management-test
 """
-import contextlib, copy, email.message, importlib.machinery, importlib.util, io, json, math, os, signal, subprocess, sys
+import contextlib, copy, email.message, importlib.machinery, importlib.util, io, json, math, os, pty, re, select, signal, subprocess, sys
 from pathlib import Path
 import tempfile, time, types, unittest
 from unittest.mock import patch
@@ -60,6 +60,13 @@ class Management(unittest.TestCase):
         self.h._page = lambda path, code=200, error='', **kw: self.responses.append((code, error, kw))
         self.h._done = lambda path, msg: self.responses.append((303, msg))
         self.h._send = lambda code, body, *a, **kw: self.responses.append((code, body))
+
+    def offer(self, name):
+        """Shows name's delete screen and returns its one-use confirm token."""
+        self.h._act('/token', 'delete', {'name': [name]})
+        code, body = self.responses[-1][:2]
+        self.assertEqual(code, 200, body)
+        return re.search(r'name="offer" value="([^"]+)"', body.decode()).group(1)
 
     def fields(self, **extra):
         data = {'schema': json.dumps(self.schema), 'f_client_id': 'private-client-id',
@@ -187,7 +194,7 @@ class Management(unittest.TestCase):
         self.assertEqual(KD.item_value('typed',KD.keychain_get('typed'),'client_secret'),'rotated-secret')
         self.assertEqual(KD.read_items()['typed']['rotate_by'],'2099-01-01')
         self.assertEqual(os.stat(KD.ITEMS_FILE).st_mode & 0o777,0o600)
-        self.h._delete('/token','typed');self.assertIsNone(KD.keychain_get('typed'))
+        self.h._delete('/token','typed',self.offer('typed'));self.assertIsNone(KD.keychain_get('typed'))
         self.assertNotIn('typed',KD.read_items())
 
     def test_failed_verification_and_rate_limit(self):
@@ -466,7 +473,7 @@ class Put(unittest.TestCase):
         self.assertIn("--replace", err)
         self.assertEqual(KD.keychain_get("put-twice"), "first")
         code, out, _ = self.run_put("put-twice", "--stdin", "--replace", stdin="second")
-        self.assertEqual((code, out), (0, "stored put-twice\n"))
+        self.assertEqual((code, out), (0, "replaced put-twice\n"))
         self.assertEqual(KD.keychain_get("put-twice"), "second")
         self.assertEqual(KD.read_items()["put-twice"]["rotate_by"], "2099-01-01")
 
@@ -634,7 +641,7 @@ class Put(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(KD.read_items()["put-own"]["origin"], "put")
         code, out, _ = self.run_put("put-own", "--stdin", "--replace", stdin="own-second")
-        self.assertEqual((code, out), (0, "stored put-own\n"))
+        self.assertEqual((code, out), (0, "replaced put-own\n"))
         self.assertEqual(KD.keychain_get("put-own"), "own-second")
         self.assertEqual(KD.read_items()["put-own"]["origin"], "put")
         self.assertEqual(self.audit_events("put-own"), ["put stored", "put replaced"])
@@ -711,6 +718,226 @@ class Put(unittest.TestCase):
             code, out, err = self.run_put("put-mismatch", "--stdin", stdin="v")
         self.assertEqual((code, out), (1, ""))
         self.assertNotIn("put-mismatch", KD.read_items())
+
+
+class ManagingStoredSecrets(unittest.TestCase):
+    """The KEY-15 review's findings on managing stored secrets: a replace says
+    it replaced, keeps what it wasn't told to change, and the commands around
+    it say what happened. Dummy values only."""
+
+    def setUp(self):
+        KD.ensure_state()
+        Path(KD.POLICY_FILE).write_text(json.dumps({"types_enabled": ["secret", "credential"]}))
+
+    def tearDown(self):
+        for name in list(KD.read_items()) + list(KD.keychain_entries()):
+            if name.startswith("ux-"):
+                KD.keychain_delete(name)
+                KD.write_item_meta(name, None, None)
+
+    def main(self, *argv, stdin=""):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdin", io.StringIO(stdin)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = KD.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def on_a_terminal(self, *args, typed_ahead=b"", at_prompt=b"\x04"):
+        """keydrop on a pseudo-terminal: typed_ahead goes in before the prompt
+        appears, at_prompt once it has. Returns (exit code, what the terminal showed)."""
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                os.execv(sys.executable, [sys.executable, os.path.join(ROOT, "keydrop"), *args])
+            finally:
+                os._exit(127)
+        if typed_ahead:
+            os.write(fd, typed_ahead)
+        shown, sent, deadline = b"", False, time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if select.select([fd], [], [], 0.2)[0]:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                shown += chunk
+            if not sent and shown.endswith(b": "):
+                time.sleep(0.2)   # getpass has turned echo off by the time the prompt is out
+                os.write(fd, at_prompt)
+                sent = True
+        _, status = os.waitpid(pid, 0)
+        os.close(fd)
+        self.assertTrue(sent, shown)
+        return os.waitstatus_to_exitcode(status), shown.decode("utf-8", "replace")
+
+    # F1: a replace says it replaced, names a type change, and prompts as one
+    def test_replace_says_replaced_and_names_a_type_change(self):
+        self.assertEqual(self.main("put", "ux-kind", "--stdin", stdin="DUMMY-KD16-first")[:2], (0, "stored ux-kind\n"))
+        code, out, err = self.main("put", "ux-kind", "--stdin", "--replace", "--username", "dummy@example.com",
+                                   stdin="DUMMY-KD16-second")
+        self.assertEqual((code, out, err),
+                         (0, "replaced ux-kind (username dummy@example.com; was a secret, now a credential)\n", ""))
+        code, out, _ = self.main("put", "ux-kind", "--stdin", "--replace", stdin="DUMMY-KD16-third")
+        self.assertEqual((code, out), (0, "replaced ux-kind (was a credential, now a secret)\n"))
+        self.assertEqual(KD.keychain_get("ux-kind"), "DUMMY-KD16-third")
+
+    def test_replace_prompt_names_the_item_it_replaces(self):
+        self.assertEqual(self.main("put", "ux-prompt", "--stdin", stdin="DUMMY-KD16-kept")[0], 0)
+        code, shown = self.on_a_terminal("put", "ux-prompt", "--stdin", "--replace")
+        self.assertIn("new value for ux-prompt (replaces the current one): ", shown)
+        self.assertEqual(code, 1)   # Ctrl-D: nothing entered
+        self.assertEqual(KD.keychain_get("ux-prompt"), "DUMMY-KD16-kept")
+        code, shown = self.on_a_terminal("put", "ux-prompt-new", "--stdin")
+        self.assertIn("value: ", shown)
+        self.assertNotIn("replaces", shown)
+
+    # F2: a credential replaced without --url keeps its website
+    def test_credential_replace_keeps_the_website_unless_given_one(self):
+        code, _, _ = self.main("put", "ux-site", "--stdin", "--username", "dummy@example.com",
+                               "--url", "https://example.com/login", stdin="DUMMY-KD16-pw1")
+        self.assertEqual(code, 0)
+        code, out, _ = self.main("put", "ux-site", "--stdin", "--replace", "--username", "dummy@example.com",
+                                 stdin="DUMMY-KD16-pw2")
+        self.assertEqual((code, out), (0, "replaced ux-site (username dummy@example.com; website kept)\n"))
+        raw = KD.keychain_get("ux-site")
+        self.assertEqual(KD.item_value("ux-site", raw, "url"), "https://example.com/login")
+        self.assertEqual(KD.item_value("ux-site", raw, "password"), "DUMMY-KD16-pw2")
+        self.assertEqual(KD.read_items()["ux-site"]["schema"], KD.credential_schema("ux-site", ("url",)))
+        code, out, _ = self.main("put", "ux-site", "--stdin", "--replace", "--username", "dummy@example.com",
+                                 "--url", "https://example.org/", stdin="DUMMY-KD16-pw3")
+        self.assertEqual((code, out), (0, "replaced ux-site (username dummy@example.com)\n"))
+        self.assertEqual(KD.item_value("ux-site", KD.keychain_get("ux-site"), "url"), "https://example.org/")
+
+    # F3: request under an existing name warns before the value is lost
+    def test_request_over_an_existing_name_warns(self):
+        self.assertEqual(self.main("put", "ux-asked", "--stdin", stdin="DUMMY-KD16-old")[0], 0)
+        with patch.object(KD, "require_owner"), \
+                patch.object(KD, "request", return_value="https://host.example/k/link"):
+            code, out, err = self.main("request", "ux-asked")
+            self.assertEqual((code, out), (0, "https://host.example/k/link\n"))
+            self.assertIn("ux-asked already exists", err)
+            self.assertIn("keydrop cancel ux-asked", err)
+            code, out, err = self.main("request", "ux-asked-new")
+            self.assertEqual((code, out, err), (0, "https://host.example/k/link\n", ""))
+        self.assertEqual(KD.keychain_get("ux-asked"), "DUMMY-KD16-old")
+
+    # F4: an unknown command is one line, and delete says where deleting is
+    def test_unknown_command_is_one_line(self):
+        for cmd in ("delete", "rm", "remove"):
+            with self.subTest(cmd=cmd):
+                code, out, err = self.main(cmd, "ux-anything")
+                self.assertEqual((code, out), (2, ""))
+                self.assertEqual(err, f"keydrop: no command {cmd!r}: items are deleted from the vault page "
+                                      "(keydrop vault)\n")
+        code, out, err = self.main("frobnicate")
+        self.assertEqual((code, out, err), (2, "", "keydrop: no command 'frobnicate': keydrop help lists the commands\n"))
+
+    # F5: keys typed before the prompt are thrown away with a warning
+    def test_typed_ahead_input_is_thrown_away_with_a_warning(self):
+        code, shown = self.on_a_terminal("put", "ux-typed", "--stdin", typed_ahead=b"DUMMY-KD16-early")
+        self.assertIn("keys typed before the prompt were thrown away", shown)
+        self.assertEqual(code, 1)   # Ctrl-D at the prompt: nothing entered, nothing stored
+        self.assertIsNone(KD.keychain_get("ux-typed"))
+        code, shown = self.on_a_terminal("put", "ux-typed", "--stdin")
+        self.assertNotIn("thrown away", shown)
+
+    # F8: Ctrl-C at the prompt is a cancel, 130
+    def test_ctrl_c_at_the_prompt_cancels_with_130(self):
+        code, shown = self.on_a_terminal("put", "ux-cancel", "--stdin", at_prompt=b"\x03")
+        self.assertEqual(code, 130)
+        self.assertIn("keydrop: Cancelled.", shown)
+        self.assertNotIn("Nothing was entered", shown)
+        self.assertIsNone(KD.keychain_get("ux-cancel"))
+
+    # F7 (part): get's bad name says the rule, as put and request do
+    def test_get_bad_name_states_the_rule(self):
+        for cmd in (["get", "Bad Name"], ["put", "Bad Name", "--generate"]):
+            with self.subTest(cmd=cmd[0]):
+                code, out, err = self.main(*cmd)
+                self.assertEqual(out, "")
+                self.assertEqual(err, "keydrop: name must be [a-z0-9._-], 1-64 chars\n")
+        self.assertEqual(self.main("get", "Bad Name")[0], 1)   # exit codes as SPEC 12 records
+
+    # F9: an empty list says so on stderr; stdout stays empty for scripts
+    def test_empty_list_says_nothing_stored(self):
+        with patch.object(KD.STORE, "list", return_value={}):
+            for args in ([], ["--long"]):
+                with self.subTest(args=args):
+                    self.assertEqual(self.main("list", *args), (0, "", "keydrop: nothing stored\n"))
+        self.assertEqual(self.main("put", "ux-listed", "--stdin", stdin="DUMMY-KD16-l")[0], 0)
+        code, out, err = self.main("list")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("ux-listed", out)
+
+    # F10: the vault counts one key as one key
+    def test_vault_count_is_singular_for_one(self):
+        entry = {"type": "secret", "created": time.time(), "updated": time.time()}
+        one = KD.render_vault("/t", "c", {"ux-one": entry}, {}, None)
+        self.assertIn("<strong>1</strong>key</span>", one)
+        two = KD.render_vault("/t", "c", {"ux-one": entry, "ux-two": entry}, {}, None)
+        self.assertIn("<strong>2</strong>keys</span>", two)
+
+
+class DeleteConfirm(unittest.TestCase):
+    """F6: a delete happens only through a confirm screen the page showed for
+    that item, once, and only while the item is as it was then."""
+
+    def setUp(self):
+        KD.ensure_state()
+        self.responses = []
+        self.h = object.__new__(KD.VaultHandler)
+        self.h.server = types.SimpleNamespace(write_allowed=lambda: True, audit=lambda *x: None,
+                                              issue_csrf=lambda: "csrf", deadline=math.inf, flash="")
+        self.h._page = lambda path, code=200, error="", **kw: self.responses.append((code, error))
+        self.h._done = lambda path, msg: self.responses.append((303, msg))
+        self.h._send = lambda code, body, *a, **kw: self.responses.append((code, body))
+        for name in ("ux-del", "ux-other"):
+            KD.keychain_store(name, "DUMMY-KD16-" + name)
+
+    def tearDown(self):
+        for name in ("ux-del", "ux-other"):
+            KD.keychain_delete(name)
+
+    def screen(self, name):
+        self.h._act("/t", "delete", {"name": [name]})
+        code, body = self.responses[-1]
+        self.assertEqual(code, 200, body)
+        return re.search(r'name="offer" value="([^"]+)"', body.decode()).group(1)
+
+    def confirm(self, name, offer=None):
+        self.h._act("/t", "delete-confirm", {"name": [name], **({"offer": [offer]} if offer else {})})
+        return self.responses[-1][0]
+
+    def test_confirm_without_the_screen_deletes_nothing(self):
+        self.assertEqual(self.confirm("ux-del"), 409)
+        self.assertEqual(self.confirm("ux-del", "made-up-offer"), 409)
+        self.assertIn("out of date", self.responses[-1][1])
+        self.assertEqual(KD.keychain_get("ux-del"), "DUMMY-KD16-ux-del")
+
+    def test_a_screen_for_one_item_cannot_delete_another(self):
+        offer = self.screen("ux-other")
+        self.assertEqual(self.confirm("ux-del", offer), 409)
+        self.assertEqual(KD.keychain_get("ux-del"), "DUMMY-KD16-ux-del")
+
+    def test_a_screen_is_used_once(self):
+        offer = self.screen("ux-del")
+        self.assertEqual(self.confirm("ux-del", offer), 303)
+        self.assertIsNone(KD.keychain_get("ux-del"))
+        KD.keychain_store("ux-del", "DUMMY-KD16-again")
+        self.assertEqual(self.confirm("ux-del", offer), 409)
+        self.assertEqual(KD.keychain_get("ux-del"), "DUMMY-KD16-again")
+
+    def test_an_item_changed_after_the_screen_is_kept(self):
+        offer = self.screen("ux-del")
+        time.sleep(1.1)   # the keychain stamps updated to the second
+        KD.keychain_store("ux-del", "DUMMY-KD16-rotated")
+        self.assertEqual(self.confirm("ux-del", offer), 409)
+        self.assertIn("out of date", self.responses[-1][1])
+        self.assertEqual(KD.keychain_get("ux-del"), "DUMMY-KD16-rotated")
+        self.assertEqual(self.confirm("ux-del", self.screen("ux-del")), 303)
+        self.assertIsNone(KD.keychain_get("ux-del"))
 
 
 class TailscaleLookup(unittest.TestCase):

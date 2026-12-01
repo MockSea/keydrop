@@ -409,7 +409,12 @@ The reference adds, beyond this contract:
   matches a multi-field template proposes it only when credentials are
   enabled.
 - `list` prints names only, one per line, for scripts; `list --long` adds
-  type, created and updated (ISO 8601, UTC), tab-separated.
+  type, created and updated (ISO 8601, UTC), tab-separated. An empty vault
+  prints nothing on stdout and `keydrop: nothing stored` on stderr.
+- `request` under a name that already exists warns on stderr that a value
+  stored through the link replaces it, and still prints the link.
+- An unknown command prints one line naming it, exit 2; for `delete`, `rm`,
+  `remove` and the like, the line says deletes are on the vault page.
 - `get <name> --field F` is required for every non-secret item, not just
   credentials.
 
@@ -425,8 +430,15 @@ this machine (section 1).
 - The value never touches argv or stdout. `--generate` makes it inside
   keydrop from a CSPRNG; `--stdin` reads it from stdin (a no-echo prompt at a
   terminal). Any other argument is refused without being echoed. On success
-  `put` prints `stored <name>`, plus the username when one was given, and
-  nothing else. I5 holds as for a form submit.
+  `put` prints `stored <name>`, or `replaced <name>` when it overwrote an
+  item, plus in brackets the username when one was given, `website kept`,
+  and the type change when a replace turned a secret into a credential or
+  back; nothing else. I5 holds as for a form submit.
+- At a terminal the prompt is `value: `, or `new value for <name> (replaces
+  the current one): ` for a replace of an existing item. Keys typed before
+  the prompt are read off and thrown away with a warning on stderr, since
+  the terminal echoed them. Ctrl-D at the prompt is an empty value (exit 1);
+  Ctrl-C prints `Cancelled.` and exits 130.
 - It is the form's write, not a second one: the same name check (5.6), the
   same policy check (5.5, I12), the same item encoding (with `--username`, a
   `credential` envelope per 5.4 and the same field definitions), the same
@@ -441,7 +453,8 @@ this machine (section 1).
   exists unless given `--replace`, and refuses even with `--replace` unless
   the entry says `origin: put`: a value a human stored, or one from before
   origins were recorded, is never replaceable from `put`. A replace keeps the
-  item's rotate-by date. `put` holds one lock (a `flock` in the state
+  item's rotate-by date, its note unless `--note` is given, and a
+  credential's website unless `--url` is given. `put` holds one lock (a `flock` in the state
   directory, which the pages also take around their writes) from these
   checks to its metadata write, so a page store can't land between the
   origin check and the store. The origin is an unauthenticated field in a
@@ -723,7 +736,11 @@ field and no value filled in; a refusal about the item itself (it exists,
 it's missing, the rate limit, a failed store) comes back to the list with
 the error. The existence check, the write and the metadata update for one
 write, delete included, happen under one lock, so two writers can't both
-find a name free. The page offers delete only through the confirm screen.
+find a name free. The page offers delete only through the confirm screen,
+and a delete confirm carries a one-use token from that screen, bound to the
+name and to the item's created and updated times when it was shown: a
+confirm without one, with one for another name, used twice, or for an item
+written since is refused with 409 and deletes nothing.
 
 ## 8. Vault adapters
 
@@ -1066,9 +1083,7 @@ and the spec, for whoever brings it into line:
   actions. The template menu always lists `Single secret`, even when policy
   turns `secret` off; choosing it is refused.
 - **Forms.** One-shot forms also accept and ignore the shared `action`,
-  `name`, `note` and `rotate_by` fields. The vault server accepts a delete
-  confirm without checking that the confirm screen was shown; the form token
-  is the only gate.
+  `name`, `note` and `rotate_by` fields.
 - **Strikes and limits.** On one-shot pages, failures that 7.2 doesn't
   count as strikes still count toward the request cap. Home answers
   cross-site and same-site Fetch Metadata with S-REFUSED before reading the
@@ -1123,7 +1138,8 @@ and the spec, for whoever brings it into line:
   including these refusals that section 6 puts at 2: an invalid or unparseable `--ttl` on `request` and `vault`, a
   bad name on `get`, a `--note` over 200 characters, a missing name on
   `request`, and an empty `put --stdin`; and vault and transport failures
-  that section 6 puts at 3. Usage errors also split: an unknown command and
+  that section 6 puts at 3. Ctrl-C at `put --stdin`'s prompt exits 130.
+  Usage errors also split: an unknown command prints one line and exits 2,
   bad `get`, `list`, `status`, `cancel` or `config` arguments print the usage and exit
   2, bad `run` arguments print a one-line error and exit 2, and bad
   `request`, `vault` and `home` arguments print a one-line error and exit 1.
