@@ -189,3 +189,19 @@ tests that can't find a token on 0340cae's confirm screen.
 
 Docs updated to match: README, SPEC 6.1, 7.4 and 12, the usage text, and
 `skills/keydrop-setup/SKILL.md`.
+
+## Suite runs at b934de9 (this branch's fix commit)
+
+All five suites that 0340cae has, run on this branch one after another on 1 December 2026 at load 3 to 13:
+
+| Suite | Result | Exit |
+|---|---|---|
+| `tests/keydrop-management-test` | `Ran 71 tests`, OK | 0 |
+| `tests/keydrop-review-test` | `Ran 40 tests`, OK | 0 |
+| `tests/keydrop-test` | 311 checks, `all passed` | 0 |
+| `tests/keydrop-home-test` | 491 checks, `all passed (0 failed)` | 0 |
+| `tests/fill-login-test` | 61 checks, `all passed` | 0 |
+
+One skip: `fill-login-test` skips its browser cases because Playwright isn't
+installed where the filler looks (the skip is in 0340cae's test and has
+nothing to do with this change). No failures.
