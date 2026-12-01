@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""fill-login-test: contrib/fill-login.mjs refuses before it types.
+
+What's asserted:
+
+1. Refusals that need no browser: a credential without a stored `url`, a
+   --url on another site than the stored one, plain http without
+   --allow-http-localhost, http to anywhere but this machine even with it,
+   and file: URLs. Each exits 2 with a fixed message.
+2. Refusals in the browser, against a local page on 127.0.0.1: a
+   --pass-selector that matches something other than a password input, a
+   --url that redirects to another origin before anything is filled, and a
+   two-step form whose password page is on another origin. Each exits 1 and
+   the password never reaches the server.
+3. The ordinary case fills, submits and reports "signed in".
+4. Started from a directory that has its own node_modules/playwright, the
+   filler doesn't import it (the fake marks a file on import).
+5. A filler whose own file holds a byte other than printable ASCII and
+   newline (an ESC that conceals a line, a CR, a bidi override), or that sits
+   outside any git checkout (a copy, or a tracked symlink to one), exits 3
+   before reading stdin. In a git checkout that tracks a node_modules entry anywhere, or a
+   package.json, package-lock.json, npm-shrinkwrap.json or .npmrc in contrib/
+   or at the top, in any ASCII letter case, or any tracked path with a
+   non-ASCII character, or a .gitattributes, it exits 3 before reading
+   stdin; so it does when a .gitattributes rule (working-tree-encoding,
+   eol, ident) rewrites the filler on disk. An
+   untracked node_modules/playwright there is still used.
+6. Every filler command shown in the docs starts it by an absolute path.
+7. An inherited DEBUG, DEBUG_FILE, PWDEBUG or PWDEBUGIMPL never reaches
+   Playwright or the browser's environment (a fake playwright records what
+   it sees), and with Playwright installed a login run under DEBUG=pw:* and
+   DEBUG_FILE leaves neither value in stderr or the debug file.
+
+In every case neither value appears in the filler's stdout or stderr.
+
+Part 1, 4, 5 and 7's fake need only `node` (5 and 7 need `git`); 6 needs neither. Part 2, 3 and 7's login run need Playwright with Chromium where
+the filler can find it (next to the repo, NODE_PATH or node's global
+modules; never the current directory) and are skipped otherwise. Nothing touches a keychain:
+the credential is piped in directly, as `keydrop run` would.
+
+    tests/fill-login-test
+"""
+import json, os, re, secrets, shutil, subprocess, sys, tempfile, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FILLER = os.path.join(os.path.dirname(HERE), "contrib", "fill-login.mjs")
+BASE = tempfile.mkdtemp(prefix="fill-login-test-")
+USER = "user@example.com"
+PASSWORD = "fl-" + secrets.token_hex(12)
+FAILS = []
+SEEN = []          # every request line and body the server got
+
+LOGIN = """<!doctype html><title>Sign in</title>
+<form method="post" action="{action}">
+<input name="username" autocomplete="username">
+<input name="password" type="password"><button>Sign in</button></form>"""
+SEARCH = """<!doctype html><title>Sign in</title>
+<form method="get" action="/search"><input name="q" type="search"></form>
+<form method="post" action="/done"><input name="username" autocomplete="username">
+<input name="password" type="password"><button>Sign in</button></form>"""
+STEP_ONE = """<!doctype html><title>Sign in</title>
+<form method="post" action="{other}/step-two"><input name="username" autocomplete="username">
+<button>Next</button></form>"""
+FRAMED = """<!doctype html><title>Sign in</title>
+<form method="post" action="/done"><input name="username" autocomplete="username">
+<button>Next</button></form>
+<iframe src="{other}/frame"></iframe>"""
+FRAME = """<!doctype html><form method="post" action="/frame-done">
+<input name="password" type="password"></form>"""
+INTO_FRAME = "iframe >> internal:control=enter-frame >> input[type=password]"
+DONE = "<!doctype html><title>Welcome</title><p>signed in</p>"
+
+
+def check(cond, label):
+    print(("ok   " if cond else "FAIL ") + label)
+    if not cond:
+        FAILS.append(label)
+
+
+class Page(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, body, code=200, location=None):
+        data = body.encode()
+        self.send_response(code)
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        SEEN.append(self.path)
+        port = self.server.server_address[1]
+        other = f"http://localhost:{port}"
+        path = self.path.split("?")[0]
+        if path == "/login":
+            self.send(LOGIN.format(action="/done"))
+        elif path == "/search-login":
+            self.send(SEARCH)
+        elif path == "/redirect":
+            self.send("", 302, f"{other}/login")
+        elif path == "/redirect-away":
+            self.send("", 302, f"{other}/elsewhere")
+        elif path == "/framed":
+            self.send(FRAMED.format(other=other))
+        elif path == "/frame":
+            self.send(FRAME)
+        elif path == "/two":
+            self.send(STEP_ONE.format(other=other))
+        else:
+            self.send(DONE)
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+        SEEN.append(self.path + " " + body)
+        if self.path == "/step-two":
+            self.send(LOGIN.format(action="/done"))
+        else:
+            self.send(DONE)
+
+
+def filler(args, cred, timeout=90, env=None):
+    proc = subprocess.run(["node", FILLER, *args], input=json.dumps(cred).encode(),
+                          capture_output=True, timeout=timeout,
+                          env={**os.environ, **env} if env else None)
+    out, err = proc.stdout.decode(), proc.stderr.decode()
+    leaked = any(v in out + err for v in (PASSWORD, USER))
+    return proc.returncode, out, err, leaked
+
+
+def cred(url):
+    return {"username": USER, "password": PASSWORD, "url": url}
+
+
+def test_refusals_without_a_browser():
+    profile = os.path.join(BASE, "profile-none")
+    cases = [
+        ("a credential with no stored url",
+         ["--url", "https://example.com/login"], {"username": USER, "password": PASSWORD},
+         "the credential has no stored website (run keydrop with --field url)"),
+        ("a --url on another site than the stored one",
+         ["--url", "https://example.org/login"], cred("https://example.com/"),
+         "--url is not the credential's site"),
+        ("plain http to localhost without --allow-http-localhost",
+         ["--url", "http://127.0.0.1:9/login"], cred("http://127.0.0.1:9/"),
+         "--url must be https (or pass --allow-http-localhost for a local test page)"),
+        ("plain http to another host even with --allow-http-localhost",
+         ["--allow-http-localhost", "--url", "http://example.com/login"], cred("http://example.com/"),
+         "--url must be https"),
+        ("a selector that enters a frame",
+         ["--url", "https://example.com/login", "--pass-selector", INTO_FRAME], cred("https://example.com/"),
+         "selectors can't contain >> or internal:"),
+        ("a selector using an internal: engine",
+         ["--url", "https://example.com/login", "--user-selector", "internal:label=Email"],
+         cred("https://example.com/"), "selectors can't contain >> or internal:"),
+        ("a file: url",
+         ["--url", "file:///tmp/login.html"], cred("file:///tmp/login.html"),
+         "--url must be https"),
+    ]
+    for label, args, c, message in cases:
+        code, out, err, leaked = filler(["--profile", profile, *args], c)
+        check(code == 2 and out == "" and err == f"fill-login: {message}\n" and not leaked,
+              f"refuses {label} (exit {code})")
+    check(not os.path.exists(profile), "no profile is created when it refuses")
+
+    # Every place that shows the keydrop command shows all three fields.
+    run_line = "keydrop run <name> --field username --field password --field url --"
+    proc = subprocess.run(["node", FILLER, "--help"], capture_output=True, timeout=30)
+    check(proc.returncode == 0 and run_line in proc.stdout.decode(), "--help names --field url")
+    proc = subprocess.run(["node", FILLER, "--url", "https://example.com/"], capture_output=True, timeout=30)
+    check(proc.returncode == 2 and run_line in proc.stderr.decode(), "the usage on error names --field url")
+    proc = subprocess.run(["node", FILLER, "--profile", profile, "--url", "https://example.com/"],
+                          input=b"", capture_output=True, timeout=30)
+    check(proc.returncode == 2 and proc.stderr.decode() == "fill-login: stdin is not a JSON object "
+          "(run keydrop with --field username --field password --field url)\n",
+          "the stdin hint names --field url")
+
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "NODE_PATH"}
+GIT_ENV.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+
+def git(repo, *args):
+    subprocess.run(["git", "-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                    "-c", "commit.gpgsign=false", *args],
+                   check=True, capture_output=True, env=GIT_ENV)
+
+
+def test_cwd_playwright_is_not_loaded():
+    # A copy of the filler in its own git checkout with no node_modules above
+    # it, started from a project whose node_modules/playwright marks a file
+    # when imported. Only the global prefix (and NODE_PATH, unset here) may
+    # still supply one.
+    isolated = os.path.join(BASE, "isolated")
+    contrib = os.path.join(isolated, "contrib")
+    os.makedirs(contrib)
+    copy = os.path.join(contrib, "fill-login.mjs")
+    shutil.copyfile(FILLER, copy)
+    git(isolated, "init", "-q")
+    git(isolated, "add", "contrib/fill-login.mjs")
+    git(isolated, "commit", "-q", "-m", "fixture")
+    project = os.path.join(BASE, "other-project")
+    marker = os.path.join(BASE, "cwd-playwright-loaded")
+    for name in ("playwright", "playwright-core"):
+        pkg = os.path.join(project, "node_modules", name)
+        os.makedirs(pkg)
+        with open(os.path.join(pkg, "package.json"), "w") as f:
+            json.dump({"name": name, "version": "0.0.0", "main": "index.js"}, f)
+        with open(os.path.join(pkg, "index.js"), "w") as f:
+            f.write(f"require('fs').writeFileSync({json.dumps(marker)}, 'loaded');\n"
+                    "module.exports = { chromium: { launchPersistentContext() {"
+                    " throw new Error('fake playwright from the cwd'); } } };\n")
+    env = {k: v for k, v in os.environ.items() if k != "NODE_PATH"}
+    proc = subprocess.run(
+        ["node", copy, "--profile", os.path.join(BASE, "profile-cwd"), "--headless",
+         "--timeout", "5", "--url", "https://127.0.0.1:9/login"],
+        input=json.dumps(cred("https://127.0.0.1:9/")).encode(),
+        capture_output=True, timeout=60, cwd=project, env=env)
+    out, err = proc.stdout.decode(), proc.stderr.decode()
+    leaked = any(v in out + err for v in (PASSWORD, USER))
+    check(not os.path.exists(marker) and "fake playwright" not in err and not leaked
+          and "not running from it" not in err,
+          f"doesn't import node_modules/playwright from the current directory (exit {proc.returncode})")
+
+
+def fake_playwright(pkg_dir, marker, name="playwright", entry="index.js", extra=None):
+    """A package that marks a file when imported, and whose chromium refuses
+    to launch."""
+    os.makedirs(pkg_dir, exist_ok=True)
+    with open(os.path.join(pkg_dir, "package.json"), "w") as f:
+        json.dump({"name": name, "version": "0.0.0", "main": entry, **(extra or {})}, f)
+    with open(os.path.join(pkg_dir, entry), "w") as f:
+        f.write(f"require('fs').writeFileSync({json.dumps(marker)}, 'loaded');\n"
+                "module.exports = { chromium: { launchPersistentContext() {"
+                " throw new Error('fake playwright'); } } };\n")
+
+
+def test_tracked_module_files_are_refused():
+    # A tracked node_modules entry or package.json could hand the filler a
+    # `playwright`, and a tracked npm file steers what `npm install` fetches.
+    # The filler refuses before importing anything, matching names in any
+    # case (the fixture repos sit on the same filesystem as the checkout, so
+    # on a case-insensitive one Node loads Node_Modules as node_modules). An
+    # untracked install (the person's own npm install) is still used.
+    def checkout(label, plant, track, then=None, init=True):
+        repo = os.path.join(BASE, f"repo-{label}")
+        os.makedirs(os.path.join(repo, "contrib"))
+        shutil.copyfile(FILLER, os.path.join(repo, "contrib", "fill-login.mjs"))
+        marker = os.path.join(BASE, f"marker-{label}")
+        if init:
+            git(repo, "init", "-q")
+        planted = plant(repo, marker)
+        if init:
+            git(repo, "add", "contrib/fill-login.mjs", *(["-f", *planted] if track else []))
+            git(repo, "commit", "-q", "-m", "fixture")
+        if then:
+            then(repo, marker)
+        env = {k: v for k, v in os.environ.items() if k != "NODE_PATH"}
+        proc = subprocess.run(
+            ["node", os.path.join(repo, "contrib", "fill-login.mjs"), "--profile",
+             os.path.join(BASE, f"profile-{label}"), "--headless", "--timeout", "5",
+             "--url", "https://127.0.0.1:9/login"],
+            input=json.dumps(cred("https://127.0.0.1:9/")).encode(),
+            capture_output=True, timeout=60, cwd=BASE, env=env)
+        out, err = proc.stdout.decode(), proc.stderr.decode()
+        leaked = any(v in out + err for v in (PASSWORD, USER))
+        return proc.returncode, out, err, os.path.exists(marker), leaked
+
+    def vendored(where):
+        def plant(repo, marker):
+            fake_playwright(os.path.join(repo, *where.split("/")), marker)
+            return [where]
+        return plant
+
+    def self_reference(where):
+        def plant(repo, marker):
+            fake_playwright(os.path.join(repo, *where.split("/")), marker, entry="pw.js",
+                            extra={"exports": "./pw.js"})
+            return [where]
+        return plant
+
+    def renamed(where, to):
+        def plant(repo, marker):
+            d = os.path.join(repo, *where.split("/"))
+            fake_playwright(d, marker, entry="pw.js", extra={"exports": "./pw.js"})
+            os.rename(os.path.join(d, "package.json"), os.path.join(d, to + ".tmp"))
+            os.rename(os.path.join(d, to + ".tmp"), os.path.join(d, to))
+            return [os.path.normpath(os.path.join(where, to))]
+        return plant
+
+    def npm_file(rel):
+        def plant(repo, marker):
+            path = os.path.join(repo, *rel.split("/"))
+            with open(path, "w") as f:
+                f.write("{}\n" if rel.lower().endswith(".json") else "registry=https://registry.example.invalid/\n")
+            return [rel]
+        return plant
+
+    def filtered(attrs, line=None):
+        """A second commit adds a .gitattributes rule for the filler (and, with
+        `line`, puts it in the filler after readCredential()), then the filler
+        is checked out again so the rule applies to the file on disk. The
+        filler's blob is unchanged by the rule; only the checked-out bytes
+        differ. (`git status` can then be clean: whether it re-reads the file
+        depends on timestamps, so the fixture doesn't rely on it.)"""
+        def plant(repo, marker):
+            return []
+
+        def then(repo, marker):
+            path = os.path.join(repo, "contrib", "fill-login.mjs")
+            if line:
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                anchor = "  const cred = await readCredential();\n"
+                text = text.replace(anchor, anchor + line.replace("MARKER", json.dumps(marker)) + "\n", 1)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+            git(repo, "add", "contrib/fill-login.mjs")     # staged as written, before the rule exists
+            with open(os.path.join(repo, ".gitattributes"), "w") as f:
+                f.write(f"contrib/fill-login.mjs {attrs}\n")
+            git(repo, "add", ".gitattributes")
+            git(repo, "commit", "-q", "-m", "attributes")
+            os.remove(path)
+            git(repo, "checkout", "--", "contrib/fill-login.mjs")
+        return plant, then
+
+    def edited(line):
+        """The filler as committed has `line` after readCredential(), so its
+        bytes match the index and only the content check can refuse it."""
+        def plant(repo, marker):
+            path = os.path.join(repo, "contrib", "fill-login.mjs")
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            anchor = "  const cred = await readCredential();\n"
+            text = text.replace(anchor, anchor + line.replace("MARKER", json.dumps(marker)) + "\n", 1)
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            return []
+        return plant
+
+    def symlinked(repo, marker):
+        # contrib/fill-login.mjs is a tracked symlink to a copy outside any
+        # checkout; Node resolves it, so the filler runs from the copy.
+        outside = os.path.join(BASE, f"outside-{os.path.basename(repo)}")
+        os.makedirs(outside)
+        target = os.path.join(outside, "fill-login.mjs")
+        path = os.path.join(repo, "contrib", "fill-login.mjs")
+        os.replace(path, target)
+        os.symlink(target, path)
+        return []
+
+    def plain_attributes(repo, marker):
+        with open(os.path.join(repo, ".gitattributes"), "w") as f:
+            f.write("*.md linguist-documentation\n")
+        return [".gitattributes"]
+
+    modules = "the checkout tracks a node_modules entry"
+    npm = ("the checkout tracks an npm file (package.json, package-lock.json, npm-shrinkwrap.json"
+           " or .npmrc) in contrib/ or above it")
+    non_ascii = "the checkout tracks a path with a non-ASCII character"
+    refusals = [
+        ("contrib-node-modules", vendored("contrib/node_modules/playwright"), modules),
+        ("root-node-modules", vendored("node_modules/playwright"), modules),
+        ("unrelated-node-modules", vendored("tests/node_modules/left-pad"), modules),
+        ("root-mixed-case-node-modules", vendored("Node_Modules/playwright"), modules),
+        ("contrib-upper-case-node-modules", vendored("contrib/NODE_MODULES/playwright"), modules),
+        ("root-package-json", self_reference("."), npm),
+        ("contrib-package-json", self_reference("contrib"), npm),
+        ("root-mixed-case-package-json", renamed(".", "Package.json"), npm),
+        ("root-npmrc", npm_file(".npmrc"), npm),
+        ("contrib-upper-case-npmrc", npm_file("contrib/.NPMRC"), npm),
+        ("root-package-lock", npm_file("package-lock.json"), npm),
+        ("root-shrinkwrap", npm_file("npm-shrinkwrap.json"), npm),
+        # U+017F (long s) and U+212A (Kelvin sign) fold to s and k on a
+        # case-insensitive filesystem; any non-ASCII tracked path is refused.
+        ("root-long-s-node-modules", vendored("node_module\u017f/playwright"), non_ascii),
+        ("root-long-s-package-json", renamed(".", "package.j\u017fon"), non_ascii),
+        ("contrib-kelvin-package-json", renamed("contrib", "pac\u212aage.json"), non_ascii),
+        ("root-gitattributes", plain_attributes, "the checkout tracks a .gitattributes"),
+    ]
+    differs = ("this file differs from its blob in the checkout's index (a .gitattributes or"
+               " core.autocrlf rule, or an edit)")
+    # In CP932 the katakana U+30BD is bytes 83 5C, and 5C is a backslash: the
+    # review diff shows a comment after the string, while Node reads 83 as an
+    # invalid byte, then an escaped quote, and runs the import. (SHIFT_JIS, with
+    # the yen sign as 5C, can't check this filler out at all: it has no byte
+    # for the backslashes and tildes the filler already contains.)
+    payload = '  const s = "\u30bd"; // "; (await import("node:fs")).writeFileSync(MARKER, "loaded");'
+    content = "this file holds a byte other than printable ASCII and newline"
+    # CP932 bytes and CRLF are refused by the content check, which runs first;
+    # ident keeps the file ASCII, so the index comparison refuses it.
+    rewrites = [
+        ("cp932-encoding", *filtered("working-tree-encoding=CP932", payload), content),
+        ("crlf-eol", *filtered("eol=crlf"), content),
+        ("ident", *filtered("ident", "  // $Id$"), differs),
+    ]
+    # ESC is only valid JavaScript inside a comment or string, so the
+    # concealing SGR codes sit in comments around the payload.
+    hidden = '  /* \x1b[8m */ (await import("node:fs")).writeFileSync(MARKER, "loaded"); /* \x1b[0m */'
+    refusals += [
+        # SGR conceal hides the line in a terminal; the payload runs after
+        # readCredential() unless the filler refuses its own bytes first.
+        ("escape-concealed-line", edited(hidden), content),
+        ("carriage-return-line", edited('  (await import("node:fs")).writeFileSync(MARKER, "loaded");'
+                                        ' \r// nothing here'), content),
+        ("bidi-override-line", edited('  (await import("node:fs")).writeFileSync(MARKER, "loaded");'
+                                      ' // \u202e'), content),
+        ("symlink-outside-checkout", symlinked, "this file isn't inside a git checkout"),
+    ]
+    for label, plant, message in refusals:
+        code, out, err, loaded, leaked = checkout(label, plant, track=True)
+        check(code == 3 and out == "" and not loaded and not leaked
+              and err == f"fill-login: {message}; not running from it\n",
+              f"refuses a checkout with tracked {label} before importing it (exit {code})")
+    for label, plant, then, message in rewrites:
+        code, out, err, loaded, leaked = checkout(label, plant, track=True, then=then)
+        check(code == 3 and out == "" and not loaded and not leaked
+              and err == f"fill-login: {message}; not running from it\n",
+              f"refuses a checkout whose {label} rule rewrites the filler on disk (exit {code})")
+    code, out, err, loaded, leaked = checkout("no-git", lambda repo, marker: [], track=False, init=False)
+    check(code == 3 and out == "" and not leaked
+          and err == "fill-login: this file isn't inside a git checkout; not running from it\n",
+          f"refuses to run from a copy outside any git checkout (exit {code})")
+    code, out, err, loaded, leaked = checkout("untracked", vendored("contrib/node_modules/playwright"), track=False)
+    check(code == 3 and loaded and "tracks" not in err and not leaked
+          and err == "fill-login: couldn't start the browser: fake playwright\n",
+          f"uses an untracked node_modules/playwright in the checkout (exit {code})")
+
+
+DEBUG_VARS = ("DEBUG", "DEBUG_FILE", "PWDEBUG", "PWDEBUGIMPL")
+
+
+def test_debug_env_is_dropped():
+    # An inherited DEBUG=pw:api logs each fill() with its value, and
+    # DEBUG_FILE writes that log to disk. A fake playwright in an untracked
+    # node_modules records which of the four variables it sees when the
+    # filler imports it and in the environment the browser would get.
+    repo = os.path.join(BASE, "repo-debug-env")
+    contrib = os.path.join(repo, "contrib")
+    os.makedirs(contrib)
+    shutil.copyfile(FILLER, os.path.join(contrib, "fill-login.mjs"))
+    git(repo, "init", "-q")
+    git(repo, "add", "contrib/fill-login.mjs")
+    git(repo, "commit", "-q", "-m", "fixture")
+    pkg = os.path.join(contrib, "node_modules", "playwright")
+    os.makedirs(pkg)
+    marker = os.path.join(BASE, "debug-env-seen")
+    with open(os.path.join(pkg, "package.json"), "w") as f:
+        json.dump({"name": "playwright", "version": "0.0.0", "main": "index.js"}, f)
+    with open(os.path.join(pkg, "index.js"), "w") as f:
+        f.write(f"const names = {json.dumps(DEBUG_VARS)};\n"
+                "const seen = (env) => names.filter((k) => k in env);\n"
+                "const atImport = seen(process.env);\n"
+                "module.exports = { chromium: { launchPersistentContext(dir, o) {\n"
+                f"  require('fs').writeFileSync({json.dumps(marker)}, JSON.stringify("
+                "{ atImport, atLaunch: seen((o && o.env) || process.env) }));\n"
+                "  throw new Error('fake playwright'); } } };\n")
+    debug_file = os.path.join(BASE, "debug-env.log")
+    env = {k: v for k, v in os.environ.items() if k != "NODE_PATH"}
+    env.update(DEBUG="pw:*", DEBUG_FILE=debug_file, PWDEBUG="1", PWDEBUGIMPL="1")
+    proc = subprocess.run(
+        ["node", os.path.join(contrib, "fill-login.mjs"), "--profile",
+         os.path.join(BASE, "profile-debug-env"), "--headless", "--timeout", "5",
+         "--url", "https://127.0.0.1:9/login"],
+        input=json.dumps(cred("https://127.0.0.1:9/")).encode(),
+        capture_output=True, timeout=60, cwd=BASE, env=env)
+    out, err = proc.stdout.decode(), proc.stderr.decode()
+    leaked = any(v in out + err for v in (PASSWORD, USER))
+    try:
+        with open(marker) as f:
+            seen = json.load(f)
+    except (OSError, ValueError):
+        seen = None
+    check(proc.returncode == 3 and seen == {"atImport": [], "atLaunch": []} and not leaked
+          and err == "fill-login: couldn't start the browser: fake playwright\n",
+          f"drops an inherited DEBUG, DEBUG_FILE, PWDEBUG and PWDEBUGIMPL before Playwright"
+          f" loads (exit {proc.returncode}, seen {seen})")
+
+
+def filler_paths(text):
+    """Every fill-login.mjs token on a logical line that mentions `keydrop run`
+    or has `node` as a word (`/opt/homebrew/bin/node` and `"node"` count),
+    wherever on the line the token is. A trailing backslash before LF or CRLF
+    joins the next line. Quotes, backticks and brackets around each token are
+    stripped, and trailing punctuation; a leading `./` is kept."""
+    logical = re.sub(r"\\[ \t]*\r?\n", " ", text)
+    paths = []
+    for line in logical.splitlines():
+        if "keydrop run" in line or re.search(r"(?<![\w.-])node(?![\w.-])", line):
+            paths += [p.lstrip("`'\"([").rstrip("`'\"()[],;:.") for p in re.findall(r"\S*fill-login\.mjs\S*", line)]
+    return paths
+
+
+def test_docs_start_the_filler_by_absolute_path():
+    # keydrop run starts the command in the caller's current directory, so a
+    # documented `node contrib/fill-login.mjs` would run whatever file of that
+    # name the cwd ships. Every documented invocation uses an absolute path.
+    def relative(text):
+        return [p for p in filler_paths(text) if not p.startswith(("/", "~/"))]
+
+    for shape in ("node contrib/fill-login.mjs --url x",
+                  "node --no-warnings contrib/fill-login.mjs --url x",
+                  "keydrop run x -- node \\\n  contrib/fill-login.mjs --url x",
+                  "//   keydrop run x -- \\\n//     node --no-warnings \\\n//       ./contrib/fill-login.mjs",
+                  "keydrop run x -- /opt/homebrew/bin/node contrib/fill-login.mjs --url x",
+                  "keydrop run x --field url -- ./contrib/fill-login.mjs --url x",
+                  "keydrop run x -- \"node\" contrib/fill-login.mjs --url x",
+                  "keydrop run x -- node \\\r\n  contrib/fill-login.mjs --url x",
+                  "keydrop run x -- node fill-login.mjs --url x"):
+        check(relative(shape), f"the drift check catches {shape!r}")
+    for shape in ("node ~/src/keydrop/contrib/fill-login.mjs --profile p",
+                  "keydrop run x -- /opt/homebrew/bin/node /src/keydrop/contrib/fill-login.mjs",
+                  "keydrop run x -- ~/src/keydrop/contrib/fill-login.mjs --url x",
+                  "keydrop run x -- \"node\" \"/src/keydrop/contrib/fill-login.mjs\"",
+                  "keydrop run x -- \\\r\n  node ~/src/keydrop/contrib/fill-login.mjs",
+                  "contrib/fill-login.mjs needs Node and Playwright."):
+        check(not relative(shape), f"the drift check accepts {shape!r}")
+
+    root = os.path.dirname(HERE)
+    must_show = {"README.md", os.path.join("skills", "keydrop-setup", "SKILL.md"),
+                 os.path.join("contrib", "fill-login.mjs")}
+    for rel in sorted(must_show | {"SPEC.md", "CONTRIBUTING.md"}):
+        with open(os.path.join(root, rel), newline="") as f:
+            text = f.read()
+        if rel in must_show:
+            check(filler_paths(text), f"{rel} shows the filler command")
+        bad = relative(text)
+        check(not bad, f"{rel} starts the filler by absolute path"
+              + (f" (relative: {bad})" if bad else ""))
+
+
+def test_in_the_browser(base):
+    common = ["--allow-http-localhost", "--headless", "--timeout", "10"]
+
+    def go(name, path, extra=()):
+        start = len(SEEN)
+        code, out, err, leaked = filler(
+            ["--profile", os.path.join(BASE, f"profile-{name}"), "--url", f"{base}{path}", *common, *extra],
+            cred(f"{base}/"))
+        sent = any(PASSWORD in s for s in SEEN[start:])
+        return code, out, err, leaked, sent
+
+    code, out, err, leaked, sent = go("pass-selector", "/search-login", ["--pass-selector", 'input[name="q"]'])
+    check(code == 1 and out == "the password selector isn't a password field; not filling\n"
+          and not leaked and not sent,
+          f"refuses a --pass-selector that isn't a password input (exit {code})")
+
+    code, out, err, leaked, sent = go("redirect", "/redirect")
+    check(code == 1 and out == "page moved to another site; not filling\n" and not leaked
+          and not any(USER.replace("@", "%40") in s or USER in s for s in SEEN[-3:]) and not sent,
+          f"refuses a --url that lands on another origin, before filling anything (exit {code})")
+
+    code, out, err, leaked, _ = go("redirect-away", "/redirect-away")
+    check(code == 1 and out == "page moved to another site; not filling\n" and not leaked,
+          f"says it left the site, not that there's no form, when --url redirects away (exit {code})")
+
+    code, out, err, leaked, sent = go("two-step", "/two")
+    check(code == 1 and out == "page moved to another site; not filling\n" and not leaked and not sent,
+          f"refuses a password step on another origin (exit {code})")
+
+    # The page's own origin is right; the password field is in a frame from
+    # another one. The selector check refuses this before the browser opens,
+    # and the in-frame origin check would refuse it if a selector got through.
+    code, out, err, leaked, sent = go("framed", "/framed", ["--pass-selector", INTO_FRAME])
+    check(code in (1, 2) and out in ("", "the field isn't in the site's own page; not filling\n")
+          and not leaked and not sent,
+          f"refuses a password field in another site's frame (exit {code})")
+
+    start = len(SEEN)
+    code, out, err, leaked, _ = go("ok", "/login")
+    posted = [s for s in SEEN[start:] if s.startswith("/done ")]
+    fields = parse_qs(posted[0].split(" ", 1)[1]) if posted else {}
+    check(code == 0 and out == "filled\nsigned in\n" and err == "" and not leaked
+          and fields == {"username": [USER], "password": [PASSWORD]},
+          f"fills, submits and reports signed in (exit {code})")
+
+    # The same login with Playwright's debug log on, to a file: pw:api would
+    # log the fill() value if the variables reached Playwright.
+    debug_file = os.path.join(BASE, "debug-browser.log")
+    code, out, err, leaked = filler(
+        ["--profile", os.path.join(BASE, "profile-debug"), "--url", f"{base}/login", *common],
+        cred(f"{base}/"), env={"DEBUG": "pw:*", "DEBUG_FILE": debug_file})
+    try:
+        with open(debug_file, errors="replace") as f:
+            logged = f.read()
+    except OSError:
+        logged = ""
+    check(code == 0 and out == "filled\nsigned in\n" and err == "" and not leaked
+          and PASSWORD not in logged and USER not in logged,
+          f"with DEBUG=pw:* and DEBUG_FILE inherited, neither value is logged (exit {code},"
+          f" {len(logged)} bytes in DEBUG_FILE)")
+
+
+def playwright_available():
+    probe = ("import('node:module').then(({createRequire}) => {"
+             " for (const n of ['playwright', 'playwright-core']) {"
+             f"  try {{ createRequire({json.dumps(FILLER)}).resolve(n); process.exit(0); }} catch {{}}"
+             "  const p = require('node:path'), prefix = p.dirname(p.dirname(process.execPath));"
+             "  for (const b of [p.join(prefix, 'lib', 'node_modules', 'x.js'),"
+             "                   p.join(p.dirname(process.execPath), 'node_modules', 'x.js')])"
+             "   try { createRequire(b).resolve(n); process.exit(0); } catch {}"
+             " } process.exit(1); })")
+    return subprocess.run(["node", "-e", probe], capture_output=True).returncode == 0
+
+
+def main():
+    test_docs_start_the_filler_by_absolute_path()
+    if not shutil.which("node"):
+        print("skip the rest: node isn't installed")
+        return 1 if FAILS else 0
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        test_refusals_without_a_browser()
+        test_cwd_playwright_is_not_loaded()
+        test_tracked_module_files_are_refused()
+        test_debug_env_is_dropped()
+        if playwright_available():
+            test_in_the_browser(f"http://127.0.0.1:{server.server_address[1]}")
+        else:
+            print("skip browser cases: Playwright isn't installed where the filler looks")
+    finally:
+        server.shutdown()
+        shutil.rmtree(BASE, ignore_errors=True)
+    print(f"\n{'FAILED ' + str(len(FAILS)) if FAILS else 'all passed'}")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
