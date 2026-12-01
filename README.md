@@ -34,24 +34,113 @@ it doesn't match the spec yet.
 ## Install
 
 Clone the repo somewhere (these examples use `~/src/keydrop`). Installing
-and upgrading are the same three steps: fetch, read what changed, then
-install exactly the commit you read.
+and upgrading are the same steps: fetch, read what changed, then install
+exactly the commit you read.
 
     mkdir -p ~/.local/bin
-    git -C ~/src/keydrop fetch -q origin
-    sha=$(git -C ~/src/keydrop rev-parse origin/main) && echo "$sha"
-    git -C ~/src/keydrop log -p HEAD.."$sha" -- keydrop
-    t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && rm -f "$t"
+    sha= && git -C ~/src/keydrop fetch -q origin && sha=$(git -C ~/src/keydrop rev-parse --verify -q 'origin/main^{commit}') && echo "$sha"
+    d=$(mktemp) && git -C ~/src/keydrop diff --text --no-textconv --no-ext-diff --no-renames HEAD "$sha" > "$d" && LC_ALL=C cat -vt "$d" | fold -w "$(tput cols || echo 80)" | less -+S || sha=; rm -f "$d"
+    t=; test -n "$sha" && { test ! -d ~/.local/bin/keydrop || { echo '~/.local/bin/keydrop is a directory; not installing' >&2; false; }; } && printf 'install %s? [y/N] ' "$sha" && IFS= read -r a && test "$a" = y && t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && cmp -s "$t" ~/.local/bin/keydrop || sha=; test -z "$t" || rm -f "$t"
 
-The `log -p` line is the review: every change to `keydrop` between your
-checkout and `$sha`. On a first install that range is empty, so read the
-file itself instead (`git -C ~/src/keydrop show "$sha":keydrop`). The last
-line installs `$sha`, the commit you read, not whatever `origin/main` points
-at by then, and never the working tree, so a branch, an uncommitted edit or a
-push that lands while you're reading can't end up installed. Afterwards move
-the checkout to `$sha` (`git -C ~/src/keydrop merge --ff-only "$sha"`) so the
-next review starts from what's installed. `~/.local/bin` needs to be on your
-PATH.
+The line beginning `sha=` leaves `$sha` empty unless the fetch and the
+lookup both succeed. The `diff` line empties it again if `mktemp`, git or
+the pager fails. By default it doesn't check `cat` or `fold`, since the
+pipeline's status is the pager's (with `pipefail` set, theirs counts too).
+The last line installs nothing when `$sha` is empty. When `$sha` is set,
+it checks before asking: if `~/.local/bin/keydrop` is a directory or a link
+to one, it says so and installs nothing, since `install` would put the file inside it and
+succeed. Otherwise it asks `install <sha>? [y/N]` and installs only if the
+answer `read` returns is `y`, so quitting the pager on a diff you don't like
+and answering anything else installs nothing. After installing it compares
+`~/.local/bin/keydrop` with the commit's `keydrop` (`cmp`). If that
+comparison fails, for any reason, it empties `$sha` so the merge is skipped,
+and it undoes nothing: whatever `install` wrote stays where it is. For
+example, if you answered `y` after the path became a directory while the
+prompt was open, `install` copied a file into that directory and the copy
+stays there. Whenever it doesn't install, it empties `$sha`, so the `merge`
+below does nothing. Afterwards it tries to remove its temporary
+file, and that attempt never changes `$sha`, whether or not it works. It
+starts by emptying `$t`, so it only targets the path this run's `mktemp`
+returned, never one left in `$t` by an earlier run. The
+`diff`
+line is the review: the net change between the commit your checkout is on
+and `$sha`, as changed lines with some context, in every file that differs,
+including `keydrop`, `contrib/` and top-level files such as `.npmrc` or
+`package.json` that npm and Node read. It writes the diff to a temporary
+file first, so if git fails you get its error and no pager, rather than an
+empty pager that looks like "nothing changed". The flags print every file
+as text, so a `.gitattributes` in the commit can't reduce a file to "Binary
+files differ", and print a renamed file as a deletion and an addition, so
+its content shows. `cat -vt` prints control and non-ASCII bytes, tabs
+included, as visible `^[`, `^I` and `M-` sequences, so an escape code in a
+file can't hide a line from you in the terminal. `fold` breaks every line
+at your terminal's width (`tput cols`, or 80 if that fails), and `less -+S`
+turns off a `-S` in your `LESS` setting, so a line padded out past the edge
+of the screen wraps instead of hiding its end. The two cover different
+cases: `fold` still holds if you type `-S` while reading, and `-+S` holds
+when line numbers (`-N`) take some of the width. Typing `-S` with line
+numbers on, or narrowing the window while reading, can still hide the last
+columns of a line. The diff shows each file as
+git stores it, which is not always the bytes a checkout writes: a
+`.gitattributes` rule (such as `working-tree-encoding`, `eol`, `ident` or an
+lfs filter) changes them on checkout. keydrop tracks no `.gitattributes`, so
+if the diff adds one, don't install that commit (the filler refuses a
+checkout that tracks one anywhere). The diff compares two
+commits, so it shows only what changed between them: it says nothing about
+local edits or a commit HEAD moved to without this review. If you finished these
+steps last time, the checkout is on the commit you installed then. On a
+first install the diff shows at most what landed since you cloned, so read
+the whole tree instead, as additions: replace `HEAD` in the `diff` line with
+`4b825dc642cb6eb9a060e54bf8d69288fbee4904`, git's empty tree. The last line installs `$sha`, the commit you read, not whatever
+`origin/main` points at by then, and never the working tree, so a branch, an
+uncommitted edit or a push that lands while you're reading can't end up
+installed. `~/.local/bin` needs to be on your PATH.
+
+Then move the checkout to `$sha` and check it, so the next review starts
+from what's installed:
+
+    test -n "$sha" && git -C ~/src/keydrop merge --ff-only "$sha"
+    test "$(git -C ~/src/keydrop rev-parse HEAD)" = "$sha" && s=$(git -C ~/src/keydrop status --porcelain --untracked-files=all) && test -z "$s"
+
+The `merge` is a one-time step. It runs only when `$sha` is set, which
+after the install line means the install succeeded. It moves the checkout forward to `$sha`,
+fails if the checkout has diverged from `$sha`, and does nothing if the
+checkout already contains `$sha`. The `test` line is the check to repeat:
+it fails unless `$sha` is set and HEAD is exactly `$sha`, `git status` succeeds, and it prints
+nothing: no staged change, no tracked file that git sees as edited, and no
+untracked file outside git's excludes (`.gitignore`, `.git/info/exclude` and
+your global excludes file). `--untracked-files=all` overrides a
+`status.showUntrackedFiles=no` setting. git compares a file after its own
+checkout conversions, so it can call a file clean whose bytes on disk differ from the index; the filler
+checks its own bytes without conversions. Ignored files (`node_modules/`,
+`package.json`, `package-lock.json`, `__pycache__/`) don't show there,
+whoever wrote them, and the filler allows them too; a fetch or merge doesn't
+create them, so delete any you didn't make before installing Playwright. If you
+declined the install, `$sha` is empty, the `merge` does nothing and the
+`test` line fails: the checkout and the installed `keydrop` are as they
+were. If either line fails after an install, the installed `keydrop` is the
+one the `install` line wrote; move the checkout to `$sha` and clear the
+local changes before using the filler from it.
+
+That matters for `contrib/fill-login.mjs`, which runs from this checkout,
+not from an installed copy: use it only while the `test` line passes, and don't
+edit or switch branches in the checkout afterwards. The filler doesn't run
+these checks itself, since it can't know which commit you reviewed. Before
+it reads the credential, it refuses to start if its own file holds a byte
+other than printable ASCII and newline, if it isn't inside a git checkout,
+if its file on disk differs byte for byte from its blob in git's index, or if
+the checkout tracks any path with a non-ASCII character, a `.gitattributes`
+anywhere, a `node_modules` entry anywhere, or a `package.json`,
+`package-lock.json`, `npm-shrinkwrap.json` or `.npmrc` in `contrib/` or at
+the top, in any letter case. The review diff shows a change committed
+between the two commits it compares; the byte check catches a difference
+between the filler on disk and the index, if the filler reaches the check,
+which a changed filler with new code above the check doesn't. The content
+check has the same limit: both run in `main()`, after any top-level code in
+the file has already run. The non-ASCII rule
+is there because macOS's case-insensitive filesystem also folds some
+non-ASCII letters: it serves `package.jſon` (a long s) to a lookup for
+`package.json`. The path checks inspect tracked paths.
 
 ## Configure
 
@@ -94,8 +183,9 @@ full path.
                     [--schema <file>] [--template <service>]
     keydrop vault [--ttl 15m] [--http]
     keydrop get <name> [--field F]
-    keydrop put <name> --generate [--length N] [--username U] [--note "..."] [--replace]
-    keydrop put <name> --stdin [--username U] [--note "..."] [--replace]
+    keydrop run <name> [--field F]... -- <cmd> [args...]
+    keydrop put <name> --generate [--length N] [--username U [--url SITE]] [--note "..."] [--replace]
+    keydrop put <name> --stdin [--username U [--url SITE]] [--note "..."] [--replace]
     keydrop list [--long]
     keydrop status
     keydrop cancel <name>          (cancel vault ends a vault session)
@@ -114,15 +204,30 @@ Asking for a key:
     https://your-mac.your-tailnet.ts.net:61234/3vQx...
 
 `request` prints the link and returns; the page runs in the background. It
-stops after one good submit, after the TTL (15 minutes by default, an hour at
-most), after five bad requests, or on `keydrop cancel <name>`. `keydrop
-status` lists what's still pending. Once the name is gone from `status`,
-`keydrop get openai-api-key` prints the value, with no trailing newline when
-stdout isn't a terminal, so `KEY=$(keydrop get openai-api-key)` works.
+stops after one good submit, after a store that fails, after the TTL (15
+minutes by default, an hour at most), after five bad requests or 50 requests
+(requests for another host name aren't counted), when its serve route
+disappears, or on `keydrop cancel <name>`. `keydrop status` lists what's still
+pending, plus ended requests whose route teardown failed and is retried on
+every reap. A name gone from `status` means the request ended, for any of
+those reasons, not that a value was stored. The page says "Stored" only
+after a verified write, so before using a value just submitted, get the
+owner to confirm the page said "Stored". `keydrop list` can't tell you that:
+an entry stored earlier under the same name still shows there, and nothing
+in it says which submission it holds. A request that ends with no submit
+leaves an existing value as it was. A submit that fails partway (the write
+lands but its read-back, type check or metadata write fails) is not rolled
+back, so the old value may already be gone. `keydrop get openai-api-key`
+prints the value, adding a newline only when stdout is a terminal, so
+`KEY=$(keydrop get openai-api-key)` works for a value that doesn't end in a
+newline. `$(...)` drops trailing newlines, so read a value that needs them
+(some PEM files) another way, such as `run`.
 
 `keydrop vault` prints a session link to a page that lists names, notes and
 times and lets you add, replace and delete entries under the service prefix.
-It never shows a stored value.
+It never shows a stored value. A session ends at its TTL, on its Done
+button, on `keydrop cancel vault`, after five bad requests or 400 requests
+(counted as for `request`), or when its serve route disappears.
 
 ### Storing a value from this machine
 
@@ -130,25 +235,48 @@ It never shows a stored value.
 the value itself (say, the password for an account it is signing up for),
 `put` stores it directly, with no link and no page:
 
-    $ keydrop put example-site --generate --username agent@example.com
+    $ keydrop put example-site --generate --username agent@example.com --url https://example.com
     stored example-site (username agent@example.com)
     $ some-tool --print-token | keydrop put example-token --stdin
     stored example-token
 
-`--generate` makes a 24-character password (`--length` 12 to 128) of letters,
-digits and `-_.!@#%+=`, with at least one of each. `--stdin` reads the value
-from a pipe, or prompts without echo at a terminal. From a pipe, one trailing
-newline is dropped, as `echo` adds one, so a value that must end in a newline
-(some PEM files) loses it. Neither ever takes the
-value as an argument, and `put` never prints it: read it back with `get`.
-`--username` stores a credential exactly as the form would, so policy has to
-allow credentials. `put` refuses a name with a request pending, and a name
-that already exists unless given `--replace`. `--replace` only works on items
-`put` made: anything stored or changed through a page stays out of its reach,
-whatever the flags, as long as the agent can only run `keydrop put` and `get`
-(one that can edit keydrop's state folder or run `security` itself can get
-around it). Every `put` that stores, replaces or fails, or is refused
-because `put` didn't make the item, is written to `home-audit.log`.
+`--generate` makes a 24-character password (`--length` 12 to 128; 0 means
+the default) of letters, digits and `-_.!@#%+=`, with at least one of each.
+`--stdin` reads the value from a pipe, or prompts without echo at a
+terminal. From a pipe, one trailing newline is dropped, as `echo` adds one;
+a plain secret then also loses any leading and trailing whitespace, as the
+page's form does. A value that must end in a newline (some PEM files) loses
+it. Neither ever takes the value as an argument, and `put` never prints it
+(a credential's username is printed on success):
+read it back with `get`. `--username` stores a credential exactly as the
+form would, so policy has to allow credentials. `--url <site>` (only with
+`--username`) adds the credential's website, which `contrib/fill-login.mjs`
+needs; it isn't a secret, so it can go on the command line.
+
+`put` refuses a name with a request pending, and a name that already exists
+unless given `--replace`. `--replace` only works on items `put` made:
+anything stored or changed through a page stays out of its reach, whatever
+the flags. That holds only while the agent has no other way to change
+keydrop's state or write to the keychain: not by editing the state folder,
+not by running `security`, and not through any command it may start, or
+that command's arguments or configuration. An agent allowed to run `keydrop
+run` with any command has such a way, since `run` starts whatever it is
+given.
+
+`put` writes a line to the request log and to `home-audit.log` when it
+stores, replaces or fails to store, when checking whether the name exists
+errors or times out, and when the name exists but `put` didn't make it
+(checked before `--replace`, so this applies with or without it). If it
+can't find the login keychain, the size check fails first: it says the item
+is too long for the keychain, exits 2 and writes no log line. Its other
+refusals are only the error message: bad arguments (except a `--note` over
+200 characters, which exits 1), policy, an item too big
+for the keychain, piped input over 8192 bytes, a pending request, and a name
+`put` made that exists without `--replace` exit 2. A value the form would
+reject (an empty value or username, a username or website over its field's
+limit, an invalid `--url` website) exits 1. If writing the note fails after
+a verified store, `put` exits with a Python traceback and writes no log
+line.
 
 ### Credentials and other typed items
 
@@ -159,12 +287,14 @@ in `policy.json` in the state dir:
      "credential_fields_enabled": ["url", "notes"]}
 
 `keydrop request staging-admin --type credential --fields url` then shows
-username, password and website inputs, and `keydrop get staging-admin --field
-password` reads one field back. `get` on a typed item without `--field`
-refuses, so a careless `get` can't print a username next to its password.
-`credential_fields_enabled` limits which optional fields (`totp`, `url`,
-`notes`) a request may ask for; leave it out to allow all three. A refused
-request exits 2 and opens nothing.
+username, password and website inputs, and `keydrop get staging-admin
+--field password` reads one field back. `get` on a typed item without
+`--field` refuses, so a careless `get` can't print a username next to its
+password. `credential_fields_enabled` limits which optional fields (`totp`,
+`url`, `notes`) a request may ask for; leave it out to allow all three. A
+request that policy refuses, or whose type, fields or schema are invalid,
+exits 2 and opens nothing; a bad TTL, a name already pending or a missing
+owner login in the config exits 1.
 
 `--type` (or `--template`) also takes a built-in template (`api-key`,
 `username-password`, `aws`, `google-oauth`, `stripe` and others), and `--fields '<JSON list>'` or
@@ -190,8 +320,9 @@ also takes a text file in its place: paste or pick, not both. A field in a
 `--fields` or `--schema` list is typed, unless it sets `"input": "file"`:
 then it is a file picker and nothing else, because a multi-line key pasted
 into a one-line input loses its line breaks in the browser and would be
-stored damaged. A file is stored byte for byte, and the page shows the limit
-next to the picker:
+stored damaged. A file is stored byte for byte, and the page shows the
+field's limit next to the picker; a file at that limit can still be refused
+once the item's encoding and other fields are added:
 
     keydrop request push-key --fields '[
       {"name": "private_key", "label": "Private key", "kind": "secret",
@@ -200,6 +331,247 @@ next to the picker:
       {"name": "team_id", "label": "Team ID", "kind": "text", "required": true}]'
 
 The file's name is never kept, and only UTF-8 text is accepted.
+
+### Handing a value to a command without printing it
+
+`get` prints the value, so whatever called it has the value in its output. An
+agent that only needs to pass a value on can use `run` instead:
+
+    keydrop run <name> [--field F]... -- <cmd> [args...]
+    keydrop run openai-api-key -- some-command-that-reads-stdin
+
+keydrop starts `<cmd>` without a shell, writes the value to its stdin and
+closes it. A plain secret goes as its raw bytes, with no newline added; the
+only `--field` it accepts is `value`. A typed item (a credential, a template
+or a custom-field item) needs at least one `--field` and goes as one JSON
+object holding only those fields, such as `{"username": "...", "password":
+"..."}`. The value is never in the command's arguments or environment, and
+keydrop never prints it. The command's own stdout and stderr pass through
+unchanged, so only run commands you trust with the value, whose output is
+safe to show wherever keydrop's output goes. Don't redirect a command's
+output to a file to hide the value: that file then holds it.
+
+Everything is resolved before the command starts, and these fail without
+starting it:
+
+- a missing item: exit 1;
+- a keychain that can't be read (`Couldn't find the login keychain.` and
+  similar): exit 1. Once the login keychain is found, a `security` call that
+  hangs past its 30-second limit ends keydrop with a Python traceback, also
+  exit 1;
+- a typed item without `--field`, or bad arguments: exit 2, one `keydrop: `
+  line (`keydrop run --help`, or `-h`, as an argument of its own before the
+  `--` prints the usage; after `--field` it is a field name);
+- a plain secret given a `--field` other than `value`: `Unknown field.`,
+  exit 1;
+- a field the typed item doesn't have: exit 1, naming the fields it does
+  have. An optional field left blank on the page, such as a Website, isn't
+  stored, so it is missing here.
+
+A command that can't be found exits 127, and one that can't be started for
+another reason exits 126. Once the command starts, `run` exits with its
+status, or 128 plus the signal number if a signal ended it. The command's
+codes overlap keydrop's. keydrop's own failures, apart from that traceback,
+are one stderr line starting `keydrop: `. The command can print the same
+prefix, so the prefix doesn't prove the line is keydrop's.
+
+`keydrop run` starts whatever command it is given, so an agent allowed to
+run it with any command can run anything as you, including `security` or a
+script that prints the value. That breaks the condition `put --replace`
+relies on (see "Storing a value from this machine").
+
+### Filling a login form with fill-login.mjs
+
+`contrib/fill-login.mjs` is an example command for `run`. It fills a site's
+login form in a browser profile and submits it, so a person or a later
+check can confirm the profile is signed in:
+
+    keydrop run example-site --field username --field password --field url -- \
+      node ~/src/keydrop/contrib/fill-login.mjs --profile ~/.local/state/browser-profiles/example-site \
+        --url https://example.com/login
+
+**The credential.** The example passes a username and a password, for a
+conventional form with both, plus the website stored in the `url` field,
+passed on with `--field url`; without the website the filler refuses. The
+filler needs `url` and at least one of the other two; `run` stops before
+starting it if a `--field` you name isn't stored, so for an item with only
+one of them, name only that one and `url`. Given only a username,
+it fills the first visible input matching its username selectors and submits. Given only a
+password, it fills the first visible password input and submits. Given both
+when the page has a password input but no input its username selectors
+recognise, it fills the password alone. Field detection is a fixed list of
+selectors (autocomplete, type, name and id); pass `--user-selector` or
+`--pass-selector` when a form doesn't match it. Storing the credential
+needs policy to allow credentials, and the `url` field if
+`credential_fields_enabled` is set (see "Credentials and other typed
+items"); `run` and the filler read an item already stored whatever the
+policy says now. For an existing account, ask the owner
+for it on a page with `keydrop request example-site --type credential
+--fields url`, and tell them to fill in Website, which the page shows as
+optional; or have them run `keydrop put example-site --stdin --username
+<user> --url https://example.com` in their own terminal, which prompts for the
+password without echo. `put --generate` makes a new password that no site
+knows yet, so use it for an account you are about to create and set it there
+yourself; the `example-site` item from "Storing a value from this machine"
+was made that way, with `--url`, so it already has every field the filler
+needs. `put` refuses a name that already exists: to give an existing
+`put`-made credential a website, store it again with `--replace`, and for
+an item a person stored, have them change it on the vault page.
+
+**The site.** An origin is a scheme, host and port. `--url` has to be https
+and on the same origin as the credential's stored website, and the page has
+to still be on that origin after loading and again right before each field
+is filled. If the login form lives on a separate sign-in origin, store that
+origin as the credential's website and pass a `--url` on it; changing only
+`--url` doesn't work. `--allow-http-localhost` also accepts plain http to
+`localhost`, `127.0.0.1` or `[::1]`, for testing against a local page.
+
+**What it does.** It opens `--url` in a Chromium window using the persistent
+profile in `--profile` and looks for the inputs. The password input is the
+first visible match for `--pass-selector` (default `input[type="password"]`),
+waited for up to ten seconds. The username input is the first visible match
+for `--user-selector`, or for the first selector in its fixed list that has
+a visible match; it waits up to ten seconds for one only when it found no
+password input, and otherwise looks once. When the credential has a
+password and the page has a username input but no password input, it fills
+the username, submits, and waits up to ten seconds for the password input of
+a two-step form. A credential with only a username gets it filled and
+submitted once. To submit, it clicks
+the first submit button in the field's form if that is visible, and
+otherwise presses Enter in the field. The password only goes into an `input
+type=password`, whatever `--pass-selector` matches, and both fields have to
+be in the site's own page, not a frame inside it; selectors can't contain
+`>>` or `internal:`, which is how Playwright reaches into frames. The window
+is headed by default so a person can finish a second factor (`--headless`
+turns that off). After submitting it waits two seconds, then up to
+`--timeout` seconds (300 by default) for the page to look done with the
+login (see `signed in` below); finding the form and loading pages take extra
+time before that.
+
+The filler reads the credential only from stdin, never from its arguments or
+environment, and never prints it or its length. The page it fills receives
+the username and password, as any login form does, and the profile directory
+keeps whatever the site stores there, such as session cookies. Before it
+loads Playwright it removes `DEBUG`, `DEBUG_FILE`, `PWDEBUG` and
+`PWDEBUGIMPL` from its environment, which the browser inherits, because
+Playwright's `DEBUG=pw:api` log prints each value it types.
+
+**What it reports.** Operational outcomes are status lines on stdout. The
+filler writes nothing to stderr for them, but Node and Playwright share its
+output streams and can write warnings there:
+
+- exit 0: `filled`, then `signed in`. This means two checks passed: the
+  page's URL differs from the URL it had once `--url` finished loading
+  (before any step of a two-step form), and neither the first
+  `input[type="password"]` nor the first `autocomplete=one-time-code` input
+  on the page is visible. It is a heuristic, and it doesn't check the
+  origin. A redirect to an error page, on any site, passes it when that page
+  shows no password or code input, and a site that signs you in without
+  changing the URL times out instead. Check the session in the profile before relying on it,
+  and expect it to carry over only if the site keeps it in the profile.
+- exit 1: `filled` then `timed out waiting for the sign-in to finish` or
+  `browser closed`, or a single line when it didn't finish filling: `no
+  login form found`, `no password field found`, `page moved to another
+  site; not filling` and similar. Once the browser is up, SIGINT, SIGTERM
+  or SIGHUP prints `stopped` and exits 1, so `stopped` can be the only line,
+  or follow any of the others; before that, or for another signal that
+  kills the filler, `run` reports exit 128 plus the signal's number. A
+  single line doesn't mean nothing was typed: on a two-step form
+  the username may already be filled and submitted when `no password field
+  found` is printed. `browser closed` is also what it prints for any other
+  error after `filled`, such as the page going away during the two-second
+  wait; it doesn't check that the window closed. An error before `filled`
+  prints `couldn't fill the form`, whatever was typed by then.
+
+Usage and setup failures go to stderr as a line starting `fill-login: `,
+with nothing on stdout. An unexpected or missing argument adds the usage, a
+missing Playwright points to the "Playwright" paragraph below, and a browser
+that won't start adds the first line of Playwright's error; each of the
+others is one fixed line.
+Exit 2 is bad arguments or input: an unexpected or missing argument, a
+`--timeout` that isn't a positive number, a selector with `>>` or
+`internal:`, a `--url` that isn't https (or local http with
+`--allow-http-localhost`), stdin that can't be read or isn't a JSON
+object with the fields above, or a `--url` that isn't the
+credential's site. Exit 3 is setup: the filler can't read its own file,
+holds a byte other than printable ASCII and newline, or isn't inside a git
+checkout, git can't list
+the checkout's tracked files, the filler differs from its index blob or isn't in the index, the
+checkout tracks a non-ASCII path, a `.gitattributes`, a `node_modules`
+entry or npm files (see "Reviewing and starting it"), Playwright is missing or fails to load, the `--profile` directory
+can't be created, or the browser won't start. `--help` prints the usage on
+stdout and exits 0. `run` passes the filler's status back as its own, so 1
+and 2 also overlap keydrop's: read stdout for the filler's status lines, and
+stderr for a `keydrop: ` or `fill-login: ` line.
+
+**Reviewing and starting it.** The filler is code that receives the
+credential, and it runs from the checkout, so review it with `keydrop` and
+use it only while the checkout passes the `test` line in Install (at `$sha`,
+nothing in `git status`). Don't edit or switch branches in that checkout
+afterwards. Before reading stdin, the filler exits 3 if its own file holds a
+byte other than printable ASCII and newline, or if no git checkout is above
+it (after Node resolves a symlink to it), so a copy or a symlink to one
+outside a checkout won't run. In the nearest checkout above it, it exits 3
+if git can't list it; if the filler's own file
+differs from its blob in the index (`git hash-object --no-filters` against
+`git rev-parse :contrib/fill-login.mjs`) or isn't in the index; or if the
+checkout tracks any path with a non-ASCII character, a `.gitattributes`
+anywhere, a `node_modules` entry anywhere, or a `package.json`,
+`package-lock.json`, `npm-shrinkwrap.json` or `.npmrc` in `contrib/` or at
+the top, in any letter case. A `.gitattributes` rule or `core.autocrlf` can
+make the checked-out filler differ from the blob the review diff showed;
+the byte check refuses that for the filler, and the `.gitattributes`
+refusal stops a tracked rule from doing it to other files (rules in
+`.git/info/attributes` or your git config aren't checked). An unstaged edit
+to the filler counts as a difference. Node could load a tracked `node_modules` or `package.json` as
+`playwright`, and npm reads the other files when you install it. Files you
+made yourself with `npm install` are untracked and allowed. None of these
+checks compares the checkout with the commit you reviewed.
+
+Always start it by its absolute path in your keydrop checkout
+(`~/src/keydrop/contrib/fill-login.mjs` in these examples). `keydrop run`
+starts the command from the current directory, so a relative
+`contrib/fill-login.mjs` would run whatever file of that name the directory
+you're standing in has, and hand it the credential. If the checkout isn't at
+the path you were told, ask the person who cloned it where it is. Never work
+it out from the current directory.
+
+**Playwright.** The filler needs Node and Playwright, which isn't bundled.
+Install it in the keydrop checkout after the Install checks pass, so any
+tracked npm file there, such as `.npmrc`, is in the commit you reviewed: npm
+reads it before the filler has run any check of its own. `.gitignore` covers
+the `node_modules/`, `package.json` and `package-lock.json` it leaves:
+
+    cd ~/src/keydrop && npm install --prefix . playwright@1.64.1 && ./node_modules/.bin/playwright install chromium
+
+The version is exact so the install can't pick up a newer release than the
+one you chose, and `playwright` pins its `playwright-core` the same way;
+change it deliberately to upgrade. `--prefix .` keeps npm from installing into a parent directory that already
+has a `node_modules` or `package.json`. npm also reads your own `~/.npmrc`.
+The checkout is the recommended place because the filler finds Playwright
+there without `NODE_PATH`.
+
+The lookup is anchored to the filler's own file and Node's install, not to
+the directory you start it from. The filler asks Node to resolve
+`playwright`, then `playwright-core`, from three starting points in turn:
+its own file, then `<prefix>/lib/node_modules` (where `npm install -g
+playwright` puts it), then `node_modules` beside the `node` binary (Windows
+global installs). `<prefix>` is the directory holding the running `node`
+binary's `bin` directory. Each resolution is Node's own: the nearest
+`package.json` above the starting point, if it names itself that package
+and has `exports` (package self-reference); then `node_modules` in that
+directory and every directory above it (from the filler, that is
+`contrib/`, the checkout and its parents, so a directory above the
+checkout, such as your home folder, can supply one); then node's global
+folders: every entry in `NODE_PATH`, `~/.node_modules`, `~/.node_libraries`
+and `<prefix>/lib/node`. The first package found that has `chromium` is
+used. One without it is skipped, and one that fails to load stops the
+search with exit 3. The current directory is searched only when it is one
+of those directories, or through a relative `NODE_PATH` entry (such as
+`.`), which resolves against it. Leave
+`NODE_PATH` unset, or set it to an absolute directory you trust: the filler
+holds the password, and only code you installed for it should run in that
+process.
 
 ### The home page under launchd
 
@@ -221,16 +593,19 @@ python3, because launchd doesn't read your shell's PATH.
 ### Stopping and unlocking
 
 `keydrop home --stop` (or the Stop button on the page) takes the route down
-and leaves a flag that keeps the page down. It only reports success once
-`serve status` shows no route on the home port still pointing at the page.
+and leaves a flag that keeps the page down. `--stop` reports success only
+once `serve status` shows no route on the home port, and leaves someone
+else's route there alone, reporting failure. The Stop button answers before
+teardown runs, and a teardown that fails is kept for the next reap to retry.
 The flag lives in the state dir, and the launchd job reads only the config
 file, so run `--stop`, `--new-link` and `--unlock` without `KEYDROP_*`
 variables set: `--new-link` and `--unlock` refuse while any is set (add
 `--force` if you mean it), and `--stop` warns. A broken `owner_login` or
-`account` setting doesn't block `--stop`; a broken `state_dir` or `home_port`
-does, since it would aim the stop at the wrong page. Five bad requests in 24 hours lock
-it the same way, and a restart doesn't clear the lock. Both exit 0, so launchd
-leaves the job stopped. To bring it back:
+`account` setting doesn't block `--stop`; a broken `state_dir` or
+`home_port` does, since it would aim the stop at the wrong page. Five bad
+requests in 24 hours lock it the same way, and a restart doesn't clear the
+lock. In both cases the serving process exits 0, so launchd leaves the job
+stopped. To bring it back:
 
     keydrop home --unlock
     launchctl kickstart gui/$(id -u)/local.keydrop.home
@@ -257,19 +632,24 @@ What it defends against:
   `Tailscale-User-Login`, which `tailscale serve` sets and peers can't forge.
   Lookalike spellings of that header are refused.
 - **Guessing the link.** The token is 256 bits, compared in constant time.
-  On a one-shot request or vault link, 5 bad requests (a wrong token, or no
-  owner login) end the link early. On the home page only a wrong token sent
-  with the owner's login and same-origin or direct-navigation Fetch Metadata
-  counts; 5 of those in 24 hours lock it until `keydrop home --unlock`.
-  Anything else gets a bare 404 and isn't counted.
+  On a one-shot request or vault link, 5 bad requests (a wrong token, no
+  owner login, a malformed or oversized form, or a bad form token) end the
+  link early. On the home page those failures count only when the request
+  carries the owner's login and exactly one `Sec-Fetch-Site` header,
+  `same-origin` or `none`; 5 of those in 24 hours lock it until `keydrop
+  home --unlock`. Failures that don't count still get their answer: a bare
+  404 for a wrong token, no owner login or a cross-site request, 400 or 413
+  for a malformed or oversized form, 403 for a bad form token, and 429 past
+  the per-minute limit.
 - **Browsers on the Mac.** An exact Host allowlist stops DNS rebinding. Form
   tokens, on every page including the one-shot request, and Fetch Metadata
-  and exact Origin checks stop cross-site posts, so a site that learns a link
-  can't submit its own value through the owner's browser. A cross-site
+  and exact Origin checks stop cross-site posts, so a site that learns a
+  link can't submit its own value through the owner's browser. A cross-site
   request can't run up strikes on the home page.
-- **Slow clients.** Every request has a deadline for its whole duration and
-  the link's own end, so a client trickling bytes can't hold a page open or
-  land a write after the link expired.
+- **Slow clients.** Reading a request has a deadline, the earlier of a fixed
+  limit and the link's own end, so a client trickling bytes can't hold a
+  page open, and a write isn't started once the link has expired. A store
+  already running when the link ends can finish.
 - **A loopback port left open to the tailnet.** Under userspace networking,
   tailscaled forwards tailnet traffic to `127.0.0.1:<same port>` when serve
   doesn't claim it. keydrop uses the same port on both sides, listens only
@@ -279,8 +659,9 @@ What it defends against:
   processes. keydrop keeps a ledger of every serve route it creates
   (`routes.json` in the state dir) and only ever sweeps ledger entries no
   live record owns, and only while the route still points where keydrop
-  pointed it. A route keydrop didn't create is never removed, whatever it
-  looks like.
+  pointed it. Outside the sweep, a page's own teardown and `keydrop home
+  --stop` remove a route on their own port if it has the shape keydrop gives
+  its routes, without checking the ledger.
 - **Funnel.** If Funnel gets turned on for a page's port, the page treats its
   route as gone: it answers a bare 404 and exits.
 - **Reading values through the page.** The vault and home pages are
@@ -292,8 +673,10 @@ What it doesn't defend against:
   `security`. keydrop protects the way into the keychain, not the keychain.
 - **Local processes connecting to 127.0.0.1**, which can send any header.
   They still need the token.
-- **A compromised device signed in as the owner**, or anyone holding the
-  link. Treat the link like a short-lived password.
+- **A compromised device signed in as the owner.** The link alone isn't
+  enough: a request also needs the owner's tailnet login, or has to come
+  from a local process on the Mac (above). Still treat the link like a
+  short-lived password.
 - **A compromised tailscaled or tailnet admin.**
 - **Untested setups.** The port analysis was worked out against tailscaled
   with userspace networking. A kernel-TUN tailscaled, such as the macOS app,
@@ -304,16 +687,45 @@ don't put secrets in them.
 
 ## Tests
 
+The four core suites, for any change to `keydrop`:
+
     tests/keydrop-test
     tests/keydrop-home-test
     tests/keydrop-management-test
     tests/keydrop-review-test
 
+and the filler's suite, for any change to `contrib/fill-login.mjs` or to a
+doc that shows its command:
+
+    tests/fill-login-test
+
 No suite touches a real keychain or a real tailnet. `security` is a fake
 (`tests/fakes.py`) that keeps items in a JSON file, and `tailscale` is a stub
-that keeps the serve config in another JSON file. Pages run on 127.0.0.1, and
-the suites send the headers serve would set. They do bind loopback ports and
-spawn background processes, and they need `plutil` and `git`.
+that keeps the serve config in another JSON file. `keydrop-test` and
+`keydrop-home-test` run pages on 127.0.0.1 ports, send the headers serve
+would set, and spawn background processes. `keydrop-review-test` binds no
+port: it sends each request over a socket pair straight into the page's
+handler. `keydrop-management-test` uses no sockets. `keydrop-home-test` also
+needs `plutil`, `git` and `/usr/sbin/lsof`. Its install case runs the
+README's install block with `less` writing into a pipe, so it checks the
+diff the block prints and its install prompt, not paging in a terminal.
+
+`tests/fill-login-test` always scans the command examples in `README.md`,
+`SPEC.md`, `CONTRIBUTING.md`, the skill and the filler's own header for a
+filler path that isn't absolute (a scan of example lines, not a shell
+parser). Without Node it skips everything else. With Node it checks the
+filler's argument and input refusals; its refusal of its own file when it
+holds a control or non-ASCII byte or sits outside a git checkout (a copy, or
+a tracked symlink to one); its refusal of checkouts that track non-ASCII
+paths, a `.gitattributes`, `node_modules` or npm files (in several letter
+cases), or whose `.gitattributes` rules rewrite the filler on disk; and that a
+`node_modules/playwright` in the directory it's started from isn't loaded
+when that directory isn't on the lookup path. Its browser cases (refusals on
+a local page, and a successful fill and submit) run whenever a Playwright
+package resolves the way the filler looks it up. That probe only resolves
+the package; it doesn't launch a browser, so with Playwright but no
+Chromium those cases fail. A run with the browser cases skipped covers a doc
+change; a change to the filler's code needs them run.
 
 The fakes copy today's output formats, so after a macOS or Tailscale upgrade,
 do one request by hand.
