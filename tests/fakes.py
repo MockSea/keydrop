@@ -30,7 +30,7 @@ import os
 FAKE_SECURITY_SRC = r'''#!/usr/bin/env python3
 import fcntl, json, os, shlex, sys, time
 DB = %r
-LOGIN = "/fake/login.keychain-db"
+LOGIN = os.path.join(os.path.dirname(DB), "login.keychain-db")
 LINE_MAX = 4096
 NOT_FOUND = "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain."
 
@@ -246,10 +246,11 @@ if __name__ == "__main__":
 '''
 
 
-def set_keychains(base, login="/fake/login.keychain-db", default=None, search=None):
+def set_keychains(base, login=None, default=None, search=None):
     """Point the fake's login and default keychains and its search list
     somewhere else, as a Mac whose default keychain isn't login would be."""
     import json
+    login = login or os.path.join(base, "login.keychain-db")
     with open(os.path.join(base, "fake-keychain.json.keychains"), "w") as f:
         json.dump({"login": login, "default": default or login, "search": search or [login]}, f)
 

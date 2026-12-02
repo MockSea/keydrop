@@ -761,7 +761,10 @@ def _vault_local(watch):
           "vault: delete asks to confirm and deletes nothing yet")
     code, _ = vpost(url, {"action": "delete-confirm", "name": name})
     check(code == 403 and KD.keychain_get(name) == value2, "vault: confirm without form token refused")
-    code, page = vpost(url, {"csrf": csrf, "action": "delete-confirm", "name": name})
+    offer = re.search(r'name="offer" value="([^"]+)"', page).group(1)
+    code, _ = vpost(url, {"csrf": csrf, "action": "delete-confirm", "name": name})
+    check(code == 409 and KD.keychain_get(name) == value2, "vault: confirm without the confirm screen's token refused")
+    code, page = vpost(url, {"csrf": csrf, "action": "delete-confirm", "name": name, "offer": offer})
     check(code == 200 and f"Deleted {name}." in page and not KD.keychain_exists(name),
           "vault: confirmed delete removes the item")
     check(name not in KD.read_notes(), "vault: delete drops the note")

@@ -216,7 +216,8 @@ after a verified write, so before using a value just submitted, get the
 owner to confirm the page said "Stored". `keydrop list` can't tell you that:
 an entry stored earlier under the same name still shows there, and nothing
 in it says which submission it holds. A request that ends with no submit
-leaves an existing value as it was. A submit that fails partway (the write
+leaves an existing value as it was. `request` warns on stderr when the name
+already exists, since a value stored through the link replaces it. A submit that fails partway (the write
 lands but its read-back, type check or metadata write fails) is not rolled
 back, so the old value may already be gone. `keydrop get openai-api-key`
 prints the value, adding a newline only when stdout is a terminal, so
@@ -240,11 +241,15 @@ the value itself (say, the password for an account it is signing up for),
     stored example-site (username agent@example.com)
     $ some-tool --print-token | keydrop put example-token --stdin
     stored example-token
+    $ some-tool --print-token | keydrop put example-token --stdin --replace
+    replaced example-token
 
 `--generate` makes a 24-character password (`--length` 12 to 128; 0 means
 the default) of letters, digits and `-_.!@#%+=`, with at least one of each.
 `--stdin` reads the value from a pipe, or prompts without echo at a
-terminal. From a pipe, one trailing newline is dropped, as `echo` adds one;
+terminal. At a terminal, keys typed before the prompt appears are thrown
+away with a warning (they were echoed, so clear them from the screen), and
+Ctrl-C cancels: `Cancelled.`, exit 130. From a pipe, one trailing newline is dropped, as `echo` adds one;
 a plain secret then also loses any leading and trailing whitespace, as the
 page's form does. A value that must end in a newline (some PEM files) loses
 it. Neither ever takes the value as an argument, and `put` never prints it
@@ -255,7 +260,11 @@ form would, so policy has to allow credentials. `--url <site>` (only with
 needs; it isn't a secret, so it can go on the command line.
 
 `put` refuses a name with a request pending, and a name that already exists
-unless given `--replace`. `--replace` only works on items `put` made:
+unless given `--replace`. A replace prints `replaced <name>` and says when
+it changes the item's type (a secret replaced with `--username`, or a
+credential replaced without it); at a terminal the prompt names the item.
+It keeps the rotate-by date, the note unless `--note` is given, and a
+credential's website unless `--url` is given. `--replace` only works on items `put` made:
 anything stored or changed through a page stays out of its reach, whatever
 the flags. That holds only while the agent has no other way to change
 keydrop's state or write to the keychain: not by editing the state folder,

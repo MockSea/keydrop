@@ -1,0 +1,12 @@
+(version 1)
+; key-16-repro.py passes REAL_HOME: the real keychains stay unreadable while keydrop runs
+(allow default)
+(deny process-exec (literal "/usr/bin/security"))
+(deny process-exec (literal "/opt/homebrew/bin/tailscale"))
+(deny process-exec (literal "/usr/local/bin/tailscale"))
+(deny process-exec (literal "/Applications/Tailscale.app/Contents/MacOS/Tailscale"))
+(deny file-read* (subpath (param "REAL_HOME")))
+(deny file-write* (subpath (param "REAL_HOME")))
+(allow file-read* (subpath (param "TREE")))
+(deny network*)
+(allow file-read* (literal (param "TOOL")))

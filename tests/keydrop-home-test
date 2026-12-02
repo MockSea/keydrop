@@ -315,6 +315,18 @@ def csrf_of(page):
     return m.group(1) if m else ""
 
 
+def offer_of(page):
+    """The delete screen's one-use confirm token."""
+    m = re.search(r'name="offer" value="([^"]+)"', page)
+    return m.group(1) if m else ""
+
+
+def confirm_delete(url, n):
+    """Delete n the way the page does: the confirm screen, then its form."""
+    code, html = post(url, {"csrf": csrf_of(get(url)[1]), "action": "delete", "name": n})
+    return post(url, {"csrf": csrf_of(html), "action": "delete-confirm", "name": n, "offer": offer_of(html)})
+
+
 def strikes():
     return len(KD.recent(KD.read_home().get("bad"), KD.HOME_BAD_WINDOW))
 
@@ -583,7 +595,10 @@ def test_writes(page, token):
     check(outside_exists(outside) and KD.keychain_get(n) == v2, "the non-keydrop item and the real entry survive")
     code, html = post(url, {"csrf": csrf, "action": "delete", "name": n})
     check(code == 200 and f"Delete {n}?" in html and KD.keychain_exists(n), "delete asks first")
-    code, html = post(url, {"csrf": csrf_of(html), "action": "delete-confirm", "name": n})
+    confirm = {"csrf": csrf_of(html), "action": "delete-confirm", "name": n}
+    code, _ = post(url, confirm)
+    check(code == 409 and KD.keychain_exists(n), "a confirm without the confirm screen's token deletes nothing")
+    code, html = post(url, dict(confirm, offer=offer_of(html)))
     check(code == 200 and f"Deleted {n}." in html and not KD.keychain_exists(n), "confirmed delete removes it")
 
     audit = log_lines(KD.AUDIT_FILE)
@@ -615,7 +630,7 @@ def test_typed_home(page, token):
         check(any(n + "\trotate stored" in line for line in log_lines(KD.AUDIT_FILE)), "home audits typed rotation")
         code, body = post(url, {"csrf": csrf, "action": "delete", "name": n})
         check(code == 200 and KD.keychain_exists(n), "home typed delete requires confirmation")
-        code, body = post(url, {"csrf": csrf, "action": "delete-confirm", "name": n})
+        code, body = post(url, {"csrf": csrf_of(body), "action": "delete-confirm", "name": n, "offer": offer_of(body)})
         check(code == 200 and not KD.keychain_exists(n) and n not in KD.read_items(), "home deletes typed metadata with item")
     finally:
         os.unlink(KD.POLICY_FILE)
@@ -662,7 +677,7 @@ def test_upload_home(page, token):
     check(code == 200 and KD.keychain_get(n) == v3, "home replace by file")
     check(not any(fname in l for l in log_lines(KD.AUDIT_FILE)) and not state_contains(fname),
           "the uploaded file's name is never kept")
-    code, _ = post(url, {"csrf": csrf, "action": "delete-confirm", "name": n})
+    code, _ = confirm_delete(url, n)
     check(code == 200 and not KD.keychain_exists(n), "uploaded item deletes")
 
 
@@ -686,7 +701,7 @@ def test_rate_limit(page, token):
     n2 = name("rate")
     code, html = post(url, {"csrf": csrf_of(get(url)[1]), "action": "add", "name": n2, "value": value()})
     check(code == 429 and not KD.keychain_exists(n2), "the next write: 429, nothing stored")
-    code, _ = post(url, {"csrf": csrf_of(get(url)[1]), "action": "delete-confirm", "name": n})
+    code, _ = confirm_delete(url, n)
     check(code == 429 and KD.keychain_exists(n), "deletes are rate limited too")
     code, _ = post(url, {"csrf": csrf_of(get(url)[1]), "action": "add", "name": name("rate"), "value": ""})
     check(code == 400 and len(KD.read_home().get("writes")) == KD.WRITE_LIMIT,

@@ -320,7 +320,10 @@ account, ask the user for the credential with `request` instead.
 
 `put` is only for values you own. It can replace an item only if `put` made
 it and you pass `--replace`; anything the user stored or changed through a
-page is out of its reach. If a site rejects the generated password, try a
+page is out of its reach. A replace prints `replaced <name>`, keeps the
+website unless you pass `--url`, and says if the type changed. `request` for
+a name that exists warns that the link's value will replace it: say so to
+the user. If a site rejects the generated password, try a
 different `--length`, and ask the user before falling back to `request`.
 
 If the user pastes a secret into the chat anyway, don't repeat it. Tell them
