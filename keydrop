@@ -608,6 +608,9 @@ def read_items():
             result[name] = {"schema": schema, "rotate_by": date}
             if item.get("origin") == PUT_ORIGIN:
                 result[name]["origin"] = PUT_ORIGIN
+                revision = item.get("put_revision")
+                if isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{32}", revision):
+                    result[name]["put_revision"] = revision
         return result
     except (OSError, ValueError, KeydropError, TypeError):
         return {}
@@ -616,18 +619,17 @@ def read_items():
 PUT_ORIGIN = "put"
 
 
-def write_item_meta(name, schema, rotate_by, origin=None):
-    """Every value write rewrites the entry. Only put passes an origin, so any
-    other write (the page, the vault) leaves the item with none: a human has
-    touched it and put may no longer replace it (SPEC 6.1)."""
+def write_item_meta(name, schema, rotate_by, put_revision=None):
+    """Only put records provenance, for the revision its store verified."""
     with meta_lock():
         data = read_items()
         if schema is None and rotate_by is None:
             data.pop(name, None)
         else:
             data[name] = {"schema": schema, "rotate_by": rotate_by or ""}
-            if origin == PUT_ORIGIN:
+            if put_revision is not None:
                 data[name]["origin"] = PUT_ORIGIN
+                data[name]["put_revision"] = put_revision
         _write_items(data)
 
 
@@ -641,7 +643,8 @@ def clear_put_origin(name, deadline=None):
             raise Expired()
         data = read_items()
         if data.get(name, {}).get("origin") == PUT_ORIGIN:
-            data[name] = {k: v for k, v in data[name].items() if k != "origin"}
+            data[name].pop("origin")
+            data[name].pop("put_revision", None)
             _write_items(data)
 
 
@@ -1004,6 +1007,7 @@ def keychain_store(name, value, typed=False):
     entry = keychain_entries().get(name, {})
     if entry.get("type") != ("credential" if typed else "secret") or entry.get("revision") != revision:
         raise KeydropError("the type marker didn't read back as stored")
+    return revision
 
 
 def keychain_get(name):
@@ -1110,7 +1114,7 @@ class KeychainVault:
         return keychain_fits(name, value, typed)
 
     def store(self, name, value, typed=False):
-        keychain_store(name, value, typed)
+        return keychain_store(name, value, typed)
 
     def get(self, name):
         return keychain_get(name)
@@ -2868,10 +2872,10 @@ def put(name, value, username=None, note="", replace=False, url=None):
                         outcome["kept_url"] = True
             value = None
             try:
-                STORE.store(name, item, typed=bool(schema))
+                revision = STORE.store(name, item, typed=bool(schema))
                 # A replace keeps the rotate-by date, as the page does.
                 write_item_meta(name, schema, previous.get("rotate_by", "") if exists else "",
-                                origin=PUT_ORIGIN)
+                                put_revision=revision)
             except (KeydropError, OSError, subprocess.TimeoutExpired):
                 put_audit(name, "put failed")
                 raise
@@ -2919,12 +2923,16 @@ def put_check(name, replace):
            and (not isinstance(r.get("pid"), int) or alive(r["pid"])) for r in read_pending()):
         raise RefusedError(f"a request for {name} is pending (keydrop cancel {name} first)")
     exists = STORE.exists(name)
-    if exists and read_items().get(name, {}).get("origin") != PUT_ORIGIN:
-        # Stored through the page, or before origins were recorded: a human's
-        # value. No flag reaches it from here.
-        put_audit(name, "put refused")
-        raise RefusedError(f"{name} was not stored by put, so put can't replace it "
-                           "(change it from the page)")
+    current = STORE.list().get(name)
+    # Keep the direct lookup as a backstop if the listing omits an item.
+    exists = exists or current is not None
+    if exists:
+        revision = (current or {}).get("revision")
+        provenance = read_items().get(name, {}).get("put_revision")
+        if not revision or provenance != revision:
+            put_audit(name, "put refused")
+            raise RefusedError(f"{name} was not stored by put at its current revision, "
+                               "so put can't replace it (change it from the page)")
     if exists and not replace:
         raise RefusedError(f"{name} already exists (--replace to overwrite it)")
     return exists
