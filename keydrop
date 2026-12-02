@@ -192,7 +192,7 @@ Test-only overrides: KEYDROP_SECURITY (the `security` binary) and
 KEYDROP_WATCH_INTERVAL (seconds, capped at WATCH_INTERVAL).
 """
 import base64, calendar, email.message, errno, fcntl, hashlib, hmac, html, http.server, io, json, math, os, re
-import secrets, shutil, signal, socket, subprocess, sys, threading, time, urllib.parse
+import secrets, shutil, signal, socket, stat, subprocess, sys, threading, time, urllib.parse
 
 CONFIG_PATH = os.environ.get("KEYDROP_CONFIG") or os.path.expanduser("~/.config/keydrop/config.json")
 CONFIG_KEYS = {   # file key: (env var, default)
@@ -631,12 +631,14 @@ def write_item_meta(name, schema, rotate_by, origin=None):
         _write_items(data)
 
 
-def clear_put_origin(name):
+def clear_put_origin(name, deadline=None):
     """A page write calls this before it touches the store, keeping the
     schema and rotate-by date. If the store or its verification then fails
     partway, the value may already be the human's, and it must not still say
     put made it (SPEC 6.1): the failure leaves the item unreplaceable."""
     with meta_lock():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise Expired()
         data = read_items()
         if data.get(name, {}).get("origin") == PUT_ORIGIN:
             data[name] = {k: v for k, v in data[name].items() if k != "origin"}
@@ -1331,39 +1333,53 @@ class ledger_lock(serve_lock):
     FILE = "routes.lock"
 
 
-class store_lock(serve_lock):
-    """Held across a value write's whole check-store-meta sequence, by put and
-    by both pages, so put's origin check and its write see the same item: a
-    page store can't land between them (SPEC 6.1). A flock, so it holds
-    across processes. Taken before meta_lock and never while holding it;
-    flock on a second fd blocks even in the same process, so it never nests.
+def store_lock_path():
+    """One lock per login Keychain and account, across all state roots.
 
-    A page passes its link's monotonic deadline: the wait gives up with
-    Expired once it passes, so a lock held elsewhere can't carry a request
-    past the end of its link. None (or an infinite deadline) waits as long as
-    it takes."""
-    FILE = "store.lock"
+    Prefixes can overlap, so all services in an account share a lock.
+    Native Keychain writers do not participate in Keydrop's flock.
+    """
+    keychain = os.path.realpath(vault_keychain())
+    identity = os.fsencode(os.path.basename(keychain)) + b"\0" + ACCOUNT.encode()
+    digest = hashlib.sha256(identity).hexdigest()
+    return os.path.join(os.path.dirname(keychain), f".keydrop-{digest}.lock")
+
+
+class store_lock(serve_lock):
+    """Hold the backend lock across check, mutation and metadata update.
+
+    Take it before meta_lock and never nest it. A page's monotonic deadline
+    caps the wait, including a lock acquired just after the link expires.
+    """
 
     def __init__(self, deadline=None):
         self.deadline = None if deadline is None or math.isinf(deadline) else deadline
 
     def __enter__(self):
-        if self.deadline is None:
-            return super().__enter__()
-        self.fd = os.open(os.path.join(STATE_DIR, self.FILE), os.O_RDWR | os.O_CREAT, 0o600)
-        while True:
-            try:
-                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                if time.monotonic() >= self.deadline:
-                    os.close(self.fd)
-                    raise Expired() from None
-                time.sleep(0.05)
-                continue
-            if time.monotonic() >= self.deadline:   # a wait can win the lock just after the link ends
-                os.close(self.fd)
-                raise Expired()
-            return self
+        try:
+            self.fd = os.open(store_lock_path(), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            raise KeydropError("Couldn't open the Keychain write lock.") from exc
+        try:
+            info = os.fstat(self.fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise KeydropError("Unsafe Keychain lock file.")
+            if self.deadline is None:
+                fcntl.flock(self.fd, fcntl.LOCK_EX)
+                return self
+            while time.monotonic() < self.deadline:
+                try:
+                    fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    time.sleep(0.05)
+                    continue
+                if time.monotonic() < self.deadline:
+                    return self
+                break
+            raise Expired()
+        except BaseException:
+            os.close(self.fd)
+            raise
 
 
 def read_ledger():
@@ -2126,7 +2142,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.server.outcome = "store-failed"
                     self._send(409, render_message("The item changed. Ask for a new link.").encode())
                     return
-                clear_put_origin(self.server.name)
+                clear_put_origin(self.server.name, self.server.deadline)
+                if self._past_deadline():
+                    raise Expired()
                 STORE.store(self.server.name, value, typed=bool(schema))
                 # A one-shot store keeps whatever rotate-by date the owner set.
                 write_item_meta(self.server.name, schema,

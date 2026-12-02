@@ -558,7 +558,7 @@ class Put(unittest.TestCase):
 
         def probe(step, real):
             def wrapped(*a, **kw):
-                fd = os.open(os.path.join(KD.STATE_DIR, "store.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+                fd = os.open(KD.store_lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
                 try:
                     KD.fcntl.flock(fd, KD.fcntl.LOCK_EX | KD.fcntl.LOCK_NB)
                     seen.append((step, "free"))
@@ -597,6 +597,13 @@ class Put(unittest.TestCase):
         self.assertIn(("meta", "held"), seen)
         self.assertNotIn(("store", "free"), seen)
         self.assertNotIn(("meta", "free"), seen)
+
+    def test_store_lock_serializes_across_state_roots(self):
+        with tempfile.TemporaryDirectory() as other_state, KD.store_lock():
+            with patch.object(KD, "STATE_DIR", other_state):
+                with self.assertRaises(KD.Expired):
+                    with KD.store_lock(time.monotonic() + 0.1):
+                        self.fail("another state root acquired the same Keychain's write lock")
 
     def test_put_waits_for_a_page_store_in_flight(self):
         """The race itself: a page store holds the lock, and put must not
@@ -1243,7 +1250,7 @@ class Run(unittest.TestCase):
                          f"signal.signal({int(sig)}, lambda *a: sys.exit(42))\n"
                          f"open({ready!r}, 'w').close()\n"
                          "time.sleep(30)\n")
-                proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "keydrop"), "run", "run-secret",
+                proc = subprocess.Popen([sys.executable, TOOL, "run", "run-secret",
                                          "--", sys.executable, "-c", child],
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 deadline = time.monotonic() + 15
@@ -1252,6 +1259,7 @@ class Run(unittest.TestCase):
                 proc.send_signal(sig)
                 out, err = proc.communicate(timeout=15)
                 self.assertEqual((proc.returncode, out, err), (42, b"", b""))
+                self.assertEqual(proc.args[1], TOOL, "signal fixture must run the selected tool")
 
     def test_command_problems_are_messages_not_tracebacks(self):
         missing = os.path.join(self.out, "no-such-command")

@@ -38,7 +38,7 @@ loader.exec_module(KD)
 PORT = 47999
 HOST = "box.example.ts.net"
 TOKEN = "t" * 43
-LOGIN_KC = "/fake/login.keychain-db"
+LOGIN_KC = os.path.join(BASE.name, "login.keychain-db")
 
 
 def route(port=PORT, local=None):
@@ -298,6 +298,28 @@ class Deadlines(PageTest):
         self.assertEqual(out["r"].status, 410)
         self.assertEqual(srv.outcome, "expired")
 
+    def test_expiry_waiting_for_metadata_refuses_the_write(self):
+        srv = make_page(name="meta-wait")
+        raw = self.post_bytes(srv, "meta-wait")
+        srv.deadline = time.monotonic() + 0.8
+        srv.expires = time.time() + 0.8
+        out = {}
+        reached_meta = threading.Event()
+        clear = KD.clear_put_origin
+
+        def clear_origin(*args, **kwargs):
+            reached_meta.set()
+            return clear(*args, **kwargs)
+
+        with KD.meta_lock(), patch.object(KD, "clear_put_origin", clear_origin):
+            worker = threading.Thread(target=lambda: out.update(r=exchange(srv, raw, wait=30)), daemon=True)
+            worker.start()
+            self.assertTrue(reached_meta.wait(0.7))
+            time.sleep(0.9)
+        worker.join(30)
+        self.assertIsNone(stored("meta-wait"))
+        self.assertEqual(out["r"].status, 410)
+
     def test_link_lifetime_is_on_the_monotonic_clock(self):
         srv = types.SimpleNamespace(outcome=None, bad=0, requests=0, max_requests=50, watch=lambda: None,
                                     deadline=time.monotonic() - 1)
@@ -454,7 +476,7 @@ class VaultLocking(unittest.TestCase):
 
         def wrap(step, real):
             def wrapped(*a, **kw):
-                fd = os.open(os.path.join(KD.STATE_DIR, "store.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+                fd = os.open(KD.store_lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
                 try:
                     KD.fcntl.flock(fd, KD.fcntl.LOCK_EX | KD.fcntl.LOCK_NB)
                     seen.append((step, "free"))
