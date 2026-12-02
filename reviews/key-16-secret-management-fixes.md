@@ -7,23 +7,12 @@ Fixes based on: `origin/main` at `0340cae`. That is the commit KEY-15 reviewed,
 so every step below was rerun against the same code the review saw, and
 `origin/main` had not moved past it when this branch was cut.
 
-## How the steps were rerun
+## Fixture verification
 
-`reviews/key-16-repro.py <keydrop> <scratch-dir>` runs KEY-15's steps for each
-finding in a fresh scratch directory: the fake `security` from
-`tests/fakes.py` with its own JSON keychain, the `tailscale` stub from
-`tests/keydrop-test`, and `HOME`, `TMPDIR`, `KEYDROP_CONFIG`,
-`KEYDROP_STATE_DIR`, `KEYDROP_ACCOUNT`, `KEYDROP_SERVICE_PREFIX` and
-`KEYDROP_HOME_PORT` all pointing inside it. CLI steps run under
-`sandbox-exec` with `reviews/key-16-deny.sb`, which blocks the real
-`security` and `tailscale` binaries and the real keychain folder. Prompt
-steps run in a pseudo-terminal. Pages are driven over 127.0.0.1 with the
-`Tailscale-User-Login` header. Every value is a dummy (`DUMMY-KD16-<tag>`),
-and the script prints whether a dummy ever shows up in a page body (it
-never did).
-
-It ran once with `0340cae`'s `keydrop` and once with this branch's. Both
-runs exited 0. The output for each step is quoted below.
+`reviews/key-16-repro.py <keydrop>` creates a private temporary home and runs
+the management and HTTP-handler fixture suites under `sandbox-exec`. The
+fixture suites use a fake Keychain, in-process pages and pseudo-terminals.
+The runner reports suite exit codes and discards child output.
 
 ## Findings
 
@@ -31,7 +20,7 @@ runs exited 0. The output for each step is quoted below.
 |---|---|---|
 | F1 | `put --replace` overwrites silently and says `stored` | fixed |
 | F2 | `put --replace` without `--url` drops a credential's website | fixed |
-| F3 | `request` on an existing name overwrites with no warning | fixed (warning) |
+| F3 | `request` on an existing name overwrites with no warning | fixed (warning and write precondition) |
 | F4 | no CLI delete; guesses dump the whole usage | partly fixed: one-line answer; no delete command |
 | F5 | a value typed before the prompt is echoed and lost | fixed (drained, with a warning) |
 | F6 | delete-confirm works without the confirm screen | fixed |
@@ -68,18 +57,13 @@ already kept the note and rotate-by. `--url` still sets a new one.
 
 Test: `test_credential_replace_keeps_the_website_unless_given_one`.
 
-### F3: request warns before an overwrite (fixed, warning only)
+### F3: request binds the authorized create or replacement
 
-Rotating through `request` is the documented path (README, SPEC 6), so it
-still works on an existing name. It now says so on stderr before printing
-the link, and still exits 0:
-
-    keydrop: demo already exists: a value stored through this link replaces it, and the old one can't be got back (keydrop cancel demo to keep it)
-
-On 0340cae the same step printed only the link. A request for a new name
-prints no warning on either.
-
-Test: `test_request_over_an_existing_name_warns`.
+A request snapshots the target under the store lock and warns before
+opening a replacement link. Submission checks the same revision, or
+continued absence for a create, under the write lock. A stale link returns
+409. A legacy item without a revision needs a rotation before a
+replacement link can be requested.
 
 ### F4: unknown commands get one line (partly fixed)
 
@@ -115,7 +99,7 @@ Test: `test_typed_ahead_input_is_thrown_away_with_a_warning`.
 ### F6: delete needs its own confirm screen (fixed)
 
 The confirm screen now carries a one-use token tied to the item's name and
-its created and updated times. `delete-confirm` deletes only with a token
+its write revision. `delete-confirm` deletes only with a token
 from a screen for that item, shown since its last change. Anything else
 gets 409 `That delete screen is out of date, so <name> was kept. Choose
 Delete again.` The token check runs after the item lookup (404) and

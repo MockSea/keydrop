@@ -412,7 +412,11 @@ The reference adds, beyond this contract:
   type, created and updated (ISO 8601, UTC), tab-separated. An empty vault
   prints nothing on stdout and `keydrop: nothing stored` on stderr.
 - `request` under a name that already exists warns on stderr that a value
-  stored through the link replaces it, and still prints the link.
+  stored through the link replaces it, and still prints the link. A request
+  captures the target's write revision or its absence. Submission checks
+  that precondition under the same lock as storage. A changed target returns
+  409 and needs a new link. If the vault cannot be read, or an existing item
+  has no revision yet, the request is refused before it opens a link.
 - An unknown command prints one line naming it, exit 2; for `delete`, `rm`,
   `remove` and the like, the line says deletes are on the vault page.
 - `get <name> --field F` is required for every non-secret item, not just
@@ -738,9 +742,10 @@ the error. The existence check, the write and the metadata update for one
 write, delete included, happen under one lock, so two writers can't both
 find a name free. The page offers delete only through the confirm screen,
 and a delete confirm carries a one-use token from that screen, bound to the
-name and to the item's created and updated times when it was shown: a
+name and to the item's write revision when it was shown: a
 confirm without one, with one for another name, used twice, or for an item
-written since is refused with 409 and deletes nothing.
+written since is refused with 409 and deletes nothing. An item without a
+revision must be rotated before it can be deleted.
 
 ## 8. Vault adapters
 
@@ -751,7 +756,7 @@ capabilities() -> {native_types: [type], write_channel: "stdin" | "file-descript
                    lists_without_unlock: bool, max_bytes: int}
 store(name, item)  -> ok | error(reason)       # upsert
 get(name)          -> item | not_found | error(reason)
-list()             -> [{name, type, created?, updated?}] | error(reason)
+list()             -> [{name, type, created?, updated?, revision?}] | error(reason)
 delete(name)       -> ok | not_found | error(reason)
 ```
 

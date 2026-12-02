@@ -28,7 +28,8 @@ os.environ.update(KEYDROP_CONFIG=os.path.join(BASE.name, "no-such-config.json"),
                   KEYDROP_OWNER_LOGIN="owner@example.com",
                   KEYDROP_SECURITY=fake_security(BASE.name))
 sys.dont_write_bytecode = True
-loader = importlib.machinery.SourceFileLoader("kd", os.path.join(ROOT, "keydrop"))
+TOOL = os.environ.get("KEYDROP_UNDER_TEST") or os.path.join(ROOT, "keydrop")
+loader = importlib.machinery.SourceFileLoader("kd", TOOL)
 spec = importlib.util.spec_from_loader(loader.name, loader)
 KD = importlib.util.module_from_spec(spec)
 loader.exec_module(KD)
@@ -39,7 +40,7 @@ def oneshot_handler(name, schema, fields, responses=None):
     arrives already parsed, carrying the page's form token."""
     h = object.__new__(KD.Handler)
     h.server = types.SimpleNamespace(name=name, note="", schema=schema, outcome=None, bad=0,
-                                     deadline=math.inf, issue_csrf=lambda: "csrf",
+                                     deadline=math.inf, expected_revision=None, issue_csrf=lambda: "csrf",
                                      check_csrf=lambda given: "ok" if given == "csrf" else "bad")
     h.headers = email.message.Message()
     h._authorised = lambda: "/token"
@@ -82,6 +83,30 @@ class Management(unittest.TestCase):
         self.assertEqual(KD.item_value('lost-meta',raw,'client_id'),'private-client-id')
         with patch.object(KD, 'keychain_entries', return_value={}):
             with self.assertRaises(KD.KeydropError):KD.item_value('lost-meta',raw)
+
+    def test_one_shot_authorization_is_checked_at_write(self):
+        def post(expected):
+            responses = []
+            handler = oneshot_handler("request-intent", None, {"value": ["fixture"]}, responses)
+            handler.server.expected_revision = expected
+            handler.do_POST()
+            return responses[-1][0]
+
+        KD.keychain_store("request-intent", "current")
+        revision = KD.keychain_entries()["request-intent"].get("revision", "fixture-old")
+        self.assertEqual(post(None), 409)
+        self.assertEqual(KD.keychain_get("request-intent"), "current")
+        KD.keychain_store("request-intent", "changed")
+        self.assertEqual(post(revision), 409)
+        self.assertEqual(KD.keychain_get("request-intent"), "changed")
+        self.assertEqual(post(KD.keychain_entries()["request-intent"]["revision"]), 200)
+
+    def test_request_read_failure_stops_before_launch(self):
+        with patch.object(KD, "reap"), patch.object(KD, "tailnet_host") as transport, \
+                patch.object(KD.STORE, "list", side_effect=KD.KeydropError("fixture store unavailable")):
+            with self.assertRaises(KD.KeydropError):
+                KD.request("request-unavailable", "", 60)
+            transport.assert_not_called()
 
     def test_schema_parse_limits_and_argv(self):
         with self.assertRaises((ValueError, KD.KeydropError)):KD.validate_schema(KD.schema_json('[' * 2000 + ']' * 2000))
@@ -494,8 +519,9 @@ class Put(unittest.TestCase):
         h._store("/token", act, name, {"value": [value]})
         self.assertEqual(responses[-1][0], expect, responses)
 
-    def oneshot_store(self, name, value):
+    def oneshot_store(self, name, value, revision=None):
         h = oneshot_handler(name, None, {"value": [value]})
+        h.server.expected_revision = revision
         h.do_POST()
         return h.server.outcome
 
@@ -505,17 +531,21 @@ class Put(unittest.TestCase):
         the human's. The origin must already be gone by then."""
         def entries_fail():
             raise KD.KeydropError("Couldn't read the keychain.")
-        cases = (("vault verify", "keychain_entries", entries_fail, lambda n, v: self.page_store("replace", n, v, 500)),
-                 ("vault meta", "write_item_meta", OSError, lambda n, v: self.page_store("replace", n, v, 500)),
-                 ("one-shot verify", "keychain_entries", entries_fail, lambda n, v: self.assertEqual(self.oneshot_store(n, v), "store-failed")),
-                 ("one-shot meta", "write_item_meta", OSError, lambda n, v: self.assertEqual(self.oneshot_store(n, v), "store-failed")))
+        cases = (("vault verify", "keychain_entries", entries_fail, lambda n, v, rev: self.page_store("replace", n, v, 500)),
+                 ("vault meta", "write_item_meta", OSError, lambda n, v, rev: self.page_store("replace", n, v, 500)),
+                 ("one-shot verify", "keychain_entries", entries_fail, lambda n, v, rev: self.assertEqual(self.oneshot_store(n, v, rev), "store-failed")),
+                 ("one-shot meta", "write_item_meta", OSError, lambda n, v, rev: self.assertEqual(self.oneshot_store(n, v, rev), "store-failed")))
         for i, (label, target, effect, store) in enumerate(cases):
             with self.subTest(label):
                 name = f"put-half-{i}"
                 self.assertEqual(self.run_put(name, "--stdin", stdin="agent-value")[0], 0)
                 KD.write_item_meta(name, None, "2099-01-01", origin="put")
+                revision = KD.keychain_entries()[name]["revision"]
+                if label == "one-shot verify":
+                    before = KD.keychain_entries()
+                    effect = [before, KD.KeydropError("Couldn't verify the write.")]
                 with patch.object(KD, target, side_effect=effect):
-                    store(name, "human-value")
+                    store(name, "human-value", revision)
                 self.assertEqual(KD.keychain_get(name), "human-value")   # it did land
                 self.assertEqual(KD.read_items()[name], {"schema": None, "rotate_by": "2099-01-01"})
                 self.assert_replace_refused(name, "human-value")
@@ -748,7 +778,7 @@ class ManagingStoredSecrets(unittest.TestCase):
         pid, fd = pty.fork()
         if pid == 0:
             try:
-                os.execv(sys.executable, [sys.executable, os.path.join(ROOT, "keydrop"), *args])
+                os.execv(sys.executable, [sys.executable, TOOL, *args])
             finally:
                 os._exit(127)
         if typed_ahead:
@@ -764,7 +794,7 @@ class ManagingStoredSecrets(unittest.TestCase):
                     break
                 shown += chunk
             if not sent and shown.endswith(b": "):
-                time.sleep(0.2)   # getpass has turned echo off by the time the prompt is out
+                time.sleep(0.2)
                 os.write(fd, at_prompt)
                 sent = True
         _, status = os.waitpid(pid, 0)
@@ -813,14 +843,24 @@ class ManagingStoredSecrets(unittest.TestCase):
     # F3: request under an existing name warns before the value is lost
     def test_request_over_an_existing_name_warns(self):
         self.assertEqual(self.main("put", "ux-asked", "--stdin", stdin="DUMMY-KD16-old")[0], 0)
-        with patch.object(KD, "require_owner"), \
-                patch.object(KD, "request", return_value="https://host.example/k/link"):
+        def launch(server, *args):
+            server.server_close()
+            return "fixture-link"
+
+        def bind(server):
+            server.server_address = ("127.0.0.1", 0)
+
+        with patch.object(KD, "require_owner"), patch.object(KD, "reap"), \
+                patch.object(KD, "tailnet_host", return_value="fixture.example"), \
+                patch.object(KD, "serve_ports_in_use", return_value=set()), \
+                patch.object(KD.OneShot, "server_bind", bind), \
+                patch.object(KD, "launch", side_effect=launch):
             code, out, err = self.main("request", "ux-asked")
-            self.assertEqual((code, out), (0, "https://host.example/k/link\n"))
+            self.assertEqual((code, out), (0, "fixture-link\n"))
             self.assertIn("ux-asked already exists", err)
             self.assertIn("keydrop cancel ux-asked", err)
             code, out, err = self.main("request", "ux-asked-new")
-            self.assertEqual((code, out, err), (0, "https://host.example/k/link\n", ""))
+            self.assertEqual((code, out, err), (0, "fixture-link\n", ""))
         self.assertEqual(KD.keychain_get("ux-asked"), "DUMMY-KD16-old")
 
     # F4: an unknown command is one line, and delete says where deleting is
@@ -842,6 +882,28 @@ class ManagingStoredSecrets(unittest.TestCase):
         self.assertIsNone(KD.keychain_get("ux-typed"))
         code, shown = self.on_a_terminal("put", "ux-typed", "--stdin")
         self.assertNotIn("thrown away", shown)
+
+    def test_echo_stays_off_from_drain_through_read(self):
+        import getpass
+        import termios
+
+        master, slave = pty.openpty()
+        original = termios.tcgetattr(slave)
+        try:
+            def check_hidden():
+                flags = termios.tcgetattr(slave)[3]
+                self.assertFalse(flags & (termios.ECHO | termios.ECHONL))
+                return "fixture"
+
+            tty = types.SimpleNamespace(isatty=lambda: True, fileno=lambda: slave,
+                                        readline=lambda limit: check_hidden())
+            with patch.object(sys, "stdin", tty), patch.object(getpass, "getpass", lambda prompt: check_hidden()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(KD.read_stdin_value(), "fixture")
+            self.assertEqual(termios.tcgetattr(slave), original)
+        finally:
+            os.close(master)
+            os.close(slave)
 
     # F8: Ctrl-C at the prompt is a cancel, 130
     def test_ctrl_c_at_the_prompt_cancels_with_130(self):
@@ -931,13 +993,47 @@ class DeleteConfirm(unittest.TestCase):
 
     def test_an_item_changed_after_the_screen_is_kept(self):
         offer = self.screen("ux-del")
-        time.sleep(1.1)   # the keychain stamps updated to the second
+        before = KD.keychain_entries()["ux-del"]
         KD.keychain_store("ux-del", "DUMMY-KD16-rotated")
-        self.assertEqual(self.confirm("ux-del", offer), 409)
+        after = KD.keychain_entries()["ux-del"]
+        with patch.object(KD.STORE, "list", return_value={"ux-del": dict(after, updated=before["updated"])}):
+            self.assertEqual(self.confirm("ux-del", offer), 409)
         self.assertIn("out of date", self.responses[-1][1])
         self.assertEqual(KD.keychain_get("ux-del"), "DUMMY-KD16-rotated")
         self.assertEqual(self.confirm("ux-del", self.screen("ux-del")), 303)
         self.assertIsNone(KD.keychain_get("ux-del"))
+
+
+class ReproIsolation(unittest.TestCase):
+    def test_runner_uses_private_scratch_and_discards_child_output(self):
+        path = Path(os.environ.get("KEYDROP_REPRO_UNDER_TEST", Path(ROOT) / "reviews/key-16-repro.py"))
+        import ast
+        self.assertTrue(any(isinstance(node, ast.FunctionDef) and node.name == "main"
+                            for node in ast.parse(path.read_text()).body))
+        loader = importlib.machinery.SourceFileLoader("key16_fixture_runner", str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        runner = importlib.util.module_from_spec(spec)
+        loader.exec_module(runner)
+        homes = []
+
+        def child(argv, **kwargs):
+            self.assertEqual(argv[0], "/usr/bin/sandbox-exec")
+            self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+            home = Path(kwargs["env"]["HOME"])
+            self.assertTrue(home.is_dir())
+            self.assertEqual(home.parent.stat().st_mode & 0o777, 0o700)
+            homes.append(home)
+            return subprocess.CompletedProcess(argv, 0)
+
+        out = io.StringIO()
+        with patch.object(sys, "argv", [str(path), TOOL]), patch.object(subprocess, "run", side_effect=child), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(runner.main(), 0)
+        self.assertEqual(out.getvalue(), "keydrop-management-test: exit 0\nkeydrop-review-test: exit 0\n")
+        self.assertEqual(len(homes), 2)
+        self.assertEqual(homes[0], homes[1])
+        self.assertFalse(homes[0].exists())
 
 
 class TailscaleLookup(unittest.TestCase):
@@ -1032,7 +1128,7 @@ class Run(unittest.TestCase):
 
     def keydrop(self, *args, timeout=30):
         """keydrop as its own process, so its real stdout and stderr are what's checked."""
-        return subprocess.run([sys.executable, os.path.join(ROOT, "keydrop"), *args],
+        return subprocess.run([sys.executable, TOOL, *args],
                               capture_output=True, timeout=timeout)
 
     def recorder(self, *extra):
