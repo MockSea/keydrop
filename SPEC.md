@@ -583,6 +583,7 @@ All dynamic text (item name, note, error) is HTML-escaped.
 | S-USED | already stored, listener still up | 410 | `<h1>This link has already been used.</h1>` |
 | S-GONE | listener and route are down | none | connection refused, or the transport's own error |
 | S-REFUSED | wrong identity, wrong token, wrong Host, route not ours; any method but GET and POST, after the same checks | 404 | empty body |
+| S-BAD-LINK | home only: a wrong token, or any method but GET and POST, on a request that carries the owner's identity and is a strike under I10 | 404 | `<h1>This link isn't valid.</h1>` and `<p>It may be an old bookmark that keydrop home --new-link replaced, or mistyped. That was bad request {n} of {max} in 24 hours; at {max} this page locks until keydrop home --unlock is run on the Mac.</p>`; on the strike that locks it, `<p>That was bad request {max} of {max} in 24 hours, so this page is now locked. To bring it back, run keydrop home --unlock on the Mac, then the launchctl kickstart line it prints.</p>`; counts as a bad request |
 
 How the states fit together:
 
@@ -591,6 +592,12 @@ How the states fit together:
   Host. Telling them "this link is for someone else" would confirm that the
   link is live, so no implementation shows a distinct wrong-user screen. See
   Q8.
+- **The owner's own bad link is S-BAD-LINK.** On home, a request that has
+  already passed the identity check and is a strike under I10 is the owner's
+  own browser on a replaced or mistyped bookmark. It gets S-BAD-LINK instead
+  of S-REFUSED, so the owner learns the link is wrong and how close the
+  lockout is. Anyone else still gets S-REFUSED first, so it confirms nothing
+  to them. Every strike is logged with its count.
 - **Expired, cancelled and used need a live listener.** I7 closes the route
   as soon as the page is done, so in the common case the owner sees S-GONE.
   S-EXPIRED, S-CANCELLED and S-USED are shown only when a request arrives
@@ -600,7 +607,7 @@ How the states fit together:
 - **The form tells the owner the deadline.** On a surface with a deadline,
   S-FORM includes `Link ends HH:MM.` so a later S-GONE is not a surprise.
 - **Bad requests.** S-REFUSED (except a wrong Host, and a route that is no
-  longer ours, which ends the page instead), S-BAD-FORM, S-TOO-BIG and a
+  longer ours, which ends the page instead), S-BAD-LINK, S-BAD-FORM, S-TOO-BIG and a
   refused form token count toward I4's limit, under I10's rules on a
   surface that persists a lockout. Browser auto-fetches of `/favicon.ico`,
   `/apple-touch-icon*.png` and `/robots.txt` get S-REFUSED and are not
@@ -701,7 +708,7 @@ These are OPTIONAL. When present, they use this copy.
 | end button (vault) | `Done, close this link` |
 | end button (home) | `Stop this page` |
 | after end (vault) | `Closed. The link is dead now.` |
-| after stop (home) | `Stopped. It stays down until keydrop home --unlock is run on this machine.` |
+| after stop (home) | `Stopped. To bring it back, run keydrop home --unlock on the Mac, then the launchctl kickstart line it prints.` |
 | exists | `{name} already exists. Use Replace on it instead.` (the reference says `Rotate`) |
 | missing | `There's no {name}.` |
 | rate limited | `Too many changes in the last hour. Try again later.` |
@@ -922,6 +929,7 @@ column.
 | C-31 | `run` on a non-secret item without `--field` is refused with exit 2; a missing item, field or command fails with a message and no traceback, and in the first two cases the command never starts | I14, 6.2 | `test_credential_without_field_is_refused`, `test_missing_item_or_field_fails_before_the_child_starts`, `test_command_problems_are_messages_not_tracebacks` |
 | C-32 | `run` returns the child's exit status (128 + N for signal N) and passes the child's output through | 6.2 | `test_child_exit_code_and_output_pass_through` |
 | C-33 | A child that exits or closes stdin without reading, with a value larger than a pipe buffer, neither hangs `run` nor makes it fail; SIGTERM or SIGHUP sent to keydrop reaches the child | 6.2 | `test_child_that_ignores_stdin`, `test_sigterm_and_sighup_reach_the_child` |
+| C-34 | Home: the owner's strike-eligible wrong token or method gets S-BAD-LINK with the strike count, and the locking strike says it locked; strangers, requests without Fetch Metadata and auto-fetch paths still get S-REFUSED | 7.2, I10 | `test_bad_link`, `test_lockout` |
 
 ### 10.3 Manual round trip
 
@@ -940,7 +948,7 @@ A conformance report lists the implementation, its vault and transport
 adapters with versions, the OS, every check ID with pass, fail or not
 applicable (with the reason), and the date of the last manual round trip.
 Checks C-24 to C-27 are not applicable when the vault or home surface isn't
-offered, and C-30 to C-33 when `run` isn't.
+offered, C-34 when home isn't, and C-30 to C-33 when `run` isn't.
 
 ## 11. Extending keydrop
 

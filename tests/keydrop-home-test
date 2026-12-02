@@ -64,6 +64,14 @@ What's asserted:
    strike, and the page exits (home with 1). Unreadable or garbled status
    counts as gone. A repointed route is left in place by teardown, and so is
    one teardown can't read: it keeps its record and the next reap removes it.
+14. What the owner is told. A strike from the owner's browser gets a 404
+   page saying the link isn't valid with the strike count, and the locking
+   strike says it locked; each strike is logged. A lockout, --stop and the
+   Stop button print the reason on stderr (launchd's log). Every "stays
+   down" message names --unlock and the kickstart. --new-link names the one
+   login the link opens for and warns that the old link now strikes. An
+   unreadable `serve status` is reported as that, not as a removed route.
+   The header says owner only.
 
     tests/keydrop-home-test
 """
@@ -422,6 +430,10 @@ def test_units():
           "unit: route_ours refuses the home route once Funnel is on for it")
     check(KD.route_ours(dict(same, AllowFunnel={f"{HOST}:443": True}), 9443),
           "unit: Funnel on another port doesn't count")
+    # KEY-14, KEY-13 finding 2: every page pins one login, so the header says so.
+    shown = KD.render_message("x")
+    check("PRIVATE / OWNER ONLY" in shown and "TAILNET" not in shown,
+          "unit: the page header says owner only, not tailnet")
     form = KD.render_form("name", "a note", "/t")
     entry = KD.render_entry("/t", "csrf")   # the vault's add page, reached from "Add a credential"
     for what, html in (("home add page", entry), ("one-shot form", form)):
@@ -440,6 +452,11 @@ def test_no_link_yet():
 def test_new_link():
     r, token = new_link()
     check(r.returncode == 0 and token is not None, f"--new-link prints https://{HOST}:{KD.HOME_PORT}/<43 chars>")
+    # KEY-14, KEY-13 findings 2 and 5: who the link opens for, and the
+    # kickstart a LaunchAgent loaded before the first link needs.
+    check(f"signed in to the tailnet as {OWNER}" in r.stderr, "--new-link names the one login the link opens for")
+    check("launchctl kickstart gui/$(id -u)/" in r.stderr and "old link" not in r.stderr,
+          "first --new-link with no page up: says to kickstart a loaded LaunchAgent, no old link")
     check(not route_up(), "--new-link alone doesn't open anything")
     check(KD.read_home().get("token_sha256") and not state_contains(token),
           "state keeps the link's SHA-256, never the token")
@@ -698,13 +715,22 @@ def test_lockout(page, token):
             pass
     rc = page.wait()
     check(rc == 0, f"{KD.MAX_BAD} wrong tokens: process exits 0 (so launchd's KeepAlive leaves it down)")
+    # KEY-14, KEY-13 findings 1 and 3: the last strike's page says it locked,
+    # and launchd's log (the page's stderr) says why it went down.
+    check("now locked" in BODIES[-1] and "keydrop home --unlock" in BODIES[-1],
+          "the strike that locks the page says so, and how to bring it back")
+    err = page.proc.stderr.read() if rc is not None else ""
+    check("locked (5 bad requests)" in err and "--unlock" in err and "kickstart" in err,
+          f"a lockout leaves its reason on stderr for launchd's log ({err.strip()!r})")
     check(not route_up(), "lockout tears the route down")
     check(KD.read_home().get("locked"), "the lock is written to home.json")
     r = run("home")
     check(r.returncode == 0 and "locked" in r.stderr and not route_up(),
           "a restart refuses to serve while locked")
+    check("kickstart" in r.stderr, "the locked start-up message names the kickstart too")
     st = run("status").stdout
     check("locked" in st and "--unlock" in st, "status says it's locked")
+    check("kickstart" in st, "status names the kickstart as well as --unlock")
     check(http("GET", url, headers=LOGIN)[0] == 0, "the old port is dead")
     unlock()
     check(not KD.read_home().get("locked") and strikes() == 0, "--unlock clears the lock and the strikes")
@@ -715,6 +741,9 @@ def test_lockout(page, token):
 
 def test_new_link_replaces(page, old):
     r, token = new_link()
+    check("old link no longer works" in r.stderr and "counts as a bad request" in r.stderr,
+          "--new-link over an existing link says the old one now counts as a bad request")
+    check("kickstart" not in r.stderr, "--new-link with the page up doesn't ask for a kickstart")
     code, _ = get(page.url(old))
     check(code == 404, "after --new-link the old bookmark 404s, without a restart")
     code, _ = get(page.url(token))
@@ -727,11 +756,16 @@ def test_stop(page, token):
     check(route_up(), "route up before --stop")
     r = run("home", "--stop", "--force")
     check(r.returncode == 0, "--stop succeeds")
+    check("kickstart" in r.stdout and "--unlock" in r.stdout, "--stop's message names --unlock and the kickstart")
     check(page.wait() == 0, "--stop ends the process, exit 0")
+    err = page.proc.stderr.read()
+    check("stopped (home --stop)" in err and "kickstart" in err,
+          f"--stop leaves the page's reason on stderr for launchd's log ({err.strip()!r})")
     check(not route_up(), "--stop: route gone from serve config")
     check(not [x for x in KD.read_pending() if x.get("kind") == "home"], "--stop: no record left")
     r = run("home")
     check(r.returncode == 0 and "stopped" in r.stderr and not route_up(), "stays down while stopped")
+    check("kickstart" in r.stderr, "the stopped start-up message names the kickstart too")
 
     unlock()
     page = Page()
@@ -747,7 +781,11 @@ def test_stop(page, token):
     url = page.url(token)
     code, html = post(url, {"csrf": csrf_of(get(url)[1]), "action": "done"})
     check(code == 200 and "Stopped" in html, "the page's Stop button")
+    check("kickstart" in html and "--unlock" in html, "the Stopped page names --unlock and the kickstart")
     check(page.wait() == 0 and not route_up(), "Stop button: process exits 0, route gone")
+    err = page.proc.stderr.read()
+    check("stopped (the page's Stop button)" in err,
+          f"the Stop button leaves the page's reason on stderr for launchd's log ({err.strip()!r})")
     check(KD.read_home().get("stopped"), "Stop button leaves the stopped flag")
     other = {"TCP": {str(KD.HOME_PORT): {"HTTPS": True}},
              "Web": {f"{HOST}:{KD.HOME_PORT}": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}}}}
@@ -1384,6 +1422,33 @@ def test_same_port_units():
     os.environ.pop("KEYDROP_WATCH_INTERVAL", None)
 
 
+def test_bad_link(page, token):
+    """KEY-14, KEY-13 finding 1. The owner's browser on a replaced or
+    mistyped link (their login, Sec-Fetch-Site same-origin or none) gets a
+    404 that says what happened and counts the strikes; each strike is
+    logged. Strangers, requests without Fetch Metadata and auto-fetch paths
+    keep the bare 404."""
+    unlock()
+    code, body = get(page.url("nope"), {"Sec-Fetch-Site": "none"})
+    check(code == 404 and "This link isn&#x27;t valid." in body and "bad request 1 of 5" in body
+          and "--new-link" in body, f"owner's browser, wrong link: 404 says it isn't valid, strike 1 of 5 ({code})")
+    check(outcomes(KD.HOME)[-1:] == ["strike 1/5"], f"keydrop.log records the strike ({outcomes(KD.HOME)[-1:]})")
+    code, body = get(page.url(secrets.token_urlsafe(32)))
+    check(code == 404 and "bad request 2 of 5" in body, "the next one says 2 of 5")
+    check(outcomes(KD.HOME)[-1:] == ["strike 2/5"], "and logs strike 2/5")
+    code, body = http("PUT", page.url(token), headers=LOGIN)
+    check(code == 404 and "bad request 3 of 5" in body, "an unsupported method from the owner's browser too")
+    code, body = http("GET", page.url("nope"), headers={"Tailscale-User-Login": "x@example.com",
+                                                         "Sec-Fetch-Site": "same-origin"})
+    check(code == 404 and body == "", "a stranger still gets an empty 404")
+    code, body = http("GET", page.url("nope"), headers={"Tailscale-User-Login": KD.OWNER_LOGIN})
+    check(code == 404 and body == "", "the owner's login without Fetch Metadata still gets an empty 404")
+    code, body = get(page.url("favicon.ico"))
+    check(code == 404 and body == "" and strikes() == 3, "an auto-fetch path still gets an empty 404, no strike")
+    check(page.proc.poll() is None, "page still up at 3 strikes")
+    unlock()
+
+
 def test_watchdog(token):
     """A route removed (or repointed) behind home's back: home closes its
     listener and exits 1 within a couple of watch intervals. An intact route
@@ -1459,7 +1524,12 @@ def test_route_check_home(token):
         rc = page.wait(3)
         err = page.proc.stderr.read() if rc is not None else ""
         check(code == 404 and body == "", f"route check, {label}: the owner's login, right Host and token: bare 404 ({code})")
-        check(rc == 1 and "went away" in err, f"route check, {label}: the page exits 1 right after ({rc})")
+        check(rc == 1, f"route check, {label}: the page exits 1 right after ({rc})")
+        # KEY-14, KEY-13 finding 6: an unreadable serve status is reported as
+        # that, not as a route someone removed.
+        want = "is tailscaled up?" if garble else "went away or was repointed"
+        check(want in err and (bool(garble) != ("went away" in err)),
+              f"route check, {label}: stderr says {want!r} ({err.strip()[:90]!r})")
         check(not accepts(KD.HOME_PORT), f"route check, {label}: nothing listens after")
         check(strikes() == before, f"route check, {label}: no strike")
         check("route-gone" in outcomes(KD.HOME)[-2:], f"route check, {label}: log: route-gone ({outcomes(KD.HOME)[-2:]})")
@@ -1608,6 +1678,8 @@ def main():
         page = test_stale_after_restart(page, token)
         page = restart(page)
         test_fetch_metadata(page, token)
+        page = restart(page)
+        test_bad_link(page, token)
         page = restart(page)
         test_peer_flood(page, token)
         page = restart(page)
