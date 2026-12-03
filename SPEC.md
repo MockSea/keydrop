@@ -393,7 +393,7 @@ are part of the contract so that one skill can drive any implementation.
 | `get <name> [--field F]` | prints one value on stdout, adding a newline only when stdout is a terminal; a value's own trailing newlines are kept |
 | `list` | prints names, types and times; never values |
 | `status` | prints pending requests and sessions |
-| `cancel <name>` | ends a pending request (`cancel vault` ends a vault session) |
+| `cancel <name>` | ends a pending request (`cancel vault` ends all pending vault sessions in the configured state directory) |
 | `config` | prints settings in effect, including policy and chosen adapters |
 | `vault [--ttl D]` | OPTIONAL. opens a vault session |
 | `home [--new-link \| --stop \| --unlock]` | OPTIONAL. the always-on page |
@@ -973,9 +973,12 @@ The doubles copy today's output formats of the real tools. After installing
 an implementation, and after any upgrade of the OS, the vault tool or the
 transport, the owner does one real round trip with a throwaway name: request,
 submit a short string with no leading or trailing spaces, confirm `get`
-returns it (compared in a script, never printed), then delete it with
-whatever deletes items in that implementation (a vault page, or the vault's
-own tool). For a credential, one round trip per enabled optional field,
+returns it (compared in a script, never printed). Confirm a cleanup method
+before submitting. After every attempted submission, check for the fresh
+test item and delete it if present, even if submission or verification
+failed. Use the implementation's deletion method (a vault page or the
+vault's own tool). Verify removal and report any cleanup failure. For a
+credential, one round trip per enabled optional field,
 reading each field back with `get --field`.
 
 ### 10.4 Reporting

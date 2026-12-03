@@ -119,11 +119,14 @@ transport is Tailscale Serve,** install the reference implementation:
    lines and clears `$sha` if it cannot generate or display the review.
    Have the user decline if the diff adds a `.gitattributes` file.
    Let the user answer the prompt. Only an exact `y` installs the selected
-   commit. After the block records the SHA and leaves `$sha` set, have
-   the user run the README's `merge --ff-only` in the same terminal and
-   then the repeatable checkout check. If the user declines or any review,
-   install, merge or checkout check fails, stop setup, tell the user and
-   run nothing from the checkout, including its tests.
+   commit. The block checks that the checkout is clean and that its HEAD
+   is the reviewed commit or an ancestor before writing the CLI. After it
+   records the SHA and leaves `$sha` set, have the user run the README's
+   checkout block in the same terminal. It verifies HEAD equals `$sha`
+   immediately after the fast-forward merge. Then run the repeatable
+   checkout check. If the user declines or any review, install, merge or
+   checkout check fails, stop setup, tell the user and run nothing from
+   the checkout, including its tests.
 3. Create `~/.config/keydrop`, then write `~/.config/keydrop/config.json` with at least
    `{"owner_login": "<the login the user confirmed>"}`. `config.example.json`
    lists every key.
@@ -191,10 +194,15 @@ stdin bytes before handing any value to a consumer.
 
    For a typed item, repeat the comparison with `get "$name" --field "$field"`
    and the corresponding expected value for each submitted field. For
-   credentials, do one round trip per enabled optional field. After all
-   values match, delete the exact test item using the method you confirmed.
-   For the reference, have the user choose **Delete…** on the vault or home
-   page.
+   credentials, do one round trip per enabled optional field.
+
+   After every attempted submission, check for the fresh test item, even
+   if the page never says “Stored”, a read fails or the values differ. If
+   the request is still open, close it and wait for it to end before
+   checking. Delete only the item created by this test, using the method
+   you confirmed. For the reference, have the user choose **Delete…** for
+   that item on the vault or home page. Verify the item is gone and report
+   a cleanup failure if you cannot establish that it is absent.
 3. **Report the results.** For a new implementation, use SPEC §10.4 to
    record adapters, versions, each check and the round trip. Claim full
    conformance only when every applicable check passes. For the reference,

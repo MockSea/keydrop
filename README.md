@@ -51,7 +51,15 @@ For installs and upgrades, fetch, review and install the selected commit.
     less -+S "$d/display" || sha=
     test -z "$d" || rm -f "$d/diff" "$d/display"
     test -z "$d" || rmdir "$d"
-    t=; test -n "$sha" && { test ! -d ~/.local/bin/keydrop || { echo '~/.local/bin/keydrop is a directory; not installing' >&2; false; }; } && printf 'install %s? [y/N] ' "$sha" && IFS= read -r a && test "$a" = y && t=$(mktemp "${TMPDIR:-/tmp}/keydrop.XXXXXXXX") && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && cmp -s "$t" ~/.local/bin/keydrop && printf '%s\n' "$sha" > ~/.local/share/keydrop/installed-sha || sha=; test -z "$t" || rm -f "$t"
+    t=; test -n "$sha" && { test ! -d ~/.local/bin/keydrop || { echo '~/.local/bin/keydrop is a directory; not installing' >&2; false; }; } &&
+    printf 'install %s? [y/N] ' "$sha" && IFS= read -r a && test "$a" = y &&
+    { s=$(git -C ~/src/keydrop status --porcelain --untracked-files=all) &&
+      test -z "$s" && git -C ~/src/keydrop merge-base --is-ancestor HEAD "$sha" ||
+      { echo 'Install requires a clean checkout whose HEAD is at or behind the reviewed commit' >&2; false; }; } &&
+    t=$(mktemp "${TMPDIR:-/tmp}/keydrop.XXXXXXXX") && git -C ~/src/keydrop show "$sha":keydrop > "$t" &&
+    install -m 0755 "$t" ~/.local/bin/keydrop && cmp -s "$t" ~/.local/bin/keydrop &&
+    printf '%s\n' "$sha" > ~/.local/share/keydrop/installed-sha || sha=
+    test -z "$t" || rm -f "$t"
     }
 
 Review the whole-tree diff, including the CLI, the launchd template, the
@@ -64,15 +72,19 @@ Decline if the diff adds a `.gitattributes` file, which can change bytes
 during checkout.
 
 Finish reading the diff before entering exactly `y` to install the CLI.
-The pager can exit successfully before you reach the end. The block
-records the SHA after comparing the installed bytes with that commit. If
-the comparison or recording fails, the block clears the SHA and leaves any
-files already written in place. Add `~/.local/bin` to PATH.
+The pager can exit successfully before you reach the end. Before writing
+the CLI, the block checks that Git reports no changes and that checkout
+HEAD is the reviewed commit or an ancestor. The block records the SHA
+after comparing the installed bytes with that commit. If the comparison
+or recording fails, the block clears the SHA and leaves any files already
+written in place. Add `~/.local/bin` to PATH.
 
 A nonempty `$sha` gates the checkout step. After a successful install,
 move the checkout to that commit in the same terminal.
 
-    test -n "$sha" && git -C ~/src/keydrop merge --ff-only "$sha"
+    test -n "$sha" &&
+    git -C ~/src/keydrop merge --ff-only "$sha" &&
+    test "$(git -C ~/src/keydrop rev-parse --verify HEAD)" = "$sha"
 
 Before using the filler or installing its dependencies, repeat this check
 in any Bash or Zsh terminal.
@@ -107,7 +119,9 @@ The other keys (`account`, `service_prefix`, `state_dir`, `launchd_label`,
 `home_port`, `tailscale`, `tailscale_socket`) have working defaults and are
 listed in `config.example.json`. Each one also has an environment variable,
 such as `KEYDROP_OWNER_LOGIN`; the docstring at the top of `keydrop` lists
-them.
+them. For launchd, set `state_dir` to a single-line absolute path or a
+path beginning with `~/`. Relative paths resolve against the working
+directory of each invocation.
 
 `owner_login` is the Tailscale login of the person who is allowed to submit
 values, exactly as `tailscale status` or the admin console shows it. It has
@@ -195,8 +209,9 @@ newline. `$(...)` drops trailing newlines, so read a value that needs them
 `keydrop vault` prints a session link to a page that lists names, notes and
 times and lets you add, replace and delete entries under the service prefix.
 It never shows a stored value. A session ends at its TTL, on its Done
-button, on `keydrop cancel vault`, after five bad requests or 400 requests
-(counted as for `request`), or when its serve route disappears.
+button, after five bad requests or 400 requests (counted as for `request`),
+or when its serve route disappears. `keydrop cancel vault` ends all pending
+vault sessions in the configured state directory.
 
 ### Storing a value from this machine
 
@@ -533,9 +548,13 @@ the path you were told, ask the person who cloned it where it is. Never work
 it out from the current directory.
 
 **Playwright.** The filler needs Node and Playwright, which isn't bundled.
-Install it in the keydrop checkout after the Install checks pass, so any
-tracked npm file there, such as `.npmrc`, is in the commit you reviewed: npm
-reads it before the filler has run any check of its own. `.gitignore` covers
+Before running npm in the keydrop checkout, pass the Install checks and
+inspect the tracked paths with `git -C ~/src/keydrop ls-files`. Apply all
+the tracked-path restrictions under **Reviewing and starting it** first.
+In particular, stop if Git tracks a `node_modules` entry anywhere or a
+`package.json`, `package-lock.json`, `npm-shrinkwrap.json` or `.npmrc` at
+the top or in `contrib/`, in any letter case. npm reads its configuration
+before the filler runs. `.gitignore` covers
 the `node_modules/`, `package.json` and `package-lock.json` it leaves:
 
     cd ~/src/keydrop && npm install --prefix . playwright@1.64.1 && ./node_modules/.bin/playwright install chromium
@@ -574,9 +593,9 @@ process.
 `keydrop home` is the vault page without a TTL, meant to stay up. Before
 running this first-time setup, clear `KEYDROP_*` overrides from both the shell and the
 launchd job's environment (including any set with `launchctl setenv`).
-Use a single-line `state_dir` with this block, which reads it from
-`keydrop config`. Use an absolute Python path because launchd has its own
-PATH. The block renders and validates the plist from the recorded install
+Configure a single-line absolute or `~/` path for `state_dir` before
+running this block. It reads the resolved path from `keydrop config`. Use
+an absolute Python path because launchd has its own PATH. The block renders and validates the plist from the recorded install
 commit before minting the link and loading the job. Run only one setup at a
 time. If the job is already loaded, use "Stopping and unlocking" below.
 Bookmark the link when it prints. If bootstrap fails after minting, keep
