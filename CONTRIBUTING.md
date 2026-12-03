@@ -32,7 +32,9 @@ before writing anything public.
    machine with a throwaway name.
 4. **Open a pull request** that links the issue and includes:
    - the code, with its fakes or stubs;
-   - a conformance report in the shape of section 10.4;
+   - for implementation or normative spec changes, a conformance report
+     in the shape of section 10.4. For reference changes, identify any
+     affected deviation in section 12;
    - the side effects of the vault or transport tool you found (history,
      sync, caches, prompts);
    - for changes to the reference implementation, all four core test suites
@@ -54,12 +56,14 @@ only: open an issue first.
 
 ## How contributions are reviewed
 
-Every pull request is checked for:
+Reviewers use the checks relevant to the changes.
 
 - **The invariants.** Each one in `SPEC.md` section 4 still holds, for every
   item type, vault and transport the change touches.
-- **Conformance.** The checks in section 10 pass, and the report says which
-  ones don't apply and why.
+- **Conformance.** For implementation or normative spec changes, the
+  report gives the section 10 results and explains which checks are
+  inapplicable. Reference changes also account for affected section 12
+  deviations.
 - **Security review.** Anything that touches a vault adapter, a transport
   adapter, the page, request handling or teardown gets a security review
   before it's merged. Expect questions about what happens when things fail:

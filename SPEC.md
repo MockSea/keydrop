@@ -45,7 +45,7 @@ software already running as the owner on that machine.
 
 - **Owner.** The one person allowed to submit values. Identified by a login
   the transport can prove (for example a tailnet login). Being at the
-  machine is not an identity (see Q1).
+  machine is not an identity (9.4).
 - **Requester.** The tool or agent that asks for an item and later reads it.
   It runs on the same machine as the vault.
 - **Item.** What gets stored under one name. It has a type (section 5) and one
@@ -100,16 +100,17 @@ In words:
    route to it, confirms the route exists, and only then starts accepting
    connections. It prints the link and detaches.
 3. **Deliver the link.** The requester passes the link to the owner over
-   whatever channel it already has (a chat message is fine, because the link
-   is useless to anyone the transport won't authenticate as the owner).
+   whatever channel it already has. Clients reaching the page through the
+   transport still need the owner's verified identity.
 4. **Submit.** Every request to the page is checked in this order: the route is
    still the one keydrop opened, the Host is on the allowlist, the transport's
    identity is the owner, the token matches. Only then is the form shown or a
    submission read.
 5. **Store and verify.** keydrop hands the item to the vault adapter, reads it
    back, and compares. Only a match counts as stored.
-6. **Close.** keydrop answers the owner with the result, closes the route,
-   confirms with the transport that it is gone, and exits.
+6. **Close.** keydrop answers the owner with the result and stops the
+   listener. It attempts to remove the route and checks the result
+   separately (I7).
 7. **Read back.** The requester captures the value from `keydrop get <name>`
    on stdout, or has `keydrop run <name> -- <cmd>` write it to a command's
    stdin, and doesn't print it anywhere else.
@@ -139,12 +140,13 @@ None of them is configurable. An implementation that cannot meet one on a given
 machine MUST refuse to run there and say which one.
 
 **I1. One-shot link.** A request link accepts exactly one successful
-submission. After it, the page answers nothing further and the route is
-closed. A replayed link gets no form.
+submission. After it, the listener shuts down and teardown attempts route
+removal under I7. A replayed link gets no form.
 
 **I2. Bounded lifetime.** Every request link has a TTL. The default is 15
-minutes and the maximum is 1 hour. When it passes, the route is closed, and
-a request still arriving or still waiting for the store lock stores nothing.
+minutes and the maximum is 1 hour. At expiry the listener shuts down
+and teardown attempts route removal under I7. A request still arriving
+or waiting for the store lock stores nothing.
 A write that already holds the store lock when the TTL passes may still
 complete. Reading every request also has its own deadline, however slowly
 its bytes arrive, so one client can't hold a page past its TTL. The home page is
@@ -460,26 +462,19 @@ this machine (section 1).
   size limit and the same verified store (I6). `--url SITE`, only with
   `--username`, adds the credential's optional `url` field, checked as the
   form checks it. A website isn't a secret, so it may be an argument.
-- It records `"origin": "put"` in the item's `items.json` entry. Any other
-  write (a page store, a rotation, the vault) rewrites the entry without it,
-  and drops the origin before it touches the store, so a write that fails
-  partway leaves the item unreplaceable rather than still marked as `put`'s.
-- It refuses a name with a pending request. It refuses a name that already
-  exists unless given `--replace`, and refuses even with `--replace` unless
-  the entry says `origin: put`: a value a human stored, or one from before
-  origins were recorded, is never replaceable from `put`. A replace keeps the
-  item's rotate-by date, its note unless `--note` is given, and a
-  credential's website unless `--url` is given. `put` holds one lock (a `flock` in the state
-  directory, which the pages also take around their writes) from these
-  checks to its metadata write, so a page store can't land between the
-  origin check and the store. The origin is an unauthenticated field in a
-  0600 file owned by the same user, so this guarantee holds only while the
-  agent has no other way to modify keydrop's state or write to the vault:
-  not through write access to the state directory, not through a shell or
-  the vault's own tool (`security add-generic-password -U`), and not through
-  any command it may start, or that command's arguments or configuration. A
-  harness that relies on it MUST make sure of that. An unrestricted `run`
-  grant (6.2) is such a way, since `run` launches any local command.
+- It refuses a name with a pending request. It replaces an existing value
+  only with `--replace` and proof that `put` stored the current revision.
+  A page write invalidates that permission before attempting to change the
+  vault. A replace keeps the item's rotate-by date, its note unless `--note`
+  is given, and a credential's website unless `--url` is given.
+- Serialize the replacement checks, vault write and provenance update with
+  page writes to the same vault namespace, including writers with different
+  state directories. See §12 for how the reference stores provenance.
+  This protection assumes the agent cannot modify keydrop's state or write
+  directly to the vault, including through a command it can launch or
+  control through arguments or configuration. A harness that relies on
+  this protection MUST enforce those restrictions. An unrestricted `run`
+  grant (6.2) can start a command that bypasses them.
 - `put` writes a line to `home-audit.log` as well as the request log, in
   the same time/name/event shape and never with a value, when it stores,
   replaces or fails to store, when it can't check the vault for the name,
@@ -609,7 +604,7 @@ All dynamic text (item name, note, error) is HTML-escaped.
 | S-EXPIRED | TTL passed, listener still up (a request in flight when it passed) | 410 | `<h1>This link has expired. Ask for a new one.</h1>`; nothing is stored |
 | S-CANCELLED | cancelled, listener still up | 410 | `<h1>This link was cancelled. Nothing was stored.</h1>` |
 | S-USED | already stored, listener still up | 410 | `<h1>This link has already been used.</h1>` |
-| S-GONE | listener and route are down | none | connection refused, or the transport's own error |
+| S-GONE | listener is down | none | connection refused, or the transport's own error |
 | S-REFUSED | wrong identity, wrong token, wrong Host, route not ours; any method but GET and POST, after the same checks | 404 | empty body |
 | S-BAD-LINK | home only: a wrong token, or any method but GET and POST, on a request that carries the owner's identity and is a strike under I10 | 404 | `<h1>This link isn't valid.</h1>` and `<p>It may be an old bookmark that keydrop home --new-link replaced, or mistyped. That was bad request {n} of {max} in 24 hours; at {max} this page locks until keydrop home --unlock is run on the Mac.</p>`; on the strike that locks it, `<p>That was bad request {max} of {max} in 24 hours, so this page is now locked. To bring it back, run keydrop home --unlock on the Mac, then the launchctl kickstart line it prints.</p>`; counts as a bad request |
 
@@ -618,16 +613,15 @@ How the states fit together:
 - **Wrong user is S-REFUSED.** Someone the transport authenticates as anyone
   other than the owner gets a bare 404, the same as a wrong token or a wrong
   Host. Telling them "this link is for someone else" would confirm that the
-  link is live, so no implementation shows a distinct wrong-user screen. See
-  Q8.
+  link is live, so no implementation shows a distinct wrong-user screen.
 - **The owner's own bad link is S-BAD-LINK.** On home, a request that has
   already passed the identity check and is a strike under I10 is the owner's
   own browser on a replaced or mistyped bookmark. It gets S-BAD-LINK instead
   of S-REFUSED, so the owner learns the link is wrong and how close the
   lockout is. Anyone else still gets S-REFUSED first, so it confirms nothing
   to them. Every strike is logged with its count.
-- **Expired, cancelled and used need a live listener.** I7 closes the route
-  as soon as the page is done, so in the common case the owner sees S-GONE.
+- **Expired, cancelled and used need a live listener.** When the listener
+  stops under I7, the owner sees S-GONE.
   S-EXPIRED, S-CANCELLED and S-USED are shown only when a request arrives
   between the event and the teardown, or on a surface that stays up (vault,
   home), and only to the owner holding the right token. An implementation
@@ -880,9 +874,6 @@ A transport adapter MUST:
   verify a signed assertion where one is offered, and treat a bare header
   from a proxy reachable by anyone as unproven.
 
-A plain loopback page (opened in a browser on the machine, or through an
-`ssh -L` forward) is not on this list. See Q1 for why.
-
 ### 9.4 Not acceptable
 
 - A public URL with no authentication in front of it, including Tailscale
@@ -890,12 +881,15 @@ A plain loopback page (opened in a browser on the machine, or through an
   opened on a router.
 - A listener on `0.0.0.0` or a LAN address, with or without a token.
 - A loopback listener with no transport identity in front of it, including
-  "localhost only" and an SSH port forward (Q1).
+  "localhost only" and an SSH port forward. Local processes can access
+  loopback, and under Tailscale userspace networking, unclaimed tailnet
+  ports can forward there too. An SSH login proves who opened the tunnel
+  and supplies no per-request identity.
 - Plain HTTP across any network.
 - Any identity the client can set, such as a header passed through by a proxy
   that doesn't strip it, a query parameter or a cookie keydrop issued.
-- "The token is the authentication." A link pasted into a chat must be
-  useless to everyone except the owner.
+- "The token is the authentication." For clients connecting through the
+  transport, the link works only with the owner's verified identity.
 - A third-party paste or form service that holds the value, even briefly.
 
 ## 10. Conformance
@@ -981,8 +975,9 @@ reading each field back with `get --field`.
 A conformance report lists the implementation, its vault and transport
 adapters with versions, the OS, every check ID with pass, fail or not
 applicable (with the reason), and the date of the last manual round trip.
-Checks C-24 to C-27 are not applicable when the vault or home surface isn't
-offered, C-34 when home isn't, and C-30 to C-33 when `run` isn't.
+C-24 applies to the vault page. C-25 applies to any offered delete surface.
+C-26, C-27 and C-34 apply to home. C-30 through C-33 apply when `run` is
+offered.
 
 ## 11. Extending keydrop
 
@@ -1070,8 +1065,7 @@ Things to watch:
 
 ## 12. The reference implementation against this spec
 
-The reference keeps working as it is. These are the differences between it
-and the spec, for whoever brings it into line:
+The reference differs from the spec in the following ways.
 
 - **Item types.** The reference has typed items. `secret` and `credential`
   follow 5.2 and 5.3, with `request --type`, `--fields` and `--schema`, `get
@@ -1124,7 +1118,8 @@ and the spec, for whoever brings it into line:
   process checks route removal but exits 0 even when it cannot confirm it.
   `home --stop` also checks the route directly. It removes a route to the
   home backend on the same port in the mode recorded in `home.json`
-  (HTTPS by default), without consulting the ledger. If any route remains
+  (HTTPS by default), even when it has no ledger entry. This can remove
+  a route that keydrop did not create, contrary to I7. If any route remains
   on that port or serve status cannot be read, it exits 1.
 - **Home Fetch Metadata.** The first header controls the early cross-site
   and same-site refusal, even when another value follows. To count a strike,
@@ -1136,7 +1131,8 @@ and the spec, for whoever brings it into line:
   owner-identity check still applies. Home has no `--http`.
 - **States.** It answers S-EXPIRED only to a request in flight when the link
   ends, and has no S-CANCELLED or S-USED screens. Once a page is done it is
-  S-GONE, which this spec allows.
+  S-GONE. A request whose target revision changed returns 409 with
+  `The item changed. Ask for a new link.`, outside the §7.2 state table.
 - **Copy.** The vault confirm text says "keychain" (`It goes from the keychain
   for good.`, `Couldn't read the keychain.`). The spec says "vault" so the copy
   is the same everywhere. The home stop message says "on the Mac".
@@ -1179,7 +1175,8 @@ and the spec, for whoever brings it into line:
   with `origin: put` in `items.json`. If the current revision is missing or
   differs from the recorded revision, `put` refuses even with `--replace`.
   Its store lock is shared across state directories for the same vault
-  namespace.
+  namespace. Provenance is in an unauthenticated 0600 file owned by the
+  same user. Non-`put` writes clear it before changing the vault.
 - **`put` audit.** If writing the note fails after a verified store, `put`
   ends with a Python traceback and writes no audit line. If it can't find
   the login keychain, the size check fails first, so `put` reports the item
@@ -1200,18 +1197,6 @@ and the spec, for whoever brings it into line:
 These are decisions for the project owner. The spec marks where each one
 applies.
 
-- **Q1. Is a weaker transport ever allowed?** Localhost-only, an SSH forward,
-  or a LAN link with only the token. The spec currently refuses all three
-  (9.4), and the reference refuses `--local`. A loopback listener is not
-  private to the machine: under userspace networking, tailscaled forwards
-  unclaimed tailnet ports to loopback, so any tailnet peer can reach it, and
-  so can any local process. Nothing on the connection says who is on the
-  other end, so keydrop can't attribute a request to the owner (I3, T7) and
-  there is no mode that skips the identity check (C-17). An SSH forward ends
-  on the same loopback port and inherits the same problem; the SSH login
-  proves who opened the tunnel, not who sent the request. Allowing either
-  would need a transport-level proof of identity on each request, which
-  would make it an authenticated proxy (9.3) rather than localhost.
 - **Q2. Are credentials on by default?** The spec makes `secret` the only
   default type. Some harnesses will want credentials on out of the box.
 - **Q3. Do TOTP seeds belong in the same item as the password?** Keeping them
@@ -1221,10 +1206,6 @@ applies.
   The invariants don't currently forbid plaintext at rest, only plaintext in
   argv, logs and responses. Either the spec adds an at-rest invariant, or it
   allows env files with explicit policy and `0600` permissions.
-- **Q8. Should there be a wrong-user screen?** A distinct wrong-user
-  screen would be clearer for a user signed in to the wrong account. The reference shows non-owners a bare 404 on purpose, and the spec
-  keeps that. A middle ground is to show it only to an authenticated tailnet
-  user who also holds the right token.
 - **Q9. Should a long-lived surface show tombstones?** A home page that is up
   anyway could show S-USED or S-EXPIRED for recent one-shot tokens (stored as
   hashes) to the owner. That would replace most S-GONE cases with a clear
