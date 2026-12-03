@@ -184,9 +184,11 @@ the requester captures, is covered by I14, not I5.
 the submitted item. The page says "Stored" only after that comparison
 succeeds. A vault CLI's exit status is not evidence on its own.
 
-**I7. The page shuts down.** On a successful store, TTL, lockout, cancel,
-signal or crash, the listener exits and teardown attempts to close the
-route. Teardown counts only once the transport confirms the route is gone.
+**I7. The page shuts down.** The listener exits at TTL, lockout, cancel,
+signal or crash, and teardown attempts to close the route. A successful
+store also ends a one-shot request. Vault and home stay open after a
+successful store. Teardown counts only once the transport confirms the
+route is gone.
 Until then the record stays and a later sweep retries. Routes left by a
 killed process are candidates for that sweep, and only routes keydrop itself created
 are ever removed: every teardown, not just the orphan sweep, first checks the
@@ -214,9 +216,10 @@ lock the owner out.
 from the public internet without the transport authenticating the owner.
 Section 9 lists what this rules out.
 
-**I12. Policy is enforced before a link exists.** A request for a type or
-transport that policy disables is refused at the command line. No link is
-printed and no route is opened.
+**I12. Policy is enforced before a link exists.** The command line refuses
+a request for an item type or field disabled by policy. An implementation with configurable
+transport policy also refuses a request for a disabled transport. No link
+is printed and no route is opened.
 
 **I13. A file is a value, nothing more.** A field takes a file when it is
 marked `"input": "file"` (5.1), and then a file is the only way to fill it.
@@ -590,6 +593,11 @@ All dynamic text (item name, note, error) is HTML-escaped.
 
 ### 7.2 States
 
+For the home messages below and in §7.4, the implementation supplies
+`{unlock}` and `{restart}` instructions for the host and service manager.
+The macOS reference uses “run keydrop home --unlock on the Mac” and
+“run the launchctl kickstart line it prints”.
+
 | ID | When | HTTP | Body |
 |---|---|---|---|
 | S-FORM | owner, valid token, page open | 200 | the form for the type (7.3) |
@@ -606,7 +614,7 @@ All dynamic text (item name, note, error) is HTML-escaped.
 | S-USED | already stored, listener still up | 410 | `<h1>This link has already been used.</h1>` |
 | S-GONE | listener is down | none | connection refused, or the transport's own error |
 | S-REFUSED | wrong identity, wrong token, wrong Host, route not ours; any method but GET and POST, after the same checks | 404 | empty body |
-| S-BAD-LINK | home only: a wrong token, or any method but GET and POST, on a request that carries the owner's identity and is a strike under I10 | 404 | `<h1>This link isn't valid.</h1>` and `<p>It may be an old bookmark that keydrop home --new-link replaced, or mistyped. That was bad request {n} of {max} in 24 hours; at {max} this page locks until keydrop home --unlock is run on the Mac.</p>`; on the strike that locks it, `<p>That was bad request {max} of {max} in 24 hours, so this page is now locked. To bring it back, run keydrop home --unlock on the Mac, then the launchctl kickstart line it prints.</p>`; counts as a bad request |
+| S-BAD-LINK | home only: a wrong token, or any method but GET and POST, on a request that carries the owner's identity and is a strike under I10 | 404 | `<h1>This link isn't valid.</h1>` and `<p>It may be an old bookmark that keydrop home --new-link replaced, or mistyped. That was bad request {n} of {max} in 24 hours; at {max} this page locks until you {unlock}.</p>`; on the strike that locks it, `<p>That was bad request {max} of {max} in 24 hours, so this page is now locked. To bring it back, {unlock}, then {restart}.</p>`; counts as a bad request |
 
 How the states fit together:
 
@@ -730,7 +738,7 @@ These are OPTIONAL. When present, they use this copy.
 | end button (vault) | `Done, close this link` |
 | end button (home) | `Stop this page` |
 | after end (vault) | `Closed. The link is dead now.` |
-| after stop (home) | `Stopped. To bring it back, run keydrop home --unlock on the Mac, then the launchctl kickstart line it prints.` |
+| after stop (home) | `Stopped. To bring it back, {unlock}, then {restart}.` |
 | exists | `{name} already exists. Use Replace on it instead.` (the reference says `Rotate`) |
 | missing | `There's no {name}.` |
 | rate limited | `Too many changes in the last hour. Try again later.` |
@@ -856,7 +864,7 @@ A transport adapter MUST:
   `open` refuses a port the transport already routes, so a new page never
   takes over or shares another route. keydrop picks a different free port
   and tries again, and after a few tries refuses rather than drift onto a
-  port that doesn't match (the reference's `claim_port`).
+  port that doesn't match.
 - **T7.** Not depend on the page token for identity. The token is a second
   factor on top of T1 and T2.
 
@@ -1075,13 +1083,12 @@ The reference differs from the spec in the following ways.
   in 7.3. The vault's add and rotate forms carry the schema in a hidden
   `schema` field that the server re-validates; the request page carries none
   and refuses one.
-- **Partial adapter seam.** The pages and commands reach the keychain only
+- **Vault adapter.** The pages and commands reach the keychain only
   through `STORE`, a `KeychainVault` with the 8.1 methods plus `fits()`;
   `store` takes and `get` returns the encoded string, not `{type, fields}`,
   and `store` itself reads the item back, compares digests and checks the
-  type label, where 8.1 leaves that to keydrop; `list` returns a mapping from name to `{created, updated, type}`. The Tailscale calls
-  (`ts()`, `serve_*`, `route_ours`) are still called directly, so a second
-  transport would need the 9.1 split first.
+  type label, where 8.1 leaves that to keydrop. `list` maps names to
+  `{created, updated, type}`. The reference calls Tailscale directly.
 - **Page shell and copy.** Every page, the request and message pages
   included, uses the reference's own shell, and bare responses are
   `text/plain`. The request form labels a plain secret `Secret value`, adds
@@ -1106,7 +1113,13 @@ The reference differs from the spec in the following ways.
   resets on restart.
 - **Route start.** It starts listening once `tailscale serve` exits 0,
   without reading the route back first (3, step 2; 9.1 `open`). The route
-  is checked on every request.
+  is checked on every request. For ephemeral ports, selection skips ports
+  in a snapshot of Serve status. Unreadable status is treated as an empty
+  set, and startup does not recheck occupancy under the Serve lock before
+  opening the route (T6, C-28).
+- **Home CLI copy.** The replacement-link warning says each visit to the
+  old link counts. Only strike-eligible requests count, subject to the
+  auto-fetch exceptions in §7.2.
 - **Deadlines and teardown.** The read deadline bounds reading a request; a
   store that holds the lock can finish after the link ends. The one-shot
   page rechecks the TTL after taking the lock, before checking the target's

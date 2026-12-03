@@ -89,5 +89,12 @@ after it, is docs only).
 
 The control covers `tests/keydrop-test` only. It hit the same 5-second
 socket timeout at different steps across the three revisions. The home
-suite's first run missed two rate-limit checks and its rerun passed. These
+suite's first run missed two rate-limit checks, and its rerun timed out. These
 runs do not establish a load threshold for either suite.
+
+
+On 2 Dec, all four core suites passed from a clean export of `189df31`
+outside the pod sandbox. The passing suites were `keydrop-test`,
+`keydrop-home-test`, `keydrop-management-test` (77 tests) and
+`keydrop-review-test` (41 tests). That run did not include
+`tests/fill-login-test`.

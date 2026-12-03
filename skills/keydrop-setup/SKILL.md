@@ -105,29 +105,30 @@ and why. Get a yes before building anything.
 
 ## 3. Get an implementation in place
 
-**If the machine is macOS with Tailscale,** install the reference
-implementation:
+**If the approved vault is the macOS login keychain and the approved
+transport is Tailscale Serve,** install the reference implementation:
 
 1. Clone the repo, for example to `~/src/keydrop`.
 2. Follow the README's install block in the user's terminal. Have them fetch
    and resolve `$sha` and check the printed SHA. Use the README's installed
    SHA and blob check to choose the review base, falling back to Git's empty
    tree when the record is missing or the installed file fails the check.
-   Have the user read the whole-tree diff in their terminal. The README's
-   review command makes control bytes visible and wraps long lines. It
-   clears `$sha` if generating or displaying the review output fails.
-   If review fails or the diff adds a
-   `.gitattributes` file, stop.
-   Let the user answer the install prompt themselves. Only an exact `y`
-   installs the selected commit. The block records its SHA after checking
-   the installed bytes. Check that `~/.local/bin` is on PATH. After install,
-   have the user run the README's `merge --ff-only` in the same terminal
-   and then the repeatable checkout check, which reads the recorded SHA.
-   If either fails, stop before using the filler or installing Playwright.
+   Have the user finish reading the whole-tree diff in their terminal.
+   Leave the review to the user. Do not run it, relay it or summarize it.
+   The README's review command makes control bytes visible, wraps long
+   lines and clears `$sha` if it cannot generate or display the review.
+   Have the user decline if the diff adds a `.gitattributes` file.
+   Let the user answer the prompt. Only an exact `y` installs the selected
+   commit. After the block records the SHA and leaves `$sha` set, have
+   the user run the README's `merge --ff-only` in the same terminal and
+   then the repeatable checkout check. If the user declines or any review,
+   install, merge or checkout check fails, stop setup, tell the user and
+   run nothing from the checkout, including its tests.
 3. Create `~/.config/keydrop`, then write `~/.config/keydrop/config.json` with at least
    `{"owner_login": "<the login the user confirmed>"}`. `config.example.json`
    lists every key.
-4. Run `keydrop config` and check the output with the user.
+4. Add `~/.local/bin` to PATH as described in the README. Run
+   `"$HOME/.local/bin/keydrop" config` and check the output with the user.
 
 The reference has credentials and typed items, off by default. If the user
 wants them, turn them on in `policy.json` in the state dir, as the README's
@@ -172,23 +173,28 @@ stdin bytes before handing any value to a consumer.
    for a changed target. No automated test points at a real vault or
    transport.
 2. **One real round trip.** Get the user's approval before writing to the
-   real vault (SPEC §10.3). Choose a new name and a new nonsecret test
-   string for each run, for example distinct random suffixes on
-   `keydrop-smoke-` and `smoke-`. Check that the name is absent from
+   real vault (SPEC §10.3). Choose an enabled item type, a fresh test name
+   and fresh nonsecret test values that satisfy the fields' checks. Confirm
+   a supported way to delete the test item. If there is no cleanup method,
+   skip the write and report why. Check that the name is absent from
    `keydrop list` and `keydrop status` and stop if either check fails.
-   Set `name` and `expected` to those choices. Send the test string and
-   the link from `keydrop request "$name" --note "submit the test string"`.
-   If the command warns of an existing item, cancel the request and pick a
-   different name. Ask the user to report when the page says “Stored”.
-   Then compare the retrieved bytes without displaying them. The suffix
-   preserves any trailing newlines through command substitution.
+   Set `name` to the test name. For a plain secret, use
+   `keydrop request "$name" --note "submit the test string"`. For a typed
+   item, request the enabled type and fields you want to test. If the
+   command warns of an existing item, cancel and pick a different name.
+   Send the link and the test values, and ask the user to report when the
+   page says “Stored”. Compare the retrieved bytes without displaying
+   them. Set `expected` to the plain secret's test value. The suffix
+   preserves trailing newlines through command substitution.
 
        actual=$(keydrop get "$name" && printf .) && [ "$actual" = "$expected." ] && printf '%s\n' match
 
-   After a match, delete that exact test item using the implementation's
-   cleanup method. For the reference, have the user choose **Delete…**
-   for that item on the vault or home page. For credentials, do one round
-   trip per enabled optional field.
+   For a typed item, repeat the comparison with `get "$name" --field "$field"`
+   and the corresponding expected value for each submitted field. For
+   credentials, do one round trip per enabled optional field. After all
+   values match, delete the exact test item using the method you confirmed.
+   For the reference, have the user choose **Delete…** on the vault or home
+   page.
 3. **Report the results.** For a new implementation, use SPEC §10.4 to
    record adapters, versions, each check and the round trip. Claim full
    conformance only when every applicable check passes. For the reference,
@@ -271,7 +277,7 @@ When a task needs a secret you don't have:
    for you to capture.
 
        keydrop run openai-api-key -- some-command-that-reads-stdin
-       keydrop run staging-admin --field username --field password --field url -- \
+       "$HOME/.local/bin/keydrop" run staging-admin --field username --field password --field url -- \
          node ~/src/keydrop/contrib/fill-login.mjs --profile ~/.local/state/browser-profiles/staging-admin \
            --url https://staging.example.com/login
 
@@ -281,8 +287,8 @@ When a task needs a secret you don't have:
    (`~/src/keydrop` is the README's example), never a relative `contrib/...`,
    and if you don't know where the checkout is, ask; never work it out from
    the current directory. Run it only while the repeatable checkout check in the README's
-   Install section passes; the filler doesn't recheck
-   HEAD or `git status`. The README's "Filling a login
+   Install section passes. The example uses the reference install path.
+   For another install, use the verified absolute CLI path. The README's "Filling a login
    form with fill-login.mjs" covers the rest: the credential it needs, what
    its `signed in` does and doesn't prove, and where it finds Playwright.
    When the consumer needs the value in an environment variable instead, use

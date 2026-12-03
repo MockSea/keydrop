@@ -3,7 +3,7 @@
 <!--
   Template for the launchd agent that runs `keydrop home`, the always-on
   page. Render it with real values before loading; README.md, "The home
-  page under launchd", has the sed line. Placeholders:
+  page under launchd", has the rendering command. Placeholders:
 
     __LABEL__    the launchd label; must match launchd_label in keydrop's config
     __PYTHON__   absolute path to python3

@@ -63,13 +63,14 @@ fails, the block clears the selected SHA and skips the install prompt.
 Decline if the diff adds a `.gitattributes` file, which can change bytes
 during checkout.
 
-Enter exactly `y` to install the CLI from the reviewed commit. The block
+Finish reading the diff before entering exactly `y` to install the CLI.
+The pager can exit successfully before you reach the end. The block
 records the SHA after comparing the installed bytes with that commit. If
 the comparison or recording fails, the block clears the SHA and leaves any
 files already written in place. Add `~/.local/bin` to PATH.
 
-After a successful install, move the checkout to the reviewed commit in
-the same terminal.
+A nonempty `$sha` gates the checkout step. After a successful install,
+move the checkout to that commit in the same terminal.
 
     test -n "$sha" && git -C ~/src/keydrop merge --ff-only "$sha"
 
@@ -79,10 +80,14 @@ in any Bash or Zsh terminal.
     reviewed=$(cat ~/.local/share/keydrop/installed-sha) &&
     test -n "$reviewed" &&
     test "$(git -C ~/src/keydrop rev-parse --verify HEAD)" = "$reviewed" &&
+    blob=$(git -C ~/src/keydrop rev-parse --verify "$reviewed:keydrop") &&
+    installed=$(git -C ~/src/keydrop hash-object --no-filters ~/.local/bin/keydrop) &&
+    test "$installed" = "$blob" &&
     s=$(git -C ~/src/keydrop status --porcelain --untracked-files=all) &&
     test -z "$s"
 
-The checkout must be at the recorded commit and Git must report no changes.
+The installed CLI must match the recorded commit. The checkout must be at
+that commit and Git must report no changes.
 Inspect ignored files such as `node_modules/` and `package.json` yourself,
 and remove any you didn't create before installing Playwright. If a check
 fails, resolve the checkout issue before starting the filler.
@@ -255,8 +260,8 @@ line.
 
 By default every item is a single secret. To accept logins, turn the type on
 in `~/.local/state/keydrop/policy.json` by default. If you changed the state
-directory, run `keydrop config` and put `policy.json` in the displayed
-`state_dir`.
+directory, use the `state_dir` shown by `keydrop config`. Create that
+directory before saving `policy.json`.
 
     {"types_enabled": ["secret", "credential"],
      "credential_fields_enabled": ["url", "notes"]}
@@ -308,6 +313,19 @@ once the item's encoding and other fields are added:
        "required": true, "input": "file"},
       {"name": "key_id", "label": "Key ID", "kind": "text", "required": true},
       {"name": "team_id", "label": "Team ID", "kind": "text", "required": true}]'
+
+For the equivalent `--schema` request, save this object as `push-key.json`
+and run `keydrop request push-key --schema push-key.json`.
+
+    {
+      "service": "push-key",
+      "fields": [
+        {"name": "private_key", "label": "Private key", "kind": "secret",
+         "required": true, "input": "file"},
+        {"name": "key_id", "label": "Key ID", "kind": "text", "required": true},
+        {"name": "team_id", "label": "Team ID", "kind": "text", "required": true}
+      ]
+    }
 
 The file's name is never kept, and only UTF-8 text is accepted.
 
@@ -365,7 +383,7 @@ relies on (see "Storing a value from this machine").
 login form in a browser profile and submits it, so a person or a later
 check can confirm the profile is signed in:
 
-    keydrop run example-site --field username --field password --field url -- \
+    "$HOME/.local/bin/keydrop" run example-site --field username --field password --field url -- \
       node ~/src/keydrop/contrib/fill-login.mjs --profile ~/.local/state/browser-profiles/example-site \
         --url https://example.com/login
 
@@ -554,23 +572,36 @@ process.
 ### The home page under launchd
 
 `keydrop home` is the vault page without a TTL, meant to stay up. Before
-setting it up, clear `KEYDROP_*` overrides from both the shell and the
+running this first-time setup, clear `KEYDROP_*` overrides from both the shell and the
 launchd job's environment (including any set with `launchctl setenv`).
 Use a single-line `state_dir` with this block, which reads it from
 `keydrop config`. Use an absolute Python path because launchd has its own
 PATH. The block renders and validates the plist from the recorded install
-commit before minting the link and loading the job. Bookmark the link when it prints.
+commit before minting the link and loading the job. Run only one setup at a
+time. If the job is already loaded, use "Stopping and unlocking" below.
+Bookmark the link when it prints. If bootstrap fails after minting, keep
+that link while you resolve the launchd error.
 
     (
     set -e
-    config=$(keydrop config)
+    cli="$HOME/.local/bin/keydrop"
+    sha=$(cat ~/.local/share/keydrop/installed-sha)
+    test -n "$sha" && test "$(git -C ~/src/keydrop rev-parse --verify "$sha^{commit}")" = "$sha" || exit 1
+    blob=$(git -C ~/src/keydrop rev-parse --verify "$sha:keydrop")
+    installed=$(git -C ~/src/keydrop hash-object --no-filters "$cli")
+    test "$installed" = "$blob" || exit 1
+    config=$("$cli" config)
     label=$(printf '%s\n' "$config" | sed -n 's/^launchd_label  *//p')
     state=$(printf '%s\n' "$config" | sed -n 's/^state_dir  *//p')
     test -n "$label" && test -n "$state" || exit 1
+    domain="gui/$(id -u)"
+    launchctl print "$domain" >/dev/null
+    if launchctl print "$domain/$label" >/dev/null 2>&1; then
+        echo "LaunchAgent $label is already loaded" >&2
+        exit 1
+    fi
     python=$(command -v python3)
     case "$python" in /*) ;; *) exit 1 ;; esac
-    sha=$(cat ~/.local/share/keydrop/installed-sha)
-    test -n "$sha" && test "$(git -C ~/src/keydrop rev-parse --verify "$sha^{commit}")" = "$sha" || exit 1
     agents="$HOME/Library/LaunchAgents"
     mkdir -p "$agents" "$state"
     temp=$(mktemp -d "$agents/.keydrop.XXXXXXXX")
@@ -596,11 +627,11 @@ commit before minting the link and loading the job. Bookmark the link when it pr
         return value
 
     (directory / "job.plist").write_bytes(plistlib.dumps(render(job)))
-    ' "$temp" "$label" "$python" "$HOME/.local/bin/keydrop" "$state/home.launchd.log"
+    ' "$temp" "$label" "$python" "$cli" "$state/home.launchd.log"
     plutil -lint "$temp/job.plist"
-    keydrop home --new-link
+    "$cli" home --new-link
     mv "$temp/job.plist" "$agents/$label.plist"
-    launchctl bootstrap "gui/$(id -u)" "$agents/$label.plist"
+    launchctl bootstrap "$domain" "$agents/$label.plist"
     )
 
 After bootstrap, open the bookmarked HTTPS link as the tailnet owner and
@@ -640,7 +671,7 @@ hand while the page is up.
 If the link stops loading, `keydrop status` says whether the page is
 stopped or locked, and since when. The page also prints that reason to
 stderr (`home.launchd.log` under the plist above) before it exits, and
-`keydrop.log` in the state dir has a `strike n/5` line for each bad request.
+`keydrop.log` in the state dir has a `strike n/5` line for each counted strike under the home page rules below.
 
 `keydrop home --new-link` replaces the link without a restart. The old one
 stops working. A visit to it counts as a strike only under the home page
@@ -700,9 +731,10 @@ What it defends against:
   finish after the link's end.
 - **A loopback port left open to the tailnet.** Under userspace networking,
   tailscaled forwards tailnet traffic to `127.0.0.1:<same port>` when serve
-  doesn't claim it. keydrop uses the same port on both sides, listens only
-  after the route exists, and checks on every request that the route is
-  still its own, exiting if not.
+  doesn't claim it. keydrop uses the same port on both sides, starts listening
+  after Serve reports success, and checks on each request that the route
+  is its own. Startup port selection uses a snapshot of Serve status,
+  with the limits listed in SPEC §12.
 - **Leftover routes.** On every exit path the process can catch (a
   finished page, TTL, lockout, cancel, SIGTERM, SIGINT, SIGHUP, an
   exception), keydrop tries to remove its route and counts it removed only
@@ -757,33 +789,15 @@ doc that shows its command:
 
     tests/fill-login-test
 
-No suite touches a real keychain or a real tailnet. `security` is a fake
-(`tests/fakes.py`) that keeps items in a JSON file, and `tailscale` is a stub
-that keeps the serve config in another JSON file. `keydrop-test` and
-`keydrop-home-test` run pages on 127.0.0.1 ports, send the headers serve
-would set, and spawn background processes. `keydrop-review-test` binds no
-port: it sends each request over a socket pair straight into the page's
-handler. `keydrop-management-test` uses no sockets. `keydrop-home-test` also
-needs `plutil`, `git` and `/usr/sbin/lsof`. Its install case runs the
-README's install block with `less` writing into a pipe, so it checks the
-diff the block prints and its install prompt, not paging in a terminal.
+The suites use a fake keychain and a stub Tailscale configuration.
+The request and home suites need loopback ports and background processes.
+The management suite needs a PTY. The home suite also needs `plutil`, `git`,
+and `/usr/sbin/lsof`.
 
-`tests/fill-login-test` always scans the command examples in `README.md`,
-`SPEC.md`, `CONTRIBUTING.md`, the skill and the filler's own header for a
-filler path that isn't absolute (a scan of example lines, not a shell
-parser). Without Node it skips everything else. With Node it checks the
-filler's argument and input refusals; its refusal of its own file when it
-holds a control or non-ASCII byte or sits outside a git checkout (a copy, or
-a tracked symlink to one); its refusal of checkouts that track non-ASCII
-paths, a `.gitattributes`, `node_modules` or npm files (in several letter
-cases), or whose `.gitattributes` rules rewrite the filler on disk; and that a
-`node_modules/playwright` in the directory it's started from isn't loaded
-when that directory isn't on the lookup path. Its browser cases (refusals on
-a local page, and a successful fill and submit) run whenever a Playwright
-package resolves the way the filler looks it up. That probe only resolves
-the package; it doesn't launch a browser, so with Playwright but no
-Chromium those cases fail. A run with the browser cases skipped covers a doc
-change; a change to the filler's code needs them run.
+The filler suite always checks example paths. It needs Node for the rest
+of its checks and runs browser cases when Playwright resolves. Those
+cases need Chromium installed. For docs changes the browser cases may
+be skipped. For filler code changes, run them.
 
 The fakes copy today's output formats, so after a macOS or Tailscale upgrade,
 do one request by hand.

@@ -56,7 +56,9 @@ only: open an issue first.
 
 ## How contributions are reviewed
 
-Reviewers use the checks relevant to the changes.
+Reviewers use the checks relevant to the changes. Existing reference
+deviations documented in SPEC section 12 may remain when the change
+leaves them alone. Identify each deviation the change affects.
 
 - **The invariants.** Each one in `SPEC.md` section 4 still holds, for every
   item type, vault and transport the change touches.
