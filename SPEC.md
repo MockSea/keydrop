@@ -115,8 +115,10 @@ In words:
    stdin, and doesn't print it anywhere else.
 
 A request also ends on TTL, on too many bad requests, on cancel, and on any
-signal or crash. Each of those paths closes the route; for a process killed
-outright, the next reap closes it (I7).
+signal or crash. Every one of those paths tries to close the route and keeps
+its record for a retry until the transport confirms the route is gone, except
+a kill the process can't catch (SIGKILL): that route is left for the next
+sweep (I7).
 
 ### Optional surfaces
 
@@ -142,10 +144,11 @@ closed. A replayed link gets no form.
 
 **I2. Bounded lifetime.** Every request link has a TTL. The default is 15
 minutes and the maximum is 1 hour. When it passes, the route is closed, and
-a request still arriving or waiting to write stores nothing. Every request
-also has its own deadline for its whole duration, however slowly its bytes
-arrive, so one client can't hold a page past its TTL. The home page is the
-one exception and replaces the TTL with I10's lockout and rate limit.
+a request still arriving or still waiting for the store lock stores nothing.
+A write that already holds the store lock when the TTL passes may still
+complete. Reading every request also has its own deadline, however slowly
+its bytes arrive, so one client can't hold a page past its TTL. The home page is
+the one exception and replaces the TTL with I10's lockout and rate limit.
 
 **I3. Only the owner can submit.** Every request, of every method, to every
 path, is refused unless the transport has proven that the connecting identity
@@ -180,9 +183,10 @@ the submitted item. The page says "Stored" only after that comparison
 succeeds. A vault CLI's exit status is not evidence on its own.
 
 **I7. The page shuts down.** On a successful store, TTL, lockout, cancel,
-signal or crash, the route is closed and the listener exits. Teardown counts
-only once the transport confirms the route is gone. Routes left by a killed
-process are found and removed later, and only routes keydrop itself created
+signal or crash, the listener exits and teardown attempts to close the
+route. Teardown counts only once the transport confirms the route is gone.
+Until then the record stays and a later sweep retries. Routes left by a
+killed process are candidates for that sweep, and only routes keydrop itself created
 are ever removed: every teardown, not just the orphan sweep, first checks the
 route still points where keydrop pointed it, and leaves it alone if not. A
 teardown that can't read the transport's state keeps its record and retries.
@@ -196,13 +200,12 @@ request confirms the route still points at this listener and is not exposed
 more widely than it was opened (for Tailscale, Funnel off). If it cannot
 confirm that, it answers a bare 404 and the page exits.
 
-**I10. Strikes only from the owner.** On any surface that persists a
-lockout, a bad request only counts as a strike when it carries the owner's
-proven identity and exactly one `Sec-Fetch-Site` header whose value is
-`same-origin` or `none`. A failure on a request with that header absent,
-empty or repeated is never a strike, so a non-browser client, or a page that
-sends no Fetch Metadata, cannot spend the owner's strikes. Such a request
-with the right token is still served. A stranger or a cross-site page cannot
+**I10. Strikes only from the owner.** On any surface that persists a lockout,
+a bad request only counts as a strike when it carries the owner's proven
+identity and exactly one `Sec-Fetch-Site` header whose value is `same-origin`
+or `none`. A request with that header absent, empty or repeated never
+counts as a strike, so a non-browser client, or a page that sends no Fetch
+Metadata, cannot spend the owner's strikes. A stranger or a cross-site page cannot
 lock the owner out.
 
 **I11. No public, unauthenticated exposure.** The page is never reachable
@@ -314,7 +317,9 @@ A login for a site or service.
 The requester chooses which optional fields the page shows with
 `--fields totp,url,notes`. Fields it doesn't ask for are not rendered.
 `notes` here are part of the item and are secret. They are separate from the
-requester's `--note`, which is shown on the page and is not secret.
+requester's `--note`, which is shown on the page and is not secret: an
+implementation MAY store it in plain text, and tells users not to put
+secrets in it.
 
 `get <name>` on a credential MUST require `--field <id>` and prints that one
 field. It never prints all fields at once, so a careless `get` cannot dump a
@@ -395,17 +400,20 @@ request (bad name, disabled type, invalid TTL, policy), 3 for a vault or
 transport failure. `run` has its own table (6.2). `--ttl` accepts `<n>s`,
 `<n>m` or `<n>h`.
 
+The reference implementation differs from this table on `list`, `config`,
+`--ttl` and exit status; section 12 lists each difference.
+
 No command takes a value as an argument or from an environment variable.
 
 The reference adds, beyond this contract:
 
-- `request <name> --type <template>` or `--template <name>` proposes a
+- `request <name> --type <template>` or `--template <service>` proposes a
   built-in field set (`api-key`, `username-password`, `aws` and others);
   `--fields '<JSON list>'` or `--schema <file>` proposes custom fields. The
   request page shows exactly those fields: the owner can't add, remove or
   change one there, and a submit that carries a schema of its own is refused
-  as S-BAD-FORM. Editing fields is part of the vault page's add and rotate
-  forms only. A bare name that
+  as S-BAD-FORM. Editing fields is part of the add and rotate forms on the
+  vault and home pages only. A bare name that
   matches a multi-field template proposes it only when credentials are
   enabled.
 - `list` prints names only, one per line, for scripts; `list --long` adds
@@ -433,7 +441,10 @@ this machine (section 1).
 
 - The value never touches argv or stdout. `--generate` makes it inside
   keydrop from a CSPRNG; `--stdin` reads it from stdin (a no-echo prompt at a
-  terminal). Any other argument is refused without being echoed. On success
+  terminal). The reference drops one trailing line ending (`\n` or `\r\n`)
+  from piped input, then applies form validation. A plain secret loses
+  leading and trailing whitespace. A credential password keeps its
+  remaining whitespace. Any other argument is refused without being echoed. On success
   `put` prints `stored <name>`, or `replaced <name>` when it overwrote an
   item, plus in brackets the username when one was given, `website kept`,
   and the type change when a replace turned a secret into a credential or
@@ -626,9 +637,9 @@ How the states fit together:
 - **Bad requests.** S-REFUSED (except a wrong Host, and a route that is no
   longer ours, which ends the page instead), S-BAD-LINK, S-BAD-FORM, S-TOO-BIG and a
   refused form token count toward I4's limit, under I10's rules on a
-  surface that persists a lockout. Browser auto-fetches of `/favicon.ico`,
-  `/apple-touch-icon*.png` and `/robots.txt` get S-REFUSED and are not
-  strikes.
+  surface that persists a lockout. Browser auto-fetches get S-REFUSED and do not count as strikes.
+  The reference matches any path starting with `/favicon`,
+  `/apple-touch-icon` or `/robots.txt`.
 
 ### 7.3 Forms
 
@@ -761,9 +772,11 @@ delete(name)       -> ok | not_found | error(reason)
 ```
 
 - `max_bytes` is the largest encoded item `store` accepts, exactly, not an
-  estimate. The page shows it as the limit next to each file input. A file
-  within it can still be refused once the other fields are counted, which
-  the whole-item check (I13) does after every file is read.
+  estimate. The page shows the smaller of it and the field's own `max` as
+  the limit next to each file input. That limit is for the file alone: the
+  whole encoded item (the file, the other fields and the 5.4 envelope) must
+  also fit, and that is checked after the upload, so a file under the shown
+  limit can still be refused for size.
 - `item` is `{type, fields}`. For adapters without native types it is
   encoded per 5.4 before it reaches the store.
 - `store` is followed by `get` and a digest comparison (I6). The adapter
@@ -895,12 +908,11 @@ never touches a real store or a real network.
 
 The reference implementation's suites (`tests/keydrop-test`,
 `tests/keydrop-home-test`, `tests/keydrop-management-test` and
-`tests/keydrop-review-test`) cover most of these checks. They are mostly
-white-box Python: they import `keydrop` and call its functions. The `run`
-checks (C-30 to C-33) also start the CLI in subprocesses. A reusable suite
-would run the checks against a command and a port instead (Q12); the
-reference suites are the worked example for each check, listed in the last
-column.
+`tests/keydrop-review-test`) cover most of these checks. They are mixed:
+they import `keydrop` and call its functions, and they also run the CLI as a
+subprocess and send HTTP requests to pages on loopback. Because of the
+imports, another implementation can't run them as they are (Q12). They are
+the worked example for each check, listed in the last column.
 
 ### 10.1 Test doubles
 
@@ -1102,10 +1114,23 @@ and the spec, for whoever brings it into line:
   without reading the route back first (3, step 2; 9.1 `open`). The route
   is checked on every request.
 - **Deadlines and teardown.** The read deadline bounds reading a request; a
-  store started before the link ends can finish after it. A teardown that
-  isn't confirmed keeps its record and is retried on every reap. `home
-  --stop` and a page's own teardown remove a route on their port by its
-  shape, without the ledger.
+  store that holds the lock can finish after the link ends. The one-shot
+  page rechecks the TTL after taking the lock, before checking the target's
+  revision. Vault add, rotate and delete can reach the mutation after TTL
+  once they hold the lock. A teardown that isn't confirmed keeps its record
+  and is retried on reap. A page's own teardown matches the route's shape
+  and HTTP or HTTPS mode without consulting the ledger.
+- **Home stop.** The Stop button answers before teardown. The serving
+  process checks route removal but exits 0 even when it cannot confirm it.
+  `home --stop` also checks the route directly. It removes a route to the
+  home backend on the same port in the mode recorded in `home.json`
+  (HTTPS by default), without consulting the ledger. If any route remains
+  on that port or serve status cannot be read, it exits 1.
+- **Home Fetch Metadata.** The first header controls the early cross-site
+  and same-site refusal, even when another value follows. To count a strike,
+  the strike check requires exactly one eligible header (I10).
+- **Names.** The parsers for `request` and `put` treat an argument beginning
+  with a hyphen as a flag even though 5.6 permits such names.
 - **Plain HTTP.** `request --http` and `vault --http` serve over `tailscale
   serve --http` inside the tailnet, which T3 and 9.4 rule out. The
   owner-identity check still applies. Home has no `--http`.
@@ -1144,18 +1169,31 @@ and the spec, for whoever brings it into line:
   bad name on `get`, a `--note` over 200 characters, a missing name on
   `request`, and an empty `put --stdin`; and vault and transport failures
   that section 6 puts at 3. Ctrl-C at `put --stdin`'s prompt exits 130.
+  Running with no command prints usage and exits 2 before config validation.
   Usage errors also split: an unknown command prints one line and exits 2,
   bad `get`, `list`, `status`, `cancel` or `config` arguments print the usage and exit
   2, bad `run` arguments print a one-line error and exit 2, and bad
   `request`, `vault` and `home` arguments print a one-line error and exit 1.
+- **`put` provenance.** The reference binds replacement permission to the
+  current write revision reported by the vault. It records that revision
+  with `origin: put` in `items.json`. If the current revision is missing or
+  differs from the recorded revision, `put` refuses even with `--replace`.
+  Its store lock is shared across state directories for the same vault
+  namespace.
 - **`put` audit.** If writing the note fails after a verified store, `put`
   ends with a Python traceback and writes no audit line. If it can't find
   the login keychain, the size check fails first, so `put` reports the item
   as too long for the keychain, exits 2 and writes no audit line.
+- **`list`.** The default is names only, one per line. `list --long` adds
+  the type and timestamps.
+- **`--ttl`.** The reference also accepts bare seconds, with a range of
+  1 through 3,600 seconds.
 - **`config`.** It prints the config keys in effect, not the policy or the
   adapters section 6 asks for. The adapters are fixed (login keychain,
   `tailscale serve`); the policy is `policy.json` in the state directory.
-- **Tests.** The suites are mostly white-box (10, intro).
+- **Tests.** The suites mix imports of reference code, subprocess CLI
+  calls and loopback HTTP. The imports tie them to this implementation
+  (10, intro).
 
 ## 13. Open questions
 
@@ -1179,16 +1217,10 @@ applies.
 - **Q3. Do TOTP seeds belong in the same item as the password?** Keeping them
   together means one stolen item gives both factors. Splitting them means two
   requests.
-- **Q4. How should `get` address fields?** The spec uses `--field`. An
-  alternative is `name/field`, which would need `/` reserved in names.
 - **Q5. Can an env file be a vault?** It keeps values in plaintext on disk.
   The invariants don't currently forbid plaintext at rest, only plaintext in
   argv, logs and responses. Either the spec adds an at-rest invariant, or it
   allows env files with explicit policy and `0600` permissions.
-- **Q6. Are requester notes secret?** The reference stores them in plain JSON
-  and tells users not to put secrets in them. The spec keeps that.
-- **Q7. Are the vault and home pages part of the core?** The spec makes both
-  OPTIONAL.
 - **Q8. Should there be a wrong-user screen?** A distinct wrong-user
   screen would be clearer for a user signed in to the wrong account. The reference shows non-owners a bare 404 on purpose, and the spec
   keeps that. A middle ground is to show it only to an authenticated tailnet
@@ -1210,9 +1242,6 @@ applies.
 - **Q12. How is conformance proven for other languages?** Either the
   reference suites get a black-box mode (run a command, talk HTTP to a port),
   or each implementation ports the checks and publishes a report per 10.4.
-- **Q13. Names across vaults.** Some stores are case-insensitive or treat `.`
-  specially. The spec fixes one name set and makes adapters refuse to start
-  if they can't hold it.
 
 ## 14. Contributing
 

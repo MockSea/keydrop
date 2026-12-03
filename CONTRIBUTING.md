@@ -45,6 +45,13 @@ before writing anything public.
 
 Small fixes (typos, broken links, clearer wording) can skip the issue.
 
+A change to docs only (`README.md`, `SPEC.md` wording, this file, the skill)
+needs no conformance report and no round trip. If it describes a command, a
+flag or the reference's behaviour, check the wording against `keydrop` and
+its suites, and say in the pull request how you checked. A change to the
+spec's rules (an invariant, a check, the command interface) is not docs
+only: open an issue first.
+
 ## How contributions are reviewed
 
 Every pull request is checked for:
@@ -61,8 +68,9 @@ Every pull request is checked for:
 - **The UX contract.** Pages use the shell, copy and states in section 7.
   New copy goes into the spec first so every implementation can share it.
 - **The code.** Readable, small, with tests for the new behaviour. The
-  reference implementation stays one file with no dependencies beyond the
-  Python standard library.
+  reference implementation stays one file with no third-party Python
+  packages: the standard library only. At run time it calls the `security`
+  and `tailscale` command-line tools.
 
 What gets declined:
 

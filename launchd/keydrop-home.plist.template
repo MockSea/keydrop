@@ -2,8 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   Template for the launchd agent that runs `keydrop home`, the always-on
-  page. Render it with real values before loading; README.md, "Running the
-  home page under launchd", has the sed line. Placeholders:
+  page. Render it with real values before loading; README.md, "The home
+  page under launchd", has the sed line. Placeholders:
 
     __LABEL__    the launchd label; must match launchd_label in keydrop's config
     __PYTHON__   absolute path to python3
@@ -11,12 +11,13 @@
                  expanded). An installed copy, not a git checkout, so launchd
                  runs the commit you installed and not whatever is checked
                  out. That is only the version you reviewed if you installed
-                 the way README.md, "Install", describes: read the log, then
+                 the way README.md, "Install", describes: read the diff, then
                  install that exact commit.
     __LOG__      absolute path for launchd's stdout/stderr log
 
-  keydrop reads its settings from ~/.config/keydrop/config.json, so there
-  is no EnvironmentVariables block.
+  keydrop reads its settings from ~/.config/keydrop/config.json, so this
+  template sets no EnvironmentVariables. keydrop still honours any KEYDROP_*
+  variable the job inherits (launchctl setenv, say), so keep those unset.
 
   KeepAlive only on failure: a lockout, the stop flag and the page's Stop
   button all exit 0, so launchd leaves it down until you unlock it and
