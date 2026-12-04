@@ -32,7 +32,9 @@ before writing anything public.
    machine with a throwaway name.
 4. **Open a pull request** that links the issue and includes:
    - the code, with its fakes or stubs;
-   - a conformance report in the shape of section 10.4;
+   - for implementation or normative spec changes, a conformance report
+     in the shape of section 10.4. For reference changes, identify any
+     affected deviation in section 12;
    - the side effects of the vault or transport tool you found (history,
      sync, caches, prompts);
    - for changes to the reference implementation, all four core test suites
@@ -45,14 +47,25 @@ before writing anything public.
 
 Small fixes (typos, broken links, clearer wording) can skip the issue.
 
+A change to docs only (`README.md`, `SPEC.md` wording, this file, the skill)
+needs no conformance report and no round trip. If it describes a command, a
+flag or the reference's behaviour, check the wording against `keydrop` and
+its suites, and say in the pull request how you checked. A change to the
+spec's rules (an invariant, a check, the command interface) is not docs
+only: open an issue first.
+
 ## How contributions are reviewed
 
-Every pull request is checked for:
+Reviewers use the checks relevant to the changes. Existing reference
+deviations documented in SPEC section 12 may remain when the change
+leaves them alone. Identify each deviation the change affects.
 
 - **The invariants.** Each one in `SPEC.md` section 4 still holds, for every
   item type, vault and transport the change touches.
-- **Conformance.** The checks in section 10 pass, and the report says which
-  ones don't apply and why.
+- **Conformance.** For implementation or normative spec changes, the
+  report gives the section 10 results and explains which checks are
+  inapplicable. Reference changes also account for affected section 12
+  deviations.
 - **Security review.** Anything that touches a vault adapter, a transport
   adapter, the page, request handling or teardown gets a security review
   before it's merged. Expect questions about what happens when things fail:
@@ -61,8 +74,9 @@ Every pull request is checked for:
 - **The UX contract.** Pages use the shell, copy and states in section 7.
   New copy goes into the spec first so every implementation can share it.
 - **The code.** Readable, small, with tests for the new behaviour. The
-  reference implementation stays one file with no dependencies beyond the
-  Python standard library.
+  reference implementation stays one file with no third-party Python
+  packages: the standard library only. At run time it calls the `security`
+  and `tailscale` command-line tools.
 
 What gets declined:
 

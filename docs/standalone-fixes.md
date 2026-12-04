@@ -87,11 +87,14 @@ after it, is docs only).
 | `tests/keydrop-home-test` (rerun, new clone at 586459e) | 1, 295 s: `socket.timeout: timed out` |
 | Control: `tests/keydrop-test` in the same clean environment at `e824563` (origin/main), `2701b06` and `586459e` | 1, 1, 1 (load 15 to 24); each a `socket.timeout` from the 5-second HTTP timeout, at different steps (test lines 676, 676, 984) |
 
-Both first-run failures are the load flake the repo's test notes describe
-(5-second HTTP timeout; `test_flood`'s two rate-limit checks); other test
-suites were running on the same machine at the time. The only change since
-`2701b06`, where all four suites passed, is comments and the module
-docstring: the parsed code of `keydrop` is identical and `tests/` is
-unchanged. origin/main fails the same way under the same load, and the
-failing step moves between runs. keydrop-test and keydrop-home-test still
-need a clean run on a quiet machine (load under about 15) before merge.
+The control covers `tests/keydrop-test` only. It hit the same 5-second
+socket timeout at different steps across the three revisions. The home
+suite's first run missed two rate-limit checks, and its rerun timed out. These
+runs do not establish a load threshold for either suite.
+
+
+On 2 Dec, all four core suites passed from a clean export of `189df31`
+outside the pod sandbox. The passing suites were `keydrop-test`,
+`keydrop-home-test`, `keydrop-management-test` (77 tests) and
+`keydrop-review-test` (41 tests). That run did not include
+`tests/fill-login-test`.

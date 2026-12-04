@@ -28,125 +28,88 @@ it doesn't match the spec yet.
 - macOS. The vault is the login keychain, driven through `/usr/bin/security`.
 - Tailscale, with `tailscale serve` available to your user and HTTPS
   certificates enabled for the tailnet (admin console, DNS, HTTPS
-  Certificates). Without certificates, every page refuses to start unless
-  you pass `--http`, and the home page doesn't run at all.
+  Certificates). The setup requires HTTPS. The reference-only `--http` flag
+  for `request` and `vault` uses plain HTTP and falls outside SPEC §9.4.
 - python3 (3.9 or later).
 
 ## Install
 
-Clone the repo somewhere (these examples use `~/src/keydrop`). Installing
-and upgrading are the same steps: fetch, read what changed, then install
-exactly the commit you read.
+Run the install and checkout blocks in the same Bash or Zsh terminal.
+For a first install, clone the repository to the path used below.
 
-    mkdir -p ~/.local/bin
-    sha= && git -C ~/src/keydrop fetch -q origin && sha=$(git -C ~/src/keydrop rev-parse --verify -q 'origin/main^{commit}') && echo "$sha"
-    d=$(mktemp) && git -C ~/src/keydrop diff --text --no-textconv --no-ext-diff --no-renames HEAD "$sha" > "$d" && LC_ALL=C cat -vt "$d" | fold -w "$(tput cols || echo 80)" | less -+S || sha=; rm -f "$d"
-    t=; test -n "$sha" && { test ! -d ~/.local/bin/keydrop || { echo '~/.local/bin/keydrop is a directory; not installing' >&2; false; }; } && printf 'install %s? [y/N] ' "$sha" && IFS= read -r a && test "$a" = y && t=$(mktemp) && git -C ~/src/keydrop show "$sha":keydrop > "$t" && install -m 0755 "$t" ~/.local/bin/keydrop && cmp -s "$t" ~/.local/bin/keydrop || sha=; test -z "$t" || rm -f "$t"
+    git clone https://github.com/MockSea/keydrop.git ~/src/keydrop
 
-The line beginning `sha=` leaves `$sha` empty unless the fetch and the
-lookup both succeed. The `diff` line empties it again if `mktemp`, git or
-the pager fails. By default it doesn't check `cat` or `fold`, since the
-pipeline's status is the pager's (with `pipefail` set, theirs counts too).
-The last line installs nothing when `$sha` is empty. When `$sha` is set,
-it checks before asking: if `~/.local/bin/keydrop` is a directory or a link
-to one, it says so and installs nothing, since `install` would put the file inside it and
-succeed. Otherwise it asks `install <sha>? [y/N]` and installs only if the
-answer `read` returns is `y`, so quitting the pager on a diff you don't like
-and answering anything else installs nothing. After installing it compares
-`~/.local/bin/keydrop` with the commit's `keydrop` (`cmp`). If that
-comparison fails, for any reason, it empties `$sha` so the merge is skipped,
-and it undoes nothing: whatever `install` wrote stays where it is. For
-example, if you answered `y` after the path became a directory while the
-prompt was open, `install` copied a file into that directory and the copy
-stays there. Whenever it doesn't install, it empties `$sha`, so the `merge`
-below does nothing. Afterwards it tries to remove its temporary
-file, and that attempt never changes `$sha`, whether or not it works. It
-starts by emptying `$t`, so it only targets the path this run's `mktemp`
-returned, never one left in `$t` by an earlier run. The
-`diff`
-line is the review: the net change between the commit your checkout is on
-and `$sha`, as changed lines with some context, in every file that differs,
-including `keydrop`, `contrib/` and top-level files such as `.npmrc` or
-`package.json` that npm and Node read. It writes the diff to a temporary
-file first, so if git fails you get its error and no pager, rather than an
-empty pager that looks like "nothing changed". The flags print every file
-as text, so a `.gitattributes` in the commit can't reduce a file to "Binary
-files differ", and print a renamed file as a deletion and an addition, so
-its content shows. `cat -vt` prints control and non-ASCII bytes, tabs
-included, as visible `^[`, `^I` and `M-` sequences, so an escape code in a
-file can't hide a line from you in the terminal. `fold` breaks every line
-at your terminal's width (`tput cols`, or 80 if that fails), and `less -+S`
-turns off a `-S` in your `LESS` setting, so a line padded out past the edge
-of the screen wraps instead of hiding its end. The two cover different
-cases: `fold` still holds if you type `-S` while reading, and `-+S` holds
-when line numbers (`-N`) take some of the width. Typing `-S` with line
-numbers on, or narrowing the window while reading, can still hide the last
-columns of a line. The diff shows each file as
-git stores it, which is not always the bytes a checkout writes: a
-`.gitattributes` rule (such as `working-tree-encoding`, `eol`, `ident` or an
-lfs filter) changes them on checkout. keydrop tracks no `.gitattributes`, so
-if the diff adds one, don't install that commit (the filler refuses a
-checkout that tracks one anywhere). The diff compares two
-commits, so it shows only what changed between them: it says nothing about
-local edits or a commit HEAD moved to without this review. If you finished these
-steps last time, the checkout is on the commit you installed then. On a
-first install the diff shows at most what landed since you cloned, so read
-the whole tree instead, as additions: replace `HEAD` in the `diff` line with
-`4b825dc642cb6eb9a060e54bf8d69288fbee4904`, git's empty tree. The last line installs `$sha`, the commit you read, not whatever
-`origin/main` points at by then, and never the working tree, so a branch, an
-uncommitted edit or a push that lands while you're reading can't end up
-installed. `~/.local/bin` needs to be on your PATH.
+For installs and upgrades, fetch, review and install the selected commit.
 
-Then move the checkout to `$sha` and check it, so the next review starts
-from what's installed:
+    {
+    sha= && mkdir -p ~/.local/bin ~/.local/share/keydrop && git -C ~/src/keydrop fetch -q origin && sha=$(git -C ~/src/keydrop rev-parse --verify -q 'origin/main^{commit}') && echo "$sha"
+    old=$(cat ~/.local/share/keydrop/installed-sha 2>/dev/null) || old=
+    blob=; test -z "$old" || blob=$(git -C ~/src/keydrop rev-parse --verify "${old}^{commit}:keydrop" 2>/dev/null) || blob=
+    if [ -z "$old" ] || [ -z "$blob" ] || [ "$blob" != "$(git -C ~/src/keydrop hash-object --no-filters ~/.local/bin/keydrop 2>/dev/null)" ]; then old=4b825dc642cb6eb9a060e54bf8d69288fbee4904; fi
+    d=; test -n "$sha" && d=$(mktemp -d "${TMPDIR:-/tmp}/keydrop.XXXXXXXX") && git -C ~/src/keydrop diff --no-color --text --no-textconv --no-ext-diff --no-renames "$old" "$sha" > "$d/diff" &&
+    (set -o pipefail; LC_ALL=C cat -vt "$d/diff" | fold -w "$(tput cols || echo 80)") > "$d/display" &&
+    less -+S "$d/display" || sha=
+    test -z "$d" || rm -f "$d/diff" "$d/display"
+    test -z "$d" || rmdir "$d"
+    t=; test -n "$sha" && { test ! -d ~/.local/bin/keydrop || { echo '~/.local/bin/keydrop is a directory; not installing' >&2; false; }; } &&
+    printf 'install %s? [y/N] ' "$sha" && IFS= read -r a && test "$a" = y &&
+    { s=$(git -C ~/src/keydrop status --porcelain --untracked-files=all) &&
+      test -z "$s" && git -C ~/src/keydrop merge-base --is-ancestor HEAD "$sha" ||
+      { echo 'Install requires a clean checkout whose HEAD is at or behind the reviewed commit' >&2; false; }; } &&
+    t=$(mktemp "${TMPDIR:-/tmp}/keydrop.XXXXXXXX") && git -C ~/src/keydrop show "$sha":keydrop > "$t" &&
+    install -m 0755 "$t" ~/.local/bin/keydrop && cmp -s "$t" ~/.local/bin/keydrop &&
+    printf '%s\n' "$sha" > ~/.local/share/keydrop/installed-sha || sha=
+    test -z "$t" || rm -f "$t"
+    }
 
-    test -n "$sha" && git -C ~/src/keydrop merge --ff-only "$sha"
-    test "$(git -C ~/src/keydrop rev-parse HEAD)" = "$sha" && s=$(git -C ~/src/keydrop status --porcelain --untracked-files=all) && test -z "$s"
+Review the whole-tree diff, including the CLI, the launchd template, the
+filler and its checkout dependencies. The recorded commit is the review
+base if its CLI blob matches the installed file. On first install, or if
+that check fails, review the whole tree as additions. The display makes
+control bytes visible and wraps long lines. If staging or paging the diff
+fails, the block clears the selected SHA and skips the install prompt.
+Decline if the diff adds a `.gitattributes` file, which can change bytes
+during checkout.
 
-The `merge` is a one-time step. It runs only when `$sha` is set, which
-after the install line means the install succeeded. It moves the checkout forward to `$sha`,
-fails if the checkout has diverged from `$sha`, and does nothing if the
-checkout already contains `$sha`. The `test` line is the check to repeat:
-it fails unless `$sha` is set and HEAD is exactly `$sha`, `git status` succeeds, and it prints
-nothing: no staged change, no tracked file that git sees as edited, and no
-untracked file outside git's excludes (`.gitignore`, `.git/info/exclude` and
-your global excludes file). `--untracked-files=all` overrides a
-`status.showUntrackedFiles=no` setting. git compares a file after its own
-checkout conversions, so it can call a file clean whose bytes on disk differ from the index; the filler
-checks its own bytes without conversions. Ignored files (`node_modules/`,
-`package.json`, `package-lock.json`, `__pycache__/`) don't show there,
-whoever wrote them, and the filler allows them too; a fetch or merge doesn't
-create them, so delete any you didn't make before installing Playwright. If you
-declined the install, `$sha` is empty, the `merge` does nothing and the
-`test` line fails: the checkout and the installed `keydrop` are as they
-were. If either line fails after an install, the installed `keydrop` is the
-one the `install` line wrote; move the checkout to `$sha` and clear the
-local changes before using the filler from it.
+Finish reading the diff before entering exactly `y` to install the CLI.
+The pager can exit successfully before you reach the end. Before writing
+the CLI, the block checks that Git reports no changes and that checkout
+HEAD is the reviewed commit or an ancestor. The block records the SHA
+after comparing the installed bytes with that commit. If the comparison
+or recording fails, the block clears the SHA and leaves any files already
+written in place. Add `~/.local/bin` to PATH.
 
-That matters for `contrib/fill-login.mjs`, which runs from this checkout,
-not from an installed copy: use it only while the `test` line passes, and don't
-edit or switch branches in the checkout afterwards. The filler doesn't run
-these checks itself, since it can't know which commit you reviewed. Before
-it reads the credential, it refuses to start if its own file holds a byte
-other than printable ASCII and newline, if it isn't inside a git checkout,
-if its file on disk differs byte for byte from its blob in git's index, or if
-the checkout tracks any path with a non-ASCII character, a `.gitattributes`
-anywhere, a `node_modules` entry anywhere, or a `package.json`,
-`package-lock.json`, `npm-shrinkwrap.json` or `.npmrc` in `contrib/` or at
-the top, in any letter case. The review diff shows a change committed
-between the two commits it compares; the byte check catches a difference
-between the filler on disk and the index, if the filler reaches the check,
-which a changed filler with new code above the check doesn't. The content
-check has the same limit: both run in `main()`, after any top-level code in
-the file has already run. The non-ASCII rule
-is there because macOS's case-insensitive filesystem also folds some
-non-ASCII letters: it serves `package.jſon` (a long s) to a lookup for
-`package.json`. The path checks inspect tracked paths.
+A nonempty `$sha` gates the checkout step. After a successful install,
+move the checkout to that commit in the same terminal.
+
+    test -n "$sha" &&
+    git -C ~/src/keydrop merge --ff-only "$sha" &&
+    test "$(git -C ~/src/keydrop rev-parse --verify HEAD)" = "$sha"
+
+Before using the filler or installing its dependencies, repeat this check
+in any Bash or Zsh terminal.
+
+    reviewed=$(cat ~/.local/share/keydrop/installed-sha) &&
+    test -n "$reviewed" &&
+    test "$(git -C ~/src/keydrop rev-parse --verify HEAD)" = "$reviewed" &&
+    blob=$(git -C ~/src/keydrop rev-parse --verify "$reviewed:keydrop") &&
+    installed=$(git -C ~/src/keydrop hash-object --no-filters ~/.local/bin/keydrop) &&
+    test "$installed" = "$blob" &&
+    s=$(git -C ~/src/keydrop status --porcelain --untracked-files=all) &&
+    test -z "$s"
+
+The installed CLI must match the recorded commit. The checkout must be at
+that commit and Git must report no changes.
+Inspect ignored files such as `node_modules/` and `package.json` yourself,
+and remove any you didn't create before installing Playwright. If a check
+fails, resolve the checkout issue before starting the filler.
 
 ## Configure
 
 keydrop reads `~/.config/keydrop/config.json`, or the file named by
-`KEYDROP_CONFIG`. Environment variables override the file.
+`KEYDROP_CONFIG`. Environment variables override the file. Create the default
+configuration directory with `mkdir -p ~/.config/keydrop`, then save this
+JSON in `~/.config/keydrop/config.json`.
 
     {
       "owner_login": "you@example.com"
@@ -156,7 +119,9 @@ The other keys (`account`, `service_prefix`, `state_dir`, `launchd_label`,
 `home_port`, `tailscale`, `tailscale_socket`) have working defaults and are
 listed in `config.example.json`. Each one also has an environment variable,
 such as `KEYDROP_OWNER_LOGIN`; the docstring at the top of `keydrop` lists
-them.
+them. For launchd, set `state_dir` to a single-line absolute path or a
+path beginning with `~/`. Relative paths resolve against the working
+directory of each invocation.
 
 `owner_login` is the Tailscale login of the person who is allowed to submit
 values, exactly as `tailscale status` or the admin console shows it. It has
@@ -167,21 +132,28 @@ in effect.
 `tailscale` is the path to the Tailscale CLI. A nonempty value, from the
 file or from `KEYDROP_TAILSCALE`, is used as given and not checked: if it is
 wrong, keydrop does not search further, and commands that talk to Tailscale
-fail with `tailscale not reachable`. When it is empty, keydrop uses
+can fail. When keydrop looks up the tailnet host, it reports `tailscale not
+reachable`. With a bad path, `home --stop` can instead report that it
+couldn't confirm removal of the serve route. When the setting is empty, keydrop uses
 `tailscale` on PATH, else the first of `/opt/homebrew/bin/tailscale`,
 `/usr/local/bin/tailscale` and the CLI inside the App Store app
 (`/Applications/Tailscale.app/Contents/MacOS/Tailscale`) that is an
 executable file. If none is, `request`, `vault` and `home` refuse to start
-and name the key. The supplied LaunchAgent sets no PATH, so the home page
+and report the missing binary once configuration validation passes. The supplied LaunchAgent sets no PATH, so the home page
 gets launchd's default; if that PATH lacks your Homebrew directory and the
 binary is somewhere other than the locations above, set `tailscale` to the
 full path.
 
 ## Use
 
-    keydrop request <name> [--note "what it's for"] [--ttl 15m] [--http]
-                    [--type secret|credential|<template>] [--fields totp,url,notes]
-                    [--schema <file>] [--template <service>]
+    keydrop request <name> [--note "what it's for"] [--ttl 15m] [--http] [<fields>]
+        <fields> is at most one of:
+          --type secret
+          [--type credential] --fields totp,url,notes
+          --type credential
+          --type <template>    (or --template <template>)
+          --fields '<JSON list>'
+          --schema <file>
     keydrop vault [--ttl 15m] [--http]
     keydrop get <name> [--field F]
     keydrop run <name> [--field F]... -- <cmd> [args...]
@@ -195,7 +167,9 @@ full path.
     keydrop config
 
 Names are lowercase letters, digits, `.`, `_` and `-`, up to 64 characters.
-A key named `openai-api-key` is stored as the generic password with service
+For `request` and `put`, start the name with a character other than `-`.
+Don't name a request `vault`: `keydrop cancel vault` ends a vault session and
+can't reach a request with that name. A key named `openai-api-key` is stored as the generic password with service
 `keydrop.openai-api-key` and account `keydrop` (with the default prefix and
 account).
 
@@ -204,32 +178,40 @@ Asking for a key:
     $ keydrop request openai-api-key --note "for the summariser"
     https://your-mac.your-tailnet.ts.net:61234/3vQx...
 
+Keep secrets out of `--note`. Request notes can appear in plaintext in the
+pending record and `meta.json`. The vault page displays stored notes,
+including notes entered on the page itself.
+
 `request` prints the link and returns; the page runs in the background. It
 stops after one good submit, after a store that fails, after the TTL (15
-minutes by default, an hour at most), after five bad requests or 50 requests
+minutes by default, an hour at most; `--ttl` takes `90s`, `15m`, `1h` or
+bare seconds), after five bad requests or 50 requests
 (requests for another host name aren't counted), when its serve route
 disappears, or on `keydrop cancel <name>`. `keydrop status` lists what's still
 pending, plus ended requests whose route teardown failed and is retried on
-every reap. A name gone from `status` means the request ended, for any of
-those reasons, not that a value was stored. The page says "Stored" only
+every reap. A name gone from `status` tells you only that the request ended. The page says "Stored" only
 after a verified write, so before using a value just submitted, get the
 owner to confirm the page said "Stored". `keydrop list` can't tell you that:
 an entry stored earlier under the same name still shows there, and nothing
 in it says which submission it holds. A request that ends with no submit
 leaves an existing value as it was. `request` warns on stderr when the name
-already exists, since a value stored through the link replaces it. A submit that fails partway (the write
+already exists. A request binds to the item's write revision, or to its
+absence. If the item changes before submission, the page refuses the write.
+For an existing item without a write revision, open `keydrop vault` and
+choose **Rotate** before requesting a replacement or using **Delete…**. A submit that fails partway (the write
 lands but its read-back, type check or metadata write fails) is not rolled
 back, so the old value may already be gone. `keydrop get openai-api-key`
 prints the value, adding a newline only when stdout is a terminal, so
-`KEY=$(keydrop get openai-api-key)` works for a value that doesn't end in a
+`KEY=$(keydrop get openai-api-key) || exit 1` works for a value that doesn't end in a
 newline. `$(...)` drops trailing newlines, so read a value that needs them
 (some PEM files) another way, such as `run`.
 
 `keydrop vault` prints a session link to a page that lists names, notes and
 times and lets you add, replace and delete entries under the service prefix.
 It never shows a stored value. A session ends at its TTL, on its Done
-button, on `keydrop cancel vault`, after five bad requests or 400 requests
-(counted as for `request`), or when its serve route disappears.
+button, after five bad requests or 400 requests (counted as for `request`),
+or when its serve route disappears. `keydrop cancel vault` ends all pending
+vault sessions in the configured state directory.
 
 ### Storing a value from this machine
 
@@ -237,21 +219,21 @@ button, on `keydrop cancel vault`, after five bad requests or 400 requests
 the value itself (say, the password for an account it is signing up for),
 `put` stores it directly, with no link and no page:
 
-    $ keydrop put example-site --generate --username agent@example.com --url https://example.com
-    stored example-site (username agent@example.com)
     $ some-tool --print-token | keydrop put example-token --stdin
     stored example-token
     $ some-tool --print-token | keydrop put example-token --stdin --replace
     replaced example-token
+    $ keydrop put example-site --generate --username agent@example.com --url https://example.com
+    stored example-site (username agent@example.com)
 
 `--generate` makes a 24-character password (`--length` 12 to 128; 0 means
 the default) of letters, digits and `-_.!@#%+=`, with at least one of each.
 `--stdin` reads the value from a pipe, or prompts without echo at a
 terminal. At a terminal, keys typed before the prompt appears are thrown
 away with a warning (they were echoed, so clear them from the screen), and
-Ctrl-C cancels: `Cancelled.`, exit 130. From a pipe, one trailing newline is dropped, as `echo` adds one;
+Ctrl-C cancels: `Cancelled.`, exit 130. From a pipe, one trailing line ending (`\n` or `\r\n`) is dropped, as `echo` adds one;
 a plain secret then also loses any leading and trailing whitespace, as the
-page's form does. A value that must end in a newline (some PEM files) loses
+page's form does. A credential password keeps its remaining whitespace. A value that must end in a newline (some PEM files) loses
 it. Neither ever takes the value as an argument, and `put` never prints it
 (a credential's username is printed on success):
 read it back with `get`. `--username` stores a credential exactly as the
@@ -263,10 +245,11 @@ needs; it isn't a secret, so it can go on the command line.
 unless given `--replace`. A replace prints `replaced <name>` and says when
 it changes the item's type (a secret replaced with `--username`, or a
 credential replaced without it); at a terminal the prompt names the item.
-It keeps the rotate-by date, the note unless `--note` is given, and a
-credential's website unless `--url` is given. `--replace` only works on items `put` made:
-anything stored or changed through a page stays out of its reach, whatever
-the flags. That holds only while the agent has no other way to change
+It keeps the rotate-by date, the note unless a nonempty `--note` is given, and a
+credential's website unless `--url` is given. `--replace` requires the
+current write revision to match the provenance recorded by `put`. A write
+through a page invalidates that match, and items without a write revision
+have to be managed through a page. That holds only while the agent has no other way to change
 keydrop's state or write to the keychain: not by editing the state folder,
 not by running `security`, and not through any command it may start, or
 that command's arguments or configuration. An agent allowed to run `keydrop
@@ -291,7 +274,9 @@ line.
 ### Credentials and other typed items
 
 By default every item is a single secret. To accept logins, turn the type on
-in `policy.json` in the state dir:
+in `~/.local/state/keydrop/policy.json` by default. If you changed the state
+directory, use the `state_dir` shown by `keydrop config`. Create that
+directory before saving `policy.json`.
 
     {"types_enabled": ["secret", "credential"],
      "credential_fields_enabled": ["url", "notes"]}
@@ -307,12 +292,16 @@ exits 2 and opens nothing; a bad TTL, a name already pending or a missing
 owner login in the config exits 1.
 
 `--type` (or `--template`) also takes a built-in template (`api-key`,
-`username-password`, `aws`, `google-oauth`, `stripe` and others), and `--fields '<JSON list>'` or
-`--schema <file>` proposes any fields an agent needs. The request page shows
+`username-password`, `aws`, `google-oauth`, `stripe` and others), and
+`--fields '<JSON list>'` or `--schema <file>` proposes any fields an agent
+needs. A request takes one of these: `--type` or `--template`, a JSON
+`--fields` list, or `--schema`. The comma-separated `--fields totp,url,notes`
+is the exception: it goes with `--type credential`, or alone, which means
+the same thing. The request page shows
 exactly those fields, and refuses a submit that tries to change them, so the
 item stored is the one the agent can read back; editing fields is on the
 vault and home pages' add and rotate forms. With credentials on, a request
-with no `--type` whose name is a multi-field template (`keydrop request aws`)
+with none of those flags whose name is a multi-field template (`keydrop request aws`)
 proposes that template's fields, and `get` then needs `--field`; a name like
 `github`, whose template has one field, stays a plain secret. The type, field names and an
 optional rotate-by date are kept in `items.json` in the state dir (mode
@@ -339,6 +328,19 @@ once the item's encoding and other fields are added:
        "required": true, "input": "file"},
       {"name": "key_id", "label": "Key ID", "kind": "text", "required": true},
       {"name": "team_id", "label": "Team ID", "kind": "text", "required": true}]'
+
+For the equivalent `--schema` request, save this object as `push-key.json`
+and run `keydrop request push-key --schema push-key.json`.
+
+    {
+      "service": "push-key",
+      "fields": [
+        {"name": "private_key", "label": "Private key", "kind": "secret",
+         "required": true, "input": "file"},
+        {"name": "key_id", "label": "Key ID", "kind": "text", "required": true},
+        {"name": "team_id", "label": "Team ID", "kind": "text", "required": true}
+      ]
+    }
 
 The file's name is never kept, and only UTF-8 text is accepted.
 
@@ -396,7 +398,7 @@ relies on (see "Storing a value from this machine").
 login form in a browser profile and submits it, so a person or a later
 check can confirm the profile is signed in:
 
-    keydrop run example-site --field username --field password --field url -- \
+    "$HOME/.local/bin/keydrop" run example-site --field username --field password --field url -- \
       node ~/src/keydrop/contrib/fill-login.mjs --profile ~/.local/state/browser-profiles/example-site \
         --url https://example.com/login
 
@@ -516,8 +518,7 @@ stderr for a `keydrop: ` or `fill-login: ` line.
 
 **Reviewing and starting it.** The filler is code that receives the
 credential, and it runs from the checkout, so review it with `keydrop` and
-use it only while the checkout passes the `test` line in Install (at `$sha`,
-nothing in `git status`). Don't edit or switch branches in that checkout
+use it only while the repeatable checkout check in Install passes. Don't edit or switch branches in that checkout
 afterwards. Before reading stdin, the filler exits 3 if its own file holds a
 byte other than printable ASCII and newline, or if no git checkout is above
 it (after Node resolves a symlink to it), so a copy or a symlink to one
@@ -547,9 +548,13 @@ the path you were told, ask the person who cloned it where it is. Never work
 it out from the current directory.
 
 **Playwright.** The filler needs Node and Playwright, which isn't bundled.
-Install it in the keydrop checkout after the Install checks pass, so any
-tracked npm file there, such as `.npmrc`, is in the commit you reviewed: npm
-reads it before the filler has run any check of its own. `.gitignore` covers
+Before running npm in the keydrop checkout, pass the Install checks and
+inspect the tracked paths with `git -C ~/src/keydrop ls-files`. Apply all
+the tracked-path restrictions under **Reviewing and starting it** first.
+In particular, stop if Git tracks a `node_modules` entry anywhere or a
+`package.json`, `package-lock.json`, `npm-shrinkwrap.json` or `.npmrc` at
+the top or in `contrib/`, in any letter case. npm reads its configuration
+before the filler runs. `.gitignore` covers
 the `node_modules/`, `package.json` and `package-lock.json` it leaves:
 
     cd ~/src/keydrop && npm install --prefix . playwright@1.64.1 && ./node_modules/.bin/playwright install chromium
@@ -585,54 +590,112 @@ process.
 
 ### The home page under launchd
 
-`keydrop home` is the vault page without a TTL, meant to stay up. Set it up
-once:
+`keydrop home` is the vault page without a TTL, meant to stay up. Before
+running this first-time setup, clear `KEYDROP_*` overrides from both the shell and the
+launchd job's environment (including any set with `launchctl setenv`).
+Configure a single-line absolute or `~/` path for `state_dir` before
+running this block. It reads the resolved path from `keydrop config`. Use
+an absolute Python path because launchd has its own PATH. The block renders and validates the plist from the recorded install
+commit before minting the link and loading the job. Run only one setup at a
+time. If the job is already loaded, use "Stopping and unlocking" below.
+Bookmark the link when it prints. If bootstrap fails after minting, keep
+that link while you resolve the launchd error.
 
-    keydrop home --new-link        # prints the link once; bookmark it
-    sed -e "s#__LABEL__#local.keydrop.home#" \
-        -e "s#__PYTHON__#$(command -v python3)#" \
-        -e "s#__KEYDROP__#$HOME/.local/bin/keydrop#" \
-        -e "s#__LOG__#$HOME/.local/state/keydrop/home.launchd.log#" \
-        ~/src/keydrop/launchd/keydrop-home.plist.template \
-        > ~/Library/LaunchAgents/local.keydrop.home.plist
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.keydrop.home.plist
+    (
+    set -e
+    cli="$HOME/.local/bin/keydrop"
+    sha=$(cat ~/.local/share/keydrop/installed-sha)
+    test -n "$sha" && test "$(git -C ~/src/keydrop rev-parse --verify "$sha^{commit}")" = "$sha" || exit 1
+    blob=$(git -C ~/src/keydrop rev-parse --verify "$sha:keydrop")
+    installed=$(git -C ~/src/keydrop hash-object --no-filters "$cli")
+    test "$installed" = "$blob" || exit 1
+    config=$("$cli" config)
+    label=$(printf '%s\n' "$config" | sed -n 's/^launchd_label  *//p')
+    state=$(printf '%s\n' "$config" | sed -n 's/^state_dir  *//p')
+    test -n "$label" && test -n "$state" || exit 1
+    domain="gui/$(id -u)"
+    launchctl print "$domain" >/dev/null
+    if launchctl print "$domain/$label" >/dev/null 2>&1; then
+        echo "LaunchAgent $label is already loaded" >&2
+        exit 1
+    fi
+    python=$(command -v python3)
+    case "$python" in /*) ;; *) exit 1 ;; esac
+    agents="$HOME/Library/LaunchAgents"
+    mkdir -p "$agents" "$state"
+    temp=$(mktemp -d "$agents/.keydrop.XXXXXXXX")
+    trap 'rm -f "$temp/template" "$temp/job.plist"; rmdir "$temp"' EXIT
+    git -C ~/src/keydrop show "$sha":launchd/keydrop-home.plist.template > "$temp/template"
+    "$python" -c '
+    import pathlib
+    import plistlib
+    import sys
 
-The label must match `launchd_label` in the config. Use an absolute path for
-python3, because launchd doesn't read your shell's PATH.
+    directory, label, python, keydrop, log = sys.argv[1:]
+    directory = pathlib.Path(directory)
+    job = plistlib.loads((directory / "template").read_bytes())
+    replacements = dict(zip(("__LABEL__", "__PYTHON__", "__KEYDROP__", "__LOG__"),
+                            (label, python, keydrop, log)))
+    def render(value):
+        if isinstance(value, dict):
+            return {key: render(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [render(item) for item in value]
+        if isinstance(value, str):
+            return replacements.get(value, value)
+        return value
+
+    (directory / "job.plist").write_bytes(plistlib.dumps(render(job)))
+    ' "$temp" "$label" "$python" "$cli" "$state/home.launchd.log"
+    plutil -lint "$temp/job.plist"
+    "$cli" home --new-link
+    mv "$temp/job.plist" "$agents/$label.plist"
+    launchctl bootstrap "$domain" "$agents/$label.plist"
+    )
+
+After bootstrap, open the bookmarked HTTPS link as the tailnet owner and
+check that the vault page loads. Bootstrap registers the job. Page
+availability also depends on the job starting and Tailscale serving it.
 
 ### Stopping and unlocking
 
 `keydrop home --stop` (or the Stop button on the page) takes the route down
-and leaves a flag that keeps the page down. `--stop` reports success only
-once `serve status` shows no route on the home port, and leaves someone
-else's route there alone, reporting failure. The Stop button answers before
-teardown runs, and a teardown that fails is kept for the next reap to retry.
-The flag lives in the state dir, and the launchd job reads only the config
-file, so run `--stop`, `--new-link` and `--unlock` without `KEYDROP_*`
-variables set: `--new-link` and `--unlock` refuse while any is set (add
+and leaves a flag that keeps the page down. `--stop` only reports success
+once `serve status` shows no route at all on the home port. The Stop
+button sends its "Stopped" page before teardown starts, and
+the `keydrop home` process exits 0 after a Stop even if removing the route
+failed. The pending record stays marked `teardown_failed` and a later
+reap retries. Run `keydrop home --stop` to confirm.
+The flag lives in the state directory. Keep `KEYDROP_*` overrides unset in
+both the job and your shell so both processes use the same configuration.
+When the shell has an override, `--new-link` and `--unlock` refuse while any is set (add
 `--force` if you mean it), and `--stop` warns. A broken `owner_login` or
-`account` setting doesn't block `--stop`; a broken `state_dir` or
-`home_port` does, since it would aim the stop at the wrong page. Five bad
-requests in 24 hours lock it the same way, and a restart doesn't clear the
-lock. In both cases the serving process exits 0, so launchd leaves the job
-stopped. To bring it back:
+`account` setting doesn't block `--stop`; a broken `state_dir` or `home_port`
+does, since it would aim the stop at the wrong page. Five bad requests in 24 hours lock
+it the same way, and a restart doesn't clear the lock.
 
-    keydrop home --unlock
-    launchctl kickstart gui/$(id -u)/local.keydrop.home
+When the page is stopped or locked, the `keydrop home` process that launchd
+runs exits 0, so launchd leaves the job stopped. `keydrop home --stop` itself
+exits 0 once it has confirmed the route is gone. If it reports
+`stop flag set, but couldn't confirm the serve route is gone`, run it again
+to confirm. A configuration error can stop the command before it writes
+the flag.
 
-To remove it, run `keydrop home --stop` first, then `launchctl bootout
-gui/$(id -u)/local.keydrop.home`. Don't remove the home port's serve route by
+To bring the page back, run `keydrop home --unlock`, then run the
+`launchctl kickstart` command it prints. To remove the job, run
+`keydrop home --stop` first, then run `launchctl bootout gui/$(id -u)/LABEL`
+with the `launchd_label` shown by `keydrop config`. Don't remove the home port's serve route by
 hand while the page is up.
 
 If the link stops loading, `keydrop status` says whether the page is
 stopped or locked, and since when. The page also prints that reason to
 stderr (`home.launchd.log` under the plist above) before it exits, and
-`keydrop.log` in the state dir has a `strike n/5` line for each bad request.
+`keydrop.log` in the state dir has a `strike n/5` line for each counted strike under the home page rules below.
 
 `keydrop home --new-link` replaces the link without a restart. The old one
-stops working, and each visit to it counts as a bad request. In the owner's
-browser, a bad request on the home page gets a page saying the link isn't
-valid and how many of the 5 are used.
+stops working. A visit to it counts as a strike only under the home page
+rules below. For a wrong token that counts, the page says the link is
+invalid and shows how many strikes are used.
 
 ## Threat model
 
@@ -643,44 +706,72 @@ top of `keydrop`.
 What it defends against:
 
 - **The value reaching a chat, a log or argv.** It goes from the browser to
-  keydrop, then to `security -i` on stdin as hex. Logs hold only name, time
-  and outcome. Every write is read back before the page says "Stored".
+  keydrop, then to `security -i` on stdin as hex. Request and audit log
+  entries record time, name and outcome without the stored value. Every write is read back before the page says "Stored".
 - **Other people on the tailnet.** Every request needs the owner's
   `Tailscale-User-Login`, which `tailscale serve` sets and peers can't forge.
   Lookalike spellings of that header are refused.
 - **Guessing the link.** The token is 256 bits, compared in constant time.
-  On a one-shot request or vault link, 5 bad requests (a wrong token, no
-  owner login, a malformed or oversized form, or a bad form token) end the
-  link early. On the home page those failures count only when the request
-  carries the owner's login and exactly one `Sec-Fetch-Site` header,
-  `same-origin` or `none`; 5 of those in 24 hours lock it until `keydrop
-  home --unlock`. A wrong token that counts gets a 404 page saying the link
-  isn't valid and how many strikes are used; only the owner's own browser
-  gets that far. Failures that don't count still get their answer: a bare
-  404 for a wrong token, no owner login or a cross-site request, 400 or 413
-  for a malformed or oversized form, 403 for a bad form token, and 429 past
-  the per-minute limit.
+  A bad request is a wrong token, a method other than GET or POST, a
+  malformed or oversized form (400, 413) or a bad form token (403). On a
+  one-shot request or vault link, 5 bad requests end the link early, and a
+  request without the owner's login counts as one. Paths browsers fetch on
+  their own (anything starting `/favicon`, `/apple-touch-icon` or
+  `/robots.txt`) never count on any page: a wrong token, an unsupported
+  method or a missing login there is a bare 404 and nothing more. On the
+  home page a bad request counts only when it carries the owner's login and
+  exactly one `Sec-Fetch-Site` header of `same-origin` or `none`; 5 of those
+  in 24 hours lock it until `keydrop home --unlock`. Without the owner's
+  login, or when the first `Sec-Fetch-Site` header is `cross-site` or
+  `same-site`, the home page answers a bare 404 before checking the token,
+  and counts nothing. A request whose header is absent or empty, or doubled
+  with a first value other than those two, never counts either, and with
+  the right token gets the page. Every request that gets past those checks
+  with the owner's login uses the per-minute request budget; past it the
+  home page answers 429. That counter is in memory and starts again on a
+  restart, while the hourly write limit and the lockout are kept in
+  `home.json`.
 - **Browsers on the Mac.** An exact Host allowlist stops DNS rebinding. Form
   tokens, on every page including the one-shot request, and Fetch Metadata
   and exact Origin checks stop cross-site posts, so a site that learns a
   link can't submit its own value through the owner's browser. A cross-site
   request can't run up strikes on the home page.
-- **Slow clients.** Reading a request has a deadline, the earlier of a fixed
-  limit and the link's own end, so a client trickling bytes can't hold a
-  page open, and a write isn't started once the link has expired. A store
-  already running when the link ends can finish.
+- **Slow clients.** Reading a request has a deadline: every read on a
+  connection must finish within 20 seconds of it opening, or by the link's
+  own end if that comes first, so a client trickling bytes can't hold a
+  page open. The deadline covers reading the request, not the work done
+  after it. Waiting for the store lock gives up at the link's end. The
+  one-shot request page also checks the end just before taking the lock
+  and again once it holds it, before checking the current revision and
+  attempting the store. The vault page
+  doesn't check again once it holds the lock: its keychain existence check
+  and then the add, rotate or delete go ahead even if the link ends
+  meanwhile. Keychain calls have their own timeouts, so any write can
+  finish after the link's end.
 - **A loopback port left open to the tailnet.** Under userspace networking,
   tailscaled forwards tailnet traffic to `127.0.0.1:<same port>` when serve
-  doesn't claim it. keydrop uses the same port on both sides, listens only
-  after the route exists, and checks on every request that the route is
-  still its own, exiting if not.
-- **Leftover routes.** Teardown on every exit path and a reap for killed
-  processes. keydrop keeps a ledger of every serve route it creates
-  (`routes.json` in the state dir) and only ever sweeps ledger entries no
-  live record owns, and only while the route still points where keydrop
-  pointed it. Outside the sweep, a page's own teardown and `keydrop home
-  --stop` remove a route on their own port if it has the shape keydrop gives
-  its routes, without checking the ledger.
+  doesn't claim it. keydrop uses the same port on both sides, starts listening
+  after Serve reports success, and checks on each request that the route
+  is its own. Startup port selection uses a snapshot of Serve status,
+  with the limits listed in SPEC §12.
+- **Leftover routes.** On every exit path the process can catch (a
+  finished page, TTL, lockout, cancel, SIGTERM, SIGINT, SIGHUP, an
+  exception), keydrop tries to remove its route and counts it removed only
+  once `serve status` confirms it. When it can't confirm that, the record
+  stays marked `teardown-failed` and a later `request`, `vault`, `status`,
+  `home` or `home --stop` retries; a retry can fail the same way, so the
+  route can stay up until tailscale answers. A SIGKILL skips teardown, and
+  the same commands reap the route later. keydrop keeps a ledger of every
+  serve route it creates (`routes.json` in the state dir), and the reap
+  only sweeps ledger entries no live record owns, and only while the route
+  still points where keydrop pointed it. A page's own teardown checks the
+  live route's shape and mode without consulting the ledger.
+  `keydrop home --stop` also removes a route whose one handler proxies to the
+  home page's local address (`127.0.0.1:<home port>`), whether or not the
+  ledger has it, but only in the mode `home.json` records for it (HTTPS
+  unless set otherwise). A route on that port pointing anywhere else, or at
+  the same address in the other mode, is left alone, and `--stop` then
+  exits 1 saying it couldn't confirm the route is gone.
 - **Funnel.** If Funnel gets turned on for a page's port, the page treats its
   route as gone: it answers a bare 404 and exits.
 - **Reading values through the page.** The vault and home pages are
@@ -692,17 +783,16 @@ What it doesn't defend against:
   `security`. keydrop protects the way into the keychain, not the keychain.
 - **Local processes connecting to 127.0.0.1**, which can send any header.
   They still need the token.
-- **A compromised device signed in as the owner.** The link alone isn't
-  enough: a request also needs the owner's tailnet login, or has to come
-  from a local process on the Mac (above). Still treat the link like a
-  short-lived password.
+- **A compromised device signed in as the owner.** With the link it can do
+  whatever the owner can on that page. The link alone isn't enough: a request
+  also needs the owner's tailnet login, or has to come from a local process
+  on the Mac (above). Treat the link like a password. A one-shot or vault
+  link ends with its TTL; the home link has none and works until
+  `keydrop home --new-link` replaces it.
 - **A compromised tailscaled or tailnet admin.**
 - **Untested setups.** The port analysis was worked out against tailscaled
   with userspace networking. A kernel-TUN tailscaled, such as the macOS app,
   hasn't been analysed.
-
-Notes from the vault page are stored in plain text in the state dir, so
-don't put secrets in them.
 
 ## Tests
 
@@ -718,33 +808,15 @@ doc that shows its command:
 
     tests/fill-login-test
 
-No suite touches a real keychain or a real tailnet. `security` is a fake
-(`tests/fakes.py`) that keeps items in a JSON file, and `tailscale` is a stub
-that keeps the serve config in another JSON file. `keydrop-test` and
-`keydrop-home-test` run pages on 127.0.0.1 ports, send the headers serve
-would set, and spawn background processes. `keydrop-review-test` binds no
-port: it sends each request over a socket pair straight into the page's
-handler. `keydrop-management-test` uses no sockets. `keydrop-home-test` also
-needs `plutil`, `git` and `/usr/sbin/lsof`. Its install case runs the
-README's install block with `less` writing into a pipe, so it checks the
-diff the block prints and its install prompt, not paging in a terminal.
+The suites use a fake keychain and a stub Tailscale configuration.
+The request and home suites need loopback ports and background processes.
+The management suite needs a PTY. The home suite also needs `plutil`, `git`,
+and `/usr/sbin/lsof`.
 
-`tests/fill-login-test` always scans the command examples in `README.md`,
-`SPEC.md`, `CONTRIBUTING.md`, the skill and the filler's own header for a
-filler path that isn't absolute (a scan of example lines, not a shell
-parser). Without Node it skips everything else. With Node it checks the
-filler's argument and input refusals; its refusal of its own file when it
-holds a control or non-ASCII byte or sits outside a git checkout (a copy, or
-a tracked symlink to one); its refusal of checkouts that track non-ASCII
-paths, a `.gitattributes`, `node_modules` or npm files (in several letter
-cases), or whose `.gitattributes` rules rewrite the filler on disk; and that a
-`node_modules/playwright` in the directory it's started from isn't loaded
-when that directory isn't on the lookup path. Its browser cases (refusals on
-a local page, and a successful fill and submit) run whenever a Playwright
-package resolves the way the filler looks it up. That probe only resolves
-the package; it doesn't launch a browser, so with Playwright but no
-Chromium those cases fail. A run with the browser cases skipped covers a doc
-change; a change to the filler's code needs them run.
+The filler suite always checks example paths. It needs Node for the rest
+of its checks and runs browser cases when Playwright resolves. Those
+cases need Chromium installed. For docs changes the browser cases may
+be skipped. For filler code changes, run them.
 
 The fakes copy today's output formats, so after a macOS or Tailscale upgrade,
 do one request by hand.

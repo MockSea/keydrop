@@ -26,8 +26,10 @@ The repo this skill ships in has:
   7.2, except S-TOO-LONG and S-TOO-BIG. The vault and home pages aren't in
   it.
 
-Your job has four parts: take stock of the machine, choose adapters, get a
-conforming implementation in place, and prove it conforms. Then use it.
+Take stock of the machine, choose adapters, set up an implementation,
+and verify it before using it. Check a new implementation for conformance.
+For the macOS reference, run the smoke checks and report the deviations
+listed in SPEC §12.
 
 ## 1. Take stock of the machine
 
@@ -72,12 +74,13 @@ Use `SPEC.md` sections 8 and 9.
 Rule a store out if the only way to write it is a value on a command line
 or a temporary file. Check each CLI's actual behaviour on the installed
 version. Don't rely on memory for which flags read stdin: read `--help`, and
-test with a throwaway value against a scratch store, never the user's real
-vault. A scratch store is a temporary `PASSWORD_STORE_DIR` for `pass`, a
-throwaway keychain (`security create-keychain` on a temp path, deleted
-after) or a new KeePassXC database. Where the store can't be scratched (a
-signed-in 1Password or Bitwarden account), ask the user before touching it,
-and say exactly what you'll create and delete.
+test with a throwaway value against a scratch store. A scratch store is a
+temporary `PASSWORD_STORE_DIR` for `pass`, a throwaway keychain (`security
+create-keychain` on a temp path, deleted after) or a new KeePassXC database.
+Where the store can't be scratched (a signed-in 1Password or Bitwarden
+account), ask the user before touching it, and say exactly what you'll
+create and delete. Nothing touches the user's real vault without that yes;
+step 4 has the same rule.
 
 **Transport.** Prefer:
 
@@ -89,7 +92,7 @@ ngrok or cloudflared quick tunnel without authentication, no listener on
 `0.0.0.0` or a LAN address, no plain HTTP across a network, and no
 "localhost only" page or SSH port forward. A loopback listener can be
 reached by tailnet peers under userspace networking and by any local
-process, and nothing proves who sent a request (spec Q1). If nothing on the
+process, and nothing proves who sent a request (spec 9.4). If nothing on the
 machine qualifies, say so and stop. Don't improvise a weaker one.
 
 **Policy.** Ask the user which item types to turn on. `secret` is the
@@ -102,59 +105,48 @@ and why. Get a yes before building anything.
 
 ## 3. Get an implementation in place
 
-**If the machine is macOS with Tailscale,** install the reference
-implementation:
+**If the approved vault is the macOS login keychain and the approved
+transport is Tailscale Serve,** install the reference implementation:
 
 1. Clone the repo, for example to `~/src/keydrop`.
-2. Install with the README's steps, into `~/.local/bin/keydrop`. Run its
-   line beginning `sha=` to fetch and resolve `$sha`, and stop if it prints nothing.
-   Then give the user the review command to run in their own terminal and
-   read there, with the checkout's current commit (`git -C ~/src/keydrop
-   rev-parse HEAD`) in place of `<base>` and the resolved SHA in place of
-   `<sha>`, both written out, since your shell variables don't exist in
-   their terminal: `d=$(mktemp) && git -C ~/src/keydrop diff --text
-   --no-textconv --no-ext-diff --no-renames <base> <sha> > "$d" && LC_ALL=C
-   cat -vt "$d" | fold -w "$(tput cols || echo 80)" | less -+S; rc=$?; rm -f
-   "$d"; echo "review exit $rc"`. Its last line, `review exit 0`, means
-   `mktemp`, git and the pager all succeeded; any other number means the
-   review failed.
-   On a first install, use git's empty tree
-   `4b825dc642cb6eb9a060e54bf8d69288fbee4904` as `<base>`. `cat -vt` shows
-   escape codes and tabs as visible text, so an escape code can't hide a
-   line. `fold` breaks lines at the screen width measured when the command
-   starts, and `less -+S` turns off a `-S` in their `LESS` setting, so lines
-   wrap instead of running off screen. Typing `-S` with line numbers on, or
-   narrowing the window while reading, can still hide the last columns of a
-   line. If git fails they see its error rather than an empty pager. By
-   default the command doesn't check `cat` or `fold`, since the pipeline's
-   status is the pager's (with `pipefail` set, theirs counts too). Don't run it
-   yourself and don't relay or summarise the diff. Tell them the diff shows
-   files as git stores them, and a `.gitattributes` rule can change the
-   bytes a checkout writes; keydrop tracks none, so a diff that adds one is a
-   reason not to install. The diff shows the net change between the two
-   commits; the filler's own checks compare its file on disk with git's
-   index and refuse a tracked `.gitattributes`, and can't see a change
-   placed above them. Ask them for the command's last line and whether to
-   install. Install only if they report `review exit 0` and say yes, and
-   then only that `$sha`, never the working tree; otherwise stop. Check that
-   `~/.local/bin` is on PATH. Only after the install succeeds, run
-   the README's `merge --ff-only` once and its `test` line (HEAD is exactly
-   `$sha`, and `git status --porcelain --untracked-files=all` succeeds and
-   prints nothing). If either fails, stop and tell the user;
-   `contrib/fill-login.mjs` runs from the checkout and receives the
-   credential, so don't use it until the `test` line passes. Install
-   Playwright for it only after that, with the README's command.
-3. Write `~/.config/keydrop/config.json` with at least
+2. Follow the README's install block in the user's terminal. Have them fetch
+   and resolve `$sha` and check the printed SHA. Use the README's installed
+   SHA and blob check to choose the review base, falling back to Git's empty
+   tree when the record is missing or the installed file fails the check.
+   Have the user finish reading the whole-tree diff in their terminal.
+   Leave the review to the user. Do not run it, relay it or summarize it.
+   The README's review command makes control bytes visible, wraps long
+   lines and clears `$sha` if it cannot generate or display the review.
+   Have the user decline if the diff adds a `.gitattributes` file.
+   Let the user answer the prompt. Only an exact `y` installs the selected
+   commit. The block checks that the checkout is clean and that its HEAD
+   is the reviewed commit or an ancestor before writing the CLI. After it
+   records the SHA and leaves `$sha` set, have the user run the README's
+   checkout block in the same terminal. It verifies HEAD equals `$sha`
+   immediately after the fast-forward merge. Then run the repeatable
+   checkout check. If the user declines or any review, install, merge or
+   checkout check fails, stop setup, tell the user and run nothing from
+   the checkout, including its tests.
+3. Create `~/.config/keydrop`, then write `~/.config/keydrop/config.json` with at least
    `{"owner_login": "<the login the user confirmed>"}`. `config.example.json`
    lists every key.
-4. Run `keydrop config` and check the output with the user.
+4. Add `~/.local/bin` to PATH as described in the README. Run
+   `"$HOME/.local/bin/keydrop" config` and check the output with the user.
 
 The reference has credentials and typed items, off by default. If the user
 wants them, turn them on in `policy.json` in the state dir, as the README's
-"Credentials and other typed items" says. Mark a field that arrives as a
-file (a `.p8` or `.pem` key) `"input": "file"`: it then takes only a file.
-Other typed-item fields take a typed value, or a choice for a `select`. The request page shows
-exactly the fields you ask for; the owner can't change them there.
+"Credentials and other typed items" says. The page's inputs then work like
+this:
+
+- A plain secret (no `--type`, `--fields` or `--schema`) has one input that
+  takes a pasted value or a text file, one or the other.
+- A field marked `"input": "file"` in a `--fields` or `--schema` list (use it
+  for a `.p8` or `.pem` key) is a file picker and nothing else.
+- Every other field is the control its `kind` gives it (a text or password
+  input, a URL input, or a list for `select`), with no file option.
+
+The request page shows exactly the fields you ask for; the owner can't
+change them there.
 
 **Otherwise, build one.** Implement `SPEC.md`:
 
@@ -164,39 +156,59 @@ exactly the fields you ask for; the owner can't change them there.
   spec and `reference/page.html`;
 - a vault adapter (8.1) and a transport adapter (9.1) for what you chose.
 
-Port the reference's request handling, checks and teardown instead of
-writing them from memory: the order of checks, the lookalike-header refusal,
-the constant-time token comparison, the route check on every request, and the
-teardown ledger each exist because of a real failure. The docstring at the
-top of `keydrop` explains them. Keep the implementation small, and keep its
-dependencies to what the machine already has.
+Use the reference as a guide for the order of checks, lookalike-header
+refusal, constant-time token comparison, per-request route check and
+teardown ledger. The docstring at the top of `keydrop` explains them.
 
-## 4. Prove conformance
+## 4. Verify the setup
 
-Before the user relies on it:
+The shell examples use Bash or Zsh. On other platforms, use equivalent
+native-shell commands that check exit status and preserve the intended
+stdin bytes before handing any value to a consumer.
 
-1. **Fakes first.** Build a fake vault and a stub transport (spec 10.1) and
-   run every check in spec 10.2 that applies. For the reference, the suites
-   are `tests/keydrop-test`, `tests/keydrop-home-test`,
-   `tests/keydrop-management-test` and `tests/keydrop-review-test`, plus
-   `tests/fill-login-test` if you will use the filler. They cover C-19 (the
-   exact copy and status of every state in spec 7.2) only in part: check
-   the rest by hand, opening each state's page and comparing its copy and
-   status with 7.2. Never
-   point a test, or any experiment of yours, at the real vault or the
-   real transport.
-2. **One real round trip** with a throwaway name (spec 10.3): `keydrop
-   request keydrop-smoke-test --note "test, paste anything"`, have the user
-   submit a short string with no leading or trailing spaces, check that
-   `keydrop get keydrop-smoke-test` returns it by comparing in a script
-   without printing it, then have the user delete it from the vault page
-   (`keydrop vault`; there is no delete command). For credentials, do one
-   round trip per enabled optional field, reading each back with `get
-   --field`.
-3. **Write the report** in the shape of spec 10.4 and show it to the user:
-   adapters and versions, every check with pass, fail or not applicable, and
-   the round trip. A failed check means it isn't ready. Fix it or tell the
-   user what's left; don't ship around it.
+1. **Fakes first.** Use a fake vault and a stub transport (SPEC §10.1).
+   For a new implementation, run each applicable §10.2 check and compare
+   the status and copy of any remaining C-19 page states with §7.2.
+   For the reference, run `tests/keydrop-test`, `tests/keydrop-home-test`,
+   `tests/keydrop-management-test` and `tests/keydrop-review-test`. Run
+   `tests/fill-login-test` if using the filler. Report the known reference
+   deviations in §12, including page copy and the reference's 409 response
+   for a changed target. No automated test points at a real vault or
+   transport.
+2. **One real round trip.** Get the user's approval before writing to the
+   real vault (SPEC §10.3). Choose an enabled item type, a fresh test name
+   and fresh nonsecret test values that satisfy the fields' checks. Confirm
+   a supported way to delete the test item. If there is no cleanup method,
+   skip the write and report why. Check that the name is absent from
+   `keydrop list` and `keydrop status` and stop if either check fails.
+   Set `name` to the test name. For a plain secret, use
+   `keydrop request "$name" --note "submit the test string"`. For a typed
+   item, request the enabled type and fields you want to test. If the
+   command warns of an existing item, cancel and pick a different name.
+   Send the link and the test values, and ask the user to report when the
+   page says “Stored”. Compare the retrieved bytes without displaying
+   them. Set `expected` to the plain secret's test value. The suffix
+   preserves trailing newlines through command substitution.
+
+       actual=$(keydrop get "$name" && printf .) && [ "$actual" = "$expected." ] && printf '%s\n' match
+
+   For a typed item, repeat the comparison with `get "$name" --field "$field"`
+   and the corresponding expected value for each submitted field. For
+   credentials, do one round trip per enabled optional field.
+
+   After every attempted submission, check for the fresh test item, even
+   if the page never says “Stored”, a read fails or the values differ. If
+   the request is still open, close it and wait for it to end before
+   checking. Delete only the item created by this test, using the method
+   you confirmed. For the reference, have the user choose **Delete…** for
+   that item on the vault or home page. Verify the item is gone and report
+   a cleanup failure if you cannot establish that it is absent.
+3. **Report the results.** For a new implementation, use SPEC §10.4 to
+   record adapters, versions, each check and the round trip. Claim full
+   conformance only when every applicable check passes. For the reference,
+   report the suite and round-trip results alongside the applicable known
+   deviations in §12. Resolve unexpected failures before relying on the
+   setup.
 
 After any upgrade of the OS, the vault tool or the transport, do the round
 trip again. The fakes copy today's output formats, so the tests keep passing
@@ -218,8 +230,10 @@ Say so plainly and wait. Don't try to work around any of these.
 - **Unlock prompts.** Keychain dialogs, vault master passwords, `op signin`,
   `bw unlock`, GPG passphrases: the human answers all of them. Never script
   around them and never ask for the master password in chat.
-- **Choosing policy.** Which item types are on, and whether a weaker
-  transport is acceptable, are the user's calls.
+- **Choosing policy.** Which item types are on is the user's call. The
+  transport is not: the refusals under "Transport" above hold whatever the
+  user says, including the reference's `request --http` and `vault --http`
+  (plain HTTP). If nothing qualifies, stop.
 - **Loading a service.** An always-on page (`keydrop home` under launchd, a
   systemd user unit, a Windows scheduled task) stays up as a way into the
   vault, so the user loads it themselves. Hand them the rendered file and the
@@ -237,7 +251,9 @@ Say so plainly and wait. Don't try to work around any of these.
 When a task needs a secret you don't have:
 
 1. Pick a name: lowercase letters, digits, `.`, `_`, `-`, up to 64
-   characters. For example, `openai-api-key`.
+   characters. For `request` and `put`, the first character must be other
+   than `-`. Reserve `vault` for vault sessions because `cancel vault`
+   selects those sessions. For example, use `openai-api-key`.
 2. Run `keydrop list` first. If the item is already there, use it.
 3. Otherwise ask for it:
 
@@ -252,7 +268,7 @@ When a task needs a secret you don't have:
    a login you will sign in with, ask them to fill in Website (the page shows
    it as optional) with the site's sign-in origin.
 4. Wait until the name drops out of `keydrop status`. `request` returns
-   immediately, so poll gently or ask the user to tell you when it's done. The
+   once the page is up, so poll gently or ask the user to tell you when it's done. The
    link expires after 15 minutes by default (`--ttl`, an hour at most). A name
    leaving `status` means the request ended, not that anything was stored: it
    also ends on expiry, cancel or bad requests. A name shown as `teardown
@@ -269,7 +285,7 @@ When a task needs a secret you don't have:
    for you to capture.
 
        keydrop run openai-api-key -- some-command-that-reads-stdin
-       keydrop run staging-admin --field username --field password --field url -- \
+       "$HOME/.local/bin/keydrop" run staging-admin --field username --field password --field url -- \
          node ~/src/keydrop/contrib/fill-login.mjs --profile ~/.local/state/browser-profiles/staging-admin \
            --url https://staging.example.com/login
 
@@ -278,15 +294,15 @@ When a task needs a secret you don't have:
    the absolute path of the keydrop checkout the user told you about
    (`~/src/keydrop` is the README's example), never a relative `contrib/...`,
    and if you don't know where the checkout is, ask; never work it out from
-   the current directory. Run it only while the README's `test` line from step 2 of
-   "Get an implementation in place" still passes; the filler doesn't recheck
-   HEAD or `git status`. The README's "Filling a login
+   the current directory. Run it only while the repeatable checkout check in the README's
+   Install section passes. The example uses the reference install path.
+   For another install, use the verified absolute CLI path. The README's "Filling a login
    form with fill-login.mjs" covers the rest: the credential it needs, what
    its `signed in` does and doesn't prove, and where it finds Playwright.
    When the consumer needs the value in an environment variable instead, use
    `get`, and start the consumer only if `get` succeeded. `$(...)` drops
-   trailing newlines, so a value that needs them (some PEM files) has to go
-   through `run`:
+   trailing newlines. Use these examples only for values without significant
+   trailing newlines:
 
        key="$(keydrop get openai-api-key)" && OPENAI_API_KEY="$key" some-command
        pass="$(keydrop get staging-admin --field password)" && PASS="$pass" some-command
@@ -298,6 +314,12 @@ When a task needs a secret you don't have:
 
        key="$(keydrop get openai-api-key)" && printf %s "$key" | some-command-that-reads-stdin
 
+   For newline-sensitive values, use `run` with a stdin consumer. If
+   `run` is unavailable, use an exact-byte stdin handoff. For example, in
+   a local helper, capture `get` stdout as bytes with stderr separate,
+   check its exit status, then pass those bytes as the consumer's stdin.
+   Use a consumer with a suitable stdin interface before proceeding.
+
    Don't `echo` it, don't `cat` a file containing it, and don't put it in a
    file in the repo. If a command would print it, pick a different command;
    redirecting its output to a file only moves the value into that file. To
@@ -305,8 +327,9 @@ When a task needs a secret you don't have:
    without `--field` fails even when the item is there).
 
 When the value starts on this machine instead (a password for an account
-you are signing up for, a token another local tool prints), store it with
-`put` (spec 6.1). No link, no page, the value never touches argv, and
+you are signing up for, a token another local tool prints), use `put` if
+the implementation offers it (SPEC §6.1). Otherwise use the owner-mediated
+request flow. No link, no page, the value never touches argv, and
 `put` never prints it:
 
     keydrop put example-site --generate --username agent@example.com --url https://example.com
@@ -318,10 +341,11 @@ for a credential nothing will sign in with. `--generate` makes a password no
 site knows yet: set it on the account you are creating. For an existing
 account, ask the user for the credential with `request` instead.
 
-`put` is only for values you own. It can replace an item only if `put` made
-it and you pass `--replace`; anything the user stored or changed through a
-page is out of its reach. A replace prints `replaced <name>`, keeps the
-website unless you pass `--url`, and says if the type changed. `request` for
+Use `put` only for values you own. In the reference, replacing an item
+requires `--replace` and a current vault revision that matches the revision
+recorded by `put`. A page write clears that permission. A replacement prints
+`replaced <name>`, keeps the website unless you pass `--url`, and says if
+the type changed. `request` for
 a name that exists warns that the link's value will replace it: say so to
 the user. If a site rejects the generated password, try a
 different `--length`, and ask the user before falling back to `request`.
@@ -335,8 +359,9 @@ the new one.
 - **`ps` shows argv to everyone, and environments to the same user.** A
   value passed as `--key=VALUE` is visible to every local process while that
   process runs. An exported value is visible to anything running as the user.
-  The reference tests poll the process table during writes through a fake
-  `security`, checking that the value never shows up there.
+  The reference tests check every argv keydrop passes to `security`, and poll
+  the process table while test writes run against a fake `security`, until
+  they have caught one mid-write, to show the value doesn't appear there.
 - **Exit codes lie.** Some vault CLIs report success for a failed or no-op
   write. The reference's `security -i` returns only the low 8 bits of an
   OSStatus. That's why every store is read back and compared.

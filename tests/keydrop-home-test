@@ -1101,7 +1101,7 @@ def test_install_line():
     install. Run for real against a throwaway HOME with its own clone and
     bare origin."""
     with open(README) as f:
-        all_blocks = re.findall(r"(?:^    \S.*\n)+", f.read(), re.M)
+        all_blocks = re.findall(r"(?:^ {4}[^\n]*\n)+", f.read(), re.M)
     blocks = [b for b in all_blocks if "install -m 0755" in b]
     merges = [b for b in all_blocks if "merge --ff-only" in b]
     check(len(blocks) == 1 and len(merges) == 1, "README documents one install block and one merge block")
@@ -1110,10 +1110,10 @@ def test_install_line():
     lines = [l[4:] for l in blocks[0].splitlines()]
     merge_lines = [l[4:] for l in merges[0].splitlines()]
 
-    def run(tag, answer, before_diff=None, clean=False, errexit=True, prep=None):
-        """clean: the clone is on origin/main's first commit with no local
-        changes, and the merge block runs after the install block. prep(home)
-        runs after the throwaway HOME is made."""
+    def run(tag, answer, before_diff=None, clean=True, errexit=True, prep=None, at_review=False):
+        """A clean clone runs the merge block after installation. Its HEAD
+        starts at the first commit, or at the reviewed commit with at_review.
+        prep(home) runs after the throwaway HOME is made."""
         home = os.path.join(BASE, f"install-home-{tag}")
         origin = os.path.join(BASE, f"origin-{tag}.git")
         clone = os.path.join(home, "src", "keydrop")
@@ -1129,45 +1129,61 @@ def test_install_line():
         subprocess.run(git + ["clone", "-q", origin, clone], **q)
         target = os.path.join(clone, "keydrop")
 
-        def commit(text, push):
+        def publish(source):
+            subprocess.run(git + ["-C", origin, "fetch", "-q", source, "HEAD:refs/heads/main"], **q)
+
+        def commit(text):
             with open(target, "w") as f:
                 f.write(text)
             subprocess.run(git + ["-C", clone, "add", "-A"], **q)
             subprocess.run(git + ["-C", clone, "commit", "-qm", text], **q)
-            if push:
-                subprocess.run(git + ["-C", clone, "push", "-q", "origin", "HEAD:main"], **q)
-        commit("old\n", True)
+        commit("old\n")
+        publish(clone)
         subprocess.run(git + ["clone", "-q", origin, other], **q)
         with open(os.path.join(other, "keydrop"), "w") as f:
             f.write("reviewed\n")
         subprocess.run(git + ["-C", other, "commit", "-qam", "reviewed"], **q)
-        subprocess.run(git + ["-C", other, "push", "-q", "origin", "HEAD:main"], **q)
+        publish(other)
+        if at_review:
+            subprocess.run(git + ["-C", clone, "pull", "-q", "--ff-only", "origin", "main"], **q)
         if not clean:
-            commit("unpushed\n", False)
+            commit("unpushed\n")
             with open(target, "w") as f:
                 f.write("uncommitted\n")
         # While the user reads the log, another push lands and gets fetched.
         g = " ".join(shlex.quote(a) for a in git)
         late = (f"printf 'unreviewed\\n' > {shlex.quote(os.path.join(other, 'keydrop'))} && "
                 f"{g} -C {shlex.quote(other)} commit -qam unreviewed && "
-                f"{g} -C {shlex.quote(other)} push -q origin HEAD:main && "
+                f"{g} -C {shlex.quote(origin)} fetch -q {shlex.quote(other)} HEAD:refs/heads/main && "
                 f"{g} -C ~/src/keydrop fetch -q origin")
-        at = next(i for i, l in enumerate(lines) if "install -m 0755" in l)
+        at = next(i for i, l in enumerate(lines) if l.startswith('t=; test -n "$sha"'))
         dl = next(i for i, l in enumerate(lines) if " diff " in l)
         pre = lines[:dl] + ([before_diff] if before_diff else [])
         script = "\n".join(pre + lines[dl:at] + [late] + lines[at:] + (merge_lines if clean else [])) + "\n"
         head = lambda c: subprocess.run(git + ["-C", c, "rev-parse", "HEAD"], **q).stdout.decode().strip()
         r = subprocess.run(["/bin/bash"] + (["-e"] if errexit else []) + ["-c", script], input=answer,
                            capture_output=True, text=True, env=env)
-        r.head = head(clone) if clean else None
+        r.head = head(clone)
+        r.reviewed = subprocess.run(git + ["-C", other, "rev-parse", "HEAD~1"],
+                                    **q).stdout.decode().strip()
+        r.installed_sha = os.path.join(home, ".local", "share", "keydrop", "installed-sha")
         installed = os.path.join(home, ".local", "bin", "keydrop")
         got = open(installed).read() if os.path.isfile(installed) else None
         return r, got, installed
 
-    r, got, installed = run("y", "y\n")
-    check(r.returncode == 0 and got == "reviewed\n",
-          "install block installs the commit it showed for review, not a later push, "
-          f"an unpushed commit or the working tree ({got!r}, {r.stderr.strip()[:200]!r})")
+    r, got, _ = run("dirty", "y\n", clean=False)
+    check(got is None and not os.path.exists(r.installed_sha)
+          and "Install requires a clean checkout" in r.stderr,
+          "after a y, the install block refuses a dirty checkout with an unpushed commit")
+
+    r, got, installed = run("y", "y\n", at_review=True)
+    check(r.returncode == 0 and got == "reviewed\n" and r.head == r.reviewed,
+          f"a clean checkout at the reviewed commit installs that commit ({got!r}, {r.stderr.strip()[:200]!r})")
+    recorded = None
+    if os.path.isfile(r.installed_sha):
+        with open(r.installed_sha) as f:
+            recorded = f.read()
+    check(recorded == r.reviewed + "\n", "the install block records the reviewed SHA")
     check("+reviewed" in r.stdout and "unreviewed" not in r.stdout,
           "the review step shows the change that gets installed")
     check(re.search(r"install [0-9a-f]{40}\? \[y/N\]", r.stdout) is not None,
@@ -1182,7 +1198,7 @@ def test_install_line():
     r, got, _ = run("baddiff", "y\n", before_diff=fail_diff)
     check(got is None and "[y/N]" not in r.stdout,
           f"install block neither asks nor installs when git diff fails ({got!r}, {r.stderr.strip()[-120:]!r})")
-    # Install, merge and test blocks in turn, from a clean clone that origin is ahead of.
+    # Install, merge and test blocks in turn, from a clean clone behind the reviewed commit.
     # other-clone's log is old, reviewed ($sha), then the late push.
     r, got, _ = run("merge-y", "y\n", clean=True)
     reviewed = subprocess.run(["/usr/bin/git", "-C", os.path.join(BASE, "other-clone-merge-y"), "rev-parse", "HEAD~1"],
