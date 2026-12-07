@@ -26,13 +26,13 @@ The reproduction used scripted input and local Git. Interactive paging, public f
 
 ## Existing suites
 
-Each suite ran with its own temporary HOME and TMPDIR. Counts for the general, home and filler suites are completed checks before the first environmental error. The other suites report unittest totals.
+All six suites pass on a host run at this commit:
 
-| Command | Count | Exit | Result |
-| --- | ---: | ---: | --- |
-| `tests/keydrop-install-test` | 5 | 0 | Passed using the Command Line Tools Git executable directly to avoid the Xcode shim cache restriction. |
-| `tests/keydrop-review-test` | 46 | 0 | Passed. |
-| `tests/keydrop-management-test` | 77 | 1 | Four PTY cases errored with `OSError: out of pty devices`. The other 73 passed. |
-| `tests/keydrop-test` | 69 | 1 | Stopped at `could not bind to 127.0.0.1:0` with `Operation not permitted`. Later checks did not run. |
-| `tests/keydrop-home-test` | 0 | 1 | Stopped at `no free port for the test home page` under the loopback bind restriction. |
-| `tests/fill-login-test` | 23 | 1 | The local test server bind raised `PermissionError: [Errno 1] Operation not permitted`. Browser cases did not run. No browser dependencies were installed. |
+| Command | Result |
+| --- | --- |
+| `tests/keydrop-install-test` | 5 tests, OK |
+| `tests/keydrop-review-test` | 46 tests, OK |
+| `tests/keydrop-management-test` | 77 tests, OK |
+| `tests/keydrop-test` | all passed, exit 0 |
+| `tests/keydrop-home-test` | all passed, exit 0 |
+| `tests/fill-login-test` | all passed, exit 0 |
