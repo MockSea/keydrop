@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Exercise the README install block against a local bundle and a scratch PATH."""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+PREREQUISITES = ("git", "less", "python3", "shasum")
+README = Path(sys.argv.pop(1)) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / "README.md"
+
+
+class InstallTest(unittest.TestCase):
+    def setUp(self):
+        blocks = re.findall(r"(?:^ {4}[^\n]*\n)+", README.read_text(), re.M)
+        self.install, = ("\n".join(line[4:] for line in block.splitlines())
+                         for block in blocks if "install -m 0755" in block)
+        scratch = tempfile.TemporaryDirectory(prefix="keydrop-install-test-")
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        self.env = {
+            "HOME": str(root / "home"),
+            "PATH": str(root / "bin"),
+            "TMPDIR": str(root / "tmp"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "LC_ALL": "C",
+            "TERM": "dumb",
+        }
+        for name in ("HOME", "PATH", "TMPDIR"):
+            Path(self.env[name]).mkdir()
+        self.bin = Path(self.env["PATH"])
+        for tool in (*PREREQUISITES, "mkdir", "cat", "mktemp", "fold", "tput",
+                     "rm", "rmdir", "install", "cmp"):
+            path = shutil.which(tool)
+            self.assertIsNotNone(path, f"fixture needs {tool}")
+            (self.bin / tool).symlink_to(path)
+
+        source = root / "source"
+        origin = root / "origin.bundle"
+        self.git("init", "-q", "-b", "main", str(source))
+        (source / "keydrop").write_text("#!/bin/sh\nprintf 'dummy\\n'\n")
+        self.git("-C", str(source), "add", "keydrop")
+        self.git("-C", str(source), "commit", "-qm", "dummy CLI")
+        self.sha = self.git("-C", str(source), "rev-parse", "HEAD").strip()
+        self.git("-C", str(source), "bundle", "create", str(origin), "main")
+        home = Path(self.env["HOME"])
+        self.git("clone", "-q", "-b", "main", str(origin), str(home / "src/keydrop"))
+        self.cli = home / ".local/bin/keydrop"
+        self.record = home / ".local/share/keydrop/installed-sha"
+
+    def git(self, *args):
+        git = [str(self.bin / "git"), "-c", "user.name=Test",
+               "-c", "user.email=test@example.com", "-c", "maintenance.auto=false"]
+        result = subprocess.run(git + list(args), env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def run_install(self, answer=""):
+        # Seed sha to check that a failed preflight clears a prior selection.
+        script = ("sha=stale\n" + self.install +
+                  '\nrc=$?\nprintf "selected=%s\\n" "$sha" >&2\nexit "$rc"\n')
+        return subprocess.run(["/bin/bash", "-c", script], input=answer, env=self.env,
+                              capture_output=True, text=True, timeout=30)
+
+    def assert_missing_prerequisite(self, tool):
+        (self.bin / tool).unlink()
+        result = self.run_install("y\n")
+        self.assertEqual(
+            (result.returncode, result.stdout, result.stderr.splitlines()),
+            (1, "", [f"keydrop install: missing required tool: {tool}", "selected="]),
+        )
+        self.assertFalse(self.cli.exists())
+        self.assertFalse(self.record.exists())
+
+    def test_missing_git(self):
+        self.assert_missing_prerequisite("git")
+
+    def test_missing_less(self):
+        self.assert_missing_prerequisite("less")
+
+    def test_missing_python3(self):
+        self.assert_missing_prerequisite("python3")
+
+    def test_missing_shasum(self):
+        self.assert_missing_prerequisite("shasum")
+
+    def test_repeat_install(self):
+        result = self.run_install("y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("diff --git", result.stdout)
+        self.assertIn("[y/N]", result.stdout)
+        self.assertEqual(self.record.read_text(), self.sha + "\n")
+        installed = self.cli.read_bytes()
+
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(),
+                         [self.sha, "This commit is already installed. There is nothing new to install."])
+        self.assertIn(f"selected={self.sha}\n", result.stderr)
+        self.assertEqual(self.cli.read_bytes(), installed)
+        self.assertEqual(self.record.read_text(), self.sha + "\n")
+
+        self.cli.write_text("altered CLI\n")
+        result = self.run_install("y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("diff --git", result.stdout)
+        self.assertIn("[y/N]", result.stdout)
+        self.assertEqual(self.cli.read_bytes(), installed)
+
+
+if __name__ == "__main__":
+    unittest.main()

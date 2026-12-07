@@ -110,23 +110,27 @@ transport is Tailscale Serve,** install the reference implementation:
 
 1. Clone the repo, for example to `~/src/keydrop`.
 2. Follow the README's install block in the user's terminal. Have them fetch
-   and resolve `$sha` and check the printed SHA. Use the README's installed
-   SHA and blob check to choose the review base, falling back to Git's empty
-   tree when the record is missing or the installed file fails the check.
-   Have the user finish reading the whole-tree diff in their terminal.
-   Leave the review to the user. Do not run it, relay it or summarize it.
-   The README's review command makes control bytes visible, wraps long
-   lines and clears `$sha` if it cannot generate or display the review.
-   Have the user decline if the diff adds a `.gitattributes` file.
-   Let the user answer the prompt. Only an exact `y` installs the selected
-   commit. The block checks that the checkout is clean and that its HEAD
-   is the reviewed commit or an ancestor before writing the CLI. After it
-   records the SHA and leaves `$sha` set, have the user run the README's
-   checkout block in the same terminal. It verifies HEAD equals `$sha`
-   immediately after the fast-forward merge. Then run the repeatable
-   checkout check. If the user declines or any review, install, merge or
-   checkout check fails, stop setup, tell the user and run nothing from
-   the checkout, including its tests.
+   and resolve `$sha` and check the printed SHA. If a required tool is
+   missing, the block names it and fails before showing the review. The
+   block uses the recorded SHA and blob check to choose the review base.
+   It uses Git's empty tree when the record is missing or the installed
+   file fails the check.
+   If the recorded SHA and installed CLI already match the selected commit,
+   the block reports that there is nothing new to install. Continue to the
+   checkout block using that SHA. Otherwise have the user finish reading
+   the whole-tree diff in their terminal. Leave the review to the user.
+   Do not run it, relay it or summarize it. The display makes control bytes
+   visible and wraps long lines. If the review cannot be generated or shown,
+   the block clears `$sha` and fails. Have the user decline if the diff adds
+   a `.gitattributes` file. Let the user answer the prompt. Only an exact
+   `y` installs the selected commit. Before writing the CLI, the block
+   checks that the checkout is clean and that HEAD is the reviewed commit
+   or an ancestor. After the block records the SHA and leaves `$sha` set,
+   have the user run the README's checkout block in the same terminal.
+   That block verifies HEAD equals `$sha` immediately after the fast-forward
+   merge. Then run the repeatable checkout check. If the user declines or
+   any review, install, merge or checkout check fails, stop setup, tell
+   the user and run nothing from the checkout, including its tests.
 3. Create `~/.config/keydrop`, then write `~/.config/keydrop/config.json` with at least
    `{"owner_login": "<the login the user confirmed>"}`. `config.example.json`
    lists every key.
