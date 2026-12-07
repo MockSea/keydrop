@@ -1643,7 +1643,8 @@ def credential_inputs(schema, focus=False, carry_schema=True, error_control=None
 def render_form(name, note, action, error="", schema=None, expires=None, csrf="", error_control=None):
     """The request page: exactly the requester's fields. There is no field
     editor here: what the requester asked for is what gets stored."""
-    body = (f'<div class="entry"><p class="meta">CREDENTIAL REQUEST</p><h1>{html.escape(name)}</h1>'
+    heading = "CREDENTIAL REQUEST" if schema else "SECRET REQUEST"
+    body = (f'<div class="entry"><p class="meta">{heading}</p><h1>{html.escape(name)}</h1>'
             + (f"<p>{html.escape(note)}</p>" if note else "")
             + '<p>It goes straight into the vault. Stored values never appear on this page.</p>'
             + error_line(error)
@@ -1652,7 +1653,8 @@ def render_form(name, note, action, error="", schema=None, expires=None, csrf=""
             + credential_inputs(schema, focus=True, carry_schema=False, error_control=error_control)
             + '<button type="submit">Store</button></form>')
     if expires:
-        body += '<p class="meta">Link ends ' + time.strftime("%H:%M", time.localtime(expires)) + '.</p>'
+        end = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(expires))
+        body += f'<p class="meta">Link ends {end}.</p>'
     return PAGE.format(body=body + '</div>')
 
 
@@ -2460,7 +2462,9 @@ class Server(http.server.HTTPServer):
             self.server_bind()
         except OSError as e:
             self.server_close()
-            raise KeydropError(f"127.0.0.1:{port} is already taken on this Mac ({e.strerror})")
+            if e.errno == errno.EADDRINUSE:
+                raise KeydropError(f"127.0.0.1:{port} is already taken on this Mac ({e.strerror})")
+            raise KeydropError(f"{e.strerror}: could not bind to 127.0.0.1:{port}")
         self.listening = False
         self.token, self.name, self.note, self.pin = token, name, note, pin
         self.bad = self.requests = 0
@@ -3640,6 +3644,20 @@ policy.json in the state directory. SPEC.md section 5 has the field model.
 """
 
 
+REQUEST_USAGE = """Usage: keydrop request <name> [--note "what it's for"] [--ttl 15m] [--http]
+
+Print a one-shot link to enter a secret or credential fields.
+  --type secret                              One value (the usual default)
+  --type credential [--fields totp,url,notes]  Username, password and optional fields
+  --template <service> (or --type <template>)  Fields for a known service
+  --schema <file.json>                        Field definitions from a file
+  --fields '<JSON list>'                       Custom field definitions
+
+Only the configured tailnet owner login can open the link and submit a value.
+To cancel a pending request, run keydrop cancel <name>.
+"""
+
+
 def usage_cli():
     """`run --help` and `put --help`: the same text as `keydrop --help`, exit 0."""
     print(USAGE)
@@ -3738,6 +3756,9 @@ def main(argv):
                 else "keydrop help lists the commands")
         print(f"keydrop: no command {cmd!r}: {hint}", file=sys.stderr)
         return 2
+    if cmd == "request" and rest in (["-h"], ["--help"]):
+        print(REQUEST_USAGE, end="")
+        return 0
     try:
         require_config(stop=(cmd == "home" and "--stop" in rest))
         if cmd == "config" and not rest:
