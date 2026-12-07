@@ -11,7 +11,7 @@ the page's route; `security` is the fake in tests/fakes.py.
 KEYDROP_UNDER_TEST=<path> runs the same tests against another copy of the
 script (an older commit, say), to see which of them it fails.
 """
-import contextlib, email.message, html.parser, importlib.machinery, importlib.util, io, json, math
+import contextlib, email.message, errno, html.parser, importlib.machinery, importlib.util, io, json, math
 import os, re, socket, subprocess, sys, tempfile, threading, time, types, unittest
 from unittest.mock import patch
 
@@ -754,6 +754,53 @@ class Recovery(PageTest):
         bare = re.findall(r"<label>(?!<input)", entry)
         self.assertEqual(bare, [], "a label with no control")
         self.assertIn('<label for="template">', KD.render_vault("/t", "csrf", {}, {}, None))
+
+
+class RequestExperience(PageTest):
+    def test_denied_bind_reports_the_os_error(self):
+        stderr = io.StringIO()
+        with (patch.object(KD, "tailnet_host", return_value=HOST),
+              patch.object(KD.Server, "server_bind",
+                           side_effect=PermissionError(errno.EPERM, "Operation not permitted")),
+              contextlib.redirect_stderr(stderr)):
+            code = KD.main(["request", "demo-secret", "--note", "for the summariser", "--ttl", "15m"])
+        self.assertEqual(code, 1)
+        self.assertEqual(stderr.getvalue(),
+                         "keydrop: Operation not permitted: could not bind to 127.0.0.1:0\n")
+
+    def test_bind_collision_still_reports_the_port_in_use(self):
+        with patch.object(KD.Server, "server_bind",
+                          side_effect=OSError(errno.EADDRINUSE, "Address already in use")):
+            with self.assertRaisesRegex(KD.KeydropError, "127.0.0.1:47999 is already taken"):
+                KD.OneShot(TOKEN, "demo-secret", "", port=PORT)
+
+    def test_request_help_needs_no_configuration(self):
+        for flag in ("--help", "-h"):
+            with self.subTest(flag=flag):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (patch.object(KD, "CONFIG_PROBLEMS", ["missing configuration"]),
+                      contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr)):
+                    code = KD.main(["request", flag])
+                self.assertEqual(code, 0)
+                self.assertEqual(stderr.getvalue(), "")
+                self.assertIn("keydrop request <name>", stdout.getvalue())
+                self.assertIn("configured tailnet owner login", stdout.getvalue())
+                self.assertIn("keydrop cancel <name>", stdout.getvalue())
+
+    def test_request_heading_matches_the_fields(self):
+        plain = self.form_page(make_page(name="demo-secret"))
+        self.assertIn(">SECRET REQUEST<", plain)
+        self.assertNotIn(">CREDENTIAL REQUEST<", plain)
+        schema = KD.validate_schema({"service": "demo", "fields": [
+            {"name": "password", "label": "Password", "kind": "secret", "required": True}]})
+        typed = self.form_page(make_page(name="demo-credential", schema=schema))
+        self.assertIn(">CREDENTIAL REQUEST<", typed)
+        self.assertNotIn(">SECRET REQUEST<", typed)
+
+    def test_request_deadline_includes_utc_and_the_date(self):
+        srv = make_page(name="demo-expiry")
+        srv.expires = KD.calendar.timegm((2026, 12, 8, 0, 2, 0))
+        self.assertIn("Link ends 2026-12-08 00:02 UTC.", self.form_page(srv))
 
 
 if __name__ == "__main__":

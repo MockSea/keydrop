@@ -635,7 +635,8 @@ How the states fit together:
   home), and only to the owner holding the right token. An implementation
   MUST NOT keep a listener up longer just to show them.
 - **The form tells the owner the deadline.** On a surface with a deadline,
-  S-FORM includes `Link ends HH:MM.` so a later S-GONE is not a surprise.
+  S-FORM states when the link ends. A one-shot request includes the date
+  and time in UTC (`Link ends YYYY-MM-DD HH:MM UTC.`).
 - **Bad requests.** S-REFUSED (except a wrong Host, and a route that is no
   longer ours, which ends the page instead), S-BAD-LINK, S-BAD-FORM, S-TOO-BIG and a
   refused form token count toward I4's limit, under I10's rules on a
@@ -682,7 +683,7 @@ have no reliable type, and the server checks the bytes.
 ```html
 <h1>{name}</h1>
 <p>{note}</p>                                  <!-- only if a note was given -->
-<p class="meta">Link ends {HH:MM}.</p>
+<p class="meta">Link ends {YYYY-MM-DD HH:MM} UTC.</p>
 <p class="err">{error}</p>                     <!-- only on S-EMPTY / S-INVALID -->
 <form method="post" action="{path}" enctype="multipart/form-data" autocomplete="off">
 <input type="hidden" name="csrf" value="{form token}">
@@ -697,7 +698,7 @@ have no reliable type, and the server checks the bytes.
 ```html
 <h1>{name}</h1>
 <p>{note}</p>
-<p class="meta">Link ends {HH:MM}.</p>
+<p class="meta">Link ends {YYYY-MM-DD HH:MM} UTC.</p>
 <form method="post" action="{path}" enctype="multipart/form-data" autocomplete="off">
 <input type="hidden" name="csrf" value="{form token}">
 <label for="username">Username</label>
@@ -1095,7 +1096,8 @@ The reference differs from the spec in the following ways.
 - **Page shell and copy.** Every page, the request and message pages
   included, uses the reference's own shell, and bare responses are
   `text/plain`. The request form labels a plain secret `Secret value`, adds
-  a header line and intro text, and puts `Link ends` after the form.
+  a `SECRET REQUEST` heading for a plain secret or `CREDENTIAL REQUEST`
+  for typed fields, and puts the UTC deadline after the form.
   Per-field size errors read `{Label} is too long.` or `Value is too long.`
   The vault and home pages are a key-management view (search, rotation
   dates, activity), and their copy doesn't match the 7.4 table: the
