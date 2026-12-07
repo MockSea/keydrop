@@ -40,34 +40,58 @@ For a first install, clone the repository to the path used below.
     git clone https://github.com/MockSea/keydrop.git ~/src/keydrop
 
 For installs and upgrades, fetch, review and install the selected commit.
+The install block requires `git`, `less`, `python3` and `shasum` on PATH.
+If one is missing, the block names it and returns a nonzero status before
+displaying the review or approval prompt.
 
     {
-    sha= && mkdir -p ~/.local/bin ~/.local/share/keydrop && git -C ~/src/keydrop fetch -q origin && sha=$(git -C ~/src/keydrop rev-parse --verify -q 'origin/main^{commit}') && echo "$sha"
-    old=$(cat ~/.local/share/keydrop/installed-sha 2>/dev/null) || old=
-    blob=; test -z "$old" || blob=$(git -C ~/src/keydrop rev-parse --verify "${old}^{commit}:keydrop" 2>/dev/null) || blob=
-    if [ -z "$old" ] || [ -z "$blob" ] || [ "$blob" != "$(git -C ~/src/keydrop hash-object --no-filters ~/.local/bin/keydrop 2>/dev/null)" ]; then old=4b825dc642cb6eb9a060e54bf8d69288fbee4904; fi
-    d=; test -n "$sha" && d=$(mktemp -d "${TMPDIR:-/tmp}/keydrop.XXXXXXXX") && git -C ~/src/keydrop diff --no-color --text --no-textconv --no-ext-diff --no-renames "$old" "$sha" > "$d/diff" &&
-    (set -o pipefail; LC_ALL=C cat -vt "$d/diff" | fold -w "$(tput cols || echo 80)") > "$d/display" &&
-    less -+S "$d/display" || sha=
-    test -z "$d" || rm -f "$d/diff" "$d/display"
-    test -z "$d" || rmdir "$d"
-    t=; test -n "$sha" && { test ! -d ~/.local/bin/keydrop || { echo '~/.local/bin/keydrop is a directory; not installing' >&2; false; }; } &&
-    printf 'install %s? [y/N] ' "$sha" && IFS= read -r a && test "$a" = y &&
-    { s=$(git -C ~/src/keydrop status --porcelain --untracked-files=all) &&
-      test -z "$s" && git -C ~/src/keydrop merge-base --is-ancestor HEAD "$sha" ||
-      { echo 'Install requires a clean checkout whose HEAD is at or behind the reviewed commit' >&2; false; }; } &&
-    t=$(mktemp "${TMPDIR:-/tmp}/keydrop.XXXXXXXX") && git -C ~/src/keydrop show "$sha":keydrop > "$t" &&
-    install -m 0755 "$t" ~/.local/bin/keydrop && cmp -s "$t" ~/.local/bin/keydrop &&
-    printf '%s\n' "$sha" > ~/.local/share/keydrop/installed-sha || sha=
-    test -z "$t" || rm -f "$t"
+    sha=
+    if (
+        for tool in git less python3 shasum; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+                printf 'keydrop install: missing required tool: %s\n' "$tool" >&2
+                exit 1
+            fi
+        done
+    ); then
+        mkdir -p ~/.local/bin ~/.local/share/keydrop && git -C ~/src/keydrop fetch -q origin && sha=$(git -C ~/src/keydrop rev-parse --verify -q 'origin/main^{commit}') && echo "$sha" || sha=
+        old=$(cat ~/.local/share/keydrop/installed-sha 2>/dev/null) || old=
+        blob=; test -z "$old" || blob=$(git -C ~/src/keydrop rev-parse --verify "${old}^{commit}:keydrop" 2>/dev/null) || blob=
+        if [ -z "$old" ] || [ -z "$blob" ] || [ "$blob" != "$(git -C ~/src/keydrop hash-object --no-filters ~/.local/bin/keydrop 2>/dev/null)" ]; then old=4b825dc642cb6eb9a060e54bf8d69288fbee4904; fi
+        if [ -n "$sha" ] && [ "$old" = "$sha" ]; then
+            printf '%s\n' 'This commit is already installed. There is nothing new to install.'
+        elif [ -n "$sha" ]; then
+            d=; d=$(mktemp -d "${TMPDIR:-/tmp}/keydrop.XXXXXXXX") && git -C ~/src/keydrop diff --no-color --text --no-textconv --no-ext-diff --no-renames "$old" "$sha" > "$d/diff" &&
+            (set -o pipefail; LC_ALL=C cat -vt "$d/diff" | fold -w "$(tput cols || echo 80)") > "$d/display" &&
+            less -+S "$d/display" || {
+              printf '%s\n' 'keydrop install: could not prepare or display the review' >&2
+              sha=
+            }
+            test -z "$d" || rm -f "$d/diff" "$d/display" || :
+            test -z "$d" || rmdir "$d" || :
+            t=; test -n "$sha" && { test ! -d ~/.local/bin/keydrop || { echo '~/.local/bin/keydrop is a directory; not installing' >&2; false; }; } &&
+            printf 'install %s? [y/N] ' "$sha" && IFS= read -r a && test "$a" = y &&
+            { s=$(git -C ~/src/keydrop status --porcelain --untracked-files=all) &&
+              test -z "$s" && git -C ~/src/keydrop merge-base --is-ancestor HEAD "$sha" ||
+              { echo 'Install requires a clean checkout whose HEAD is at or behind the reviewed commit' >&2; false; }; } &&
+            t=$(mktemp "${TMPDIR:-/tmp}/keydrop.XXXXXXXX") && git -C ~/src/keydrop show "$sha":keydrop > "$t" &&
+            install -m 0755 "$t" ~/.local/bin/keydrop && cmp -s "$t" ~/.local/bin/keydrop &&
+            printf '%s\n' "$sha" > ~/.local/share/keydrop/installed-sha || sha=
+            test -z "$t" || rm -f "$t" || :
+        fi
+    fi
+    test -n "$sha"
     }
 
 Review the whole-tree diff, including the CLI, the launchd template, the
 filler and its checkout dependencies. The recorded commit is the review
 base if its CLI blob matches the installed file. On first install, or if
-that check fails, review the whole tree as additions. The display makes
-control bytes visible and wraps long lines. If staging or paging the diff
-fails, the block clears the selected SHA and skips the install prompt.
+that check fails, review the whole tree as additions. If the recorded SHA
+and installed CLI already match the selected commit, the block says there
+is nothing new to install and succeeds without showing a diff or asking
+for approval. The display makes control bytes visible and wraps long
+lines. If staging or paging the diff fails, the block clears the selected
+SHA and returns a nonzero status.
 Decline if the diff adds a `.gitattributes` file, which can change bytes
 during checkout.
 
@@ -79,7 +103,7 @@ after comparing the installed bytes with that commit. If the comparison
 or recording fails, the block clears the SHA and leaves any files already
 written in place. Add `~/.local/bin` to PATH.
 
-A nonempty `$sha` gates the checkout step. After a successful install,
+A nonempty `$sha` gates the checkout step. After the install block succeeds,
 move the checkout to that commit in the same terminal.
 
     test -n "$sha" &&
@@ -808,7 +832,11 @@ doc that shows its command:
 
     tests/fill-login-test
 
-The suites use a fake keychain and a stub Tailscale configuration.
+To check the README install block against a local Git bundle:
+
+    tests/keydrop-install-test
+
+The core suites use a fake keychain and a stub Tailscale configuration.
 The request and home suites need loopback ports and background processes.
 The management suite needs a PTY. The home suite also needs `plutil`, `git`,
 and `/usr/sbin/lsof`.

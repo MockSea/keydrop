@@ -1156,7 +1156,7 @@ def test_install_line():
                 f"{g} -C {shlex.quote(other)} commit -qam unreviewed && "
                 f"{g} -C {shlex.quote(origin)} fetch -q {shlex.quote(other)} HEAD:refs/heads/main && "
                 f"{g} -C ~/src/keydrop fetch -q origin")
-        at = next(i for i, l in enumerate(lines) if l.startswith('t=; test -n "$sha"'))
+        at = next(i for i, l in enumerate(lines) if l.lstrip().startswith('t=; test -n "$sha"'))
         dl = next(i for i, l in enumerate(lines) if " diff " in l)
         pre = lines[:dl] + ([before_diff] if before_diff else [])
         script = "\n".join(pre + lines[dl:at] + [late] + lines[at:] + (merge_lines if clean else [])) + "\n"
