@@ -72,7 +72,7 @@ class Inputs(html.parser.HTMLParser):
             self.inputs[a["name"]] = a
         if "id" in a:
             self.ids[a["id"]] = a
-        self.named = a if "id" in a and tag in ("button", "p") else None
+        self.named = a if "id" in a and tag in ("button", "p", "time") else None
 
     def handle_data(self, data):
         if self.option:
@@ -721,6 +721,52 @@ class FormScript(KindTest):
         for picker, text in (seen[:2], seen[2:]):
             self.assertEqual((picker["hidden"], text["value"], text["tabindex"], text["label"]),
                              (True, "Ontario", 0, "f_state"))
+
+    def ends(self, kind, zone, now, end, *steps, lang="en_US"):
+        """What kind's form says about its end time on a phone in this zone:
+        first at now, then after each step."""
+        srv = R.make_page(schema=KD.kind_schema(kind))
+        srv.expires = end
+        sent = json.dumps({"script": KD.PAGE_SCRIPT, "controls": Inputs(self.form_page(srv)).ids, "now": now * 1000,
+                           "steps": [["see", "ends"], *(s for step in steps for s in (step, ["see", "ends"]))]})
+        r = subprocess.run([NODE, os.path.join(HERE, "fake-page.js")], input=sent, capture_output=True, text=True,
+                           timeout=120, env=dict(os.environ, TZ=zone, LC_ALL=lang + ".UTF-8"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return [s["text"].replace("\u202f", " ") for s in json.loads(r.stdout)]
+
+    def test_the_end_time_is_the_phones_own(self):
+        at = lambda *t: KD.calendar.timegm((*t, 0))
+        # Behind UTC, where the UTC date is already tomorrow.
+        for kind in KINDS:
+            self.assertEqual(self.ends(kind, "America/Los_Angeles", at(2026, 12, 13, 6, 26), at(2026, 12, 13, 6, 41)),
+                             ["at 10:41 PM"])
+        for zone, now, end, said in (
+                ("America/Los_Angeles", (2026, 12, 12, 23, 50), (2026, 12, 13, 0, 5), "at 4:05 PM"),
+                ("America/Los_Angeles", (2026, 12, 13, 7, 50), (2026, 12, 13, 8, 5), "tomorrow at 12:05 AM"),
+                ("America/Los_Angeles", (2027, 1, 1, 7, 50), (2027, 1, 1, 8, 5), "tomorrow at 12:05 AM"),
+                ("America/Los_Angeles", (2026, 12, 13, 6, 26), (2026, 12, 15, 6, 41), "Dec 14 at 10:41 PM"),
+                ("Asia/Tokyo", (2026, 12, 12, 14, 50), (2026, 12, 12, 15, 5), "tomorrow at 12:05 AM"),
+                ("Asia/Tokyo", (2026, 12, 12, 15, 5), (2026, 12, 12, 15, 20), "at 12:20 AM")):
+            with self.subTest(zone=zone, end=end):
+                self.assertEqual(self.ends("login", zone, at(*now), at(*end)), [said])
+        self.assertEqual(self.ends("login", "Europe/Berlin", at(2026, 12, 12, 20, 0), at(2026, 12, 12, 20, 41),
+                                   lang="de_DE"), ["at 21:41"])
+
+    def test_the_end_time_names_its_zone_when_the_clocks_change(self):
+        at = lambda *t: KD.calendar.timegm((*t, 0))
+        # 1:40 AM comes twice that night. The page opens and the link ends in
+        # the first; the phone then reaches the second.
+        self.assertEqual(self.ends("card", "America/Los_Angeles", at(2026, 11, 1, 8, 25), at(2026, 11, 1, 8, 40),
+                                   ["clock", "ends", at(2026, 11, 1, 9, 20) * 1000]),
+                         ["at 1:40 AM", "at 1:40 AM PDT"])
+        self.assertEqual(self.ends("card", "America/Los_Angeles", at(2026, 11, 1, 8, 50), at(2026, 11, 1, 9, 5)),
+                         ["at 1:05 AM PST"])
+
+    def test_tomorrow_becomes_today_at_midnight(self):
+        at = lambda *t: KD.calendar.timegm((*t, 0))
+        self.assertEqual(self.ends("card", "America/Los_Angeles", at(2026, 12, 13, 7, 50), at(2026, 12, 13, 8, 5),
+                                   ["clock", "ends", at(2026, 12, 13, 8, 1) * 1000]),
+                         ["tomorrow at 12:05 AM", "at 12:05 AM"])
 
     def test_mistakes_are_caught_before_sending(self):
         this_year, month = time.localtime()[:2]

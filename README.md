@@ -412,10 +412,15 @@ beside every field that was wrong. Saving can take a few seconds, so `Store`
 turns off after the first tap.
 
 A small script on these three forms does this. It is the only script
-keydrop serves. It is the same for every request, works only on the form, and
-can't store or send anything. The page's security policy allows that exact
+keydrop serves. It is the same for every request, works only on the form and
+the link's end time, and can't store or send anything. The page's security policy allows that exact
 script by its hash and no other. With scripts off, the forms still work: the
 server checks and tidies every value itself.
+
+Every page with an end time says when its link ends. These three forms say it in
+the phone's own time, like `Link ends at 10:41 PM`, or `tomorrow at 12:05 AM`.
+The other pages, and these with scripts off, give the Mac's time with its zone,
+like `Link ends at 10:41 PM PST`, and the date when it isn't today.
 
 keydrop works out `network` from the number when the card is saved: `Visa`,
 `Mastercard`, `American Express`, `Discover`, `Diners`, `JCB`, `UnionPay`,

@@ -799,10 +799,35 @@ class RequestExperience(PageTest):
         self.assertIn(">CREDENTIAL REQUEST<", typed)
         self.assertNotIn(">SECRET REQUEST<", typed)
 
-    def test_request_deadline_includes_utc_and_the_date(self):
-        srv = make_page(name="demo-expiry")
-        srv.expires = KD.calendar.timegm((2026, 12, 8, 0, 2, 0))
-        self.assertIn("Link ends 2026-12-08 00:02 UTC.", self.form_page(srv))
+    def test_every_page_gives_its_end_time_with_its_zone(self):
+        """What the server writes, so what a browser with scripts off shows."""
+        schema = KD.validate_schema({"service": "demo", "fields": [
+            {"name": "password", "label": "Password", "kind": "secret", "required": True}]})
+        pages = [make_page(), make_page(schema=schema), make_page("vault"),
+                 *(make_page(schema=KD.kind_schema(kind)) for kind in ("card", "address", "login"))]
+        real, zone = time.localtime, os.environ.get("TZ")
+
+        def restore():
+            os.environ.pop("TZ", None)
+            if zone is not None:
+                os.environ["TZ"] = zone
+            time.tzset()
+        self.addCleanup(restore)
+        for tz, now, end, said in (
+                # Behind UTC, where the UTC date is already tomorrow.
+                ("America/Los_Angeles", (2026, 12, 13, 6, 26), (2026, 12, 13, 6, 41), "at 10:41 PM PST"),
+                ("America/Los_Angeles", (2026, 7, 13, 6, 26), (2026, 7, 13, 6, 41), "at 11:41 PM PDT"),
+                ("America/Los_Angeles", (2026, 12, 13, 7, 50), (2026, 12, 13, 8, 5), "Dec 13 at 12:05 AM PST"),
+                ("UTC", (2026, 12, 13, 6, 26), (2026, 12, 13, 6, 41), "at 6:41 AM UTC")):
+            os.environ["TZ"] = tz
+            time.tzset()
+            now, end = (KD.calendar.timegm((*t, 0)) for t in (now, end))
+            with patch.object(KD.time, "localtime", lambda at=None: real(now if at is None else at)):
+                for srv in pages:
+                    srv.expires = end
+                    with self.subTest(tz=tz, end=end, page=srv.name, schema=getattr(srv, "schema", None)):
+                        self.assertIn(f'Link ends <time id="ends" datetime="{KD.iso(end)}">{said}</time>.',
+                                      self.form_page(srv))
 
 
 if __name__ == "__main__":
