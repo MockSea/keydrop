@@ -2,7 +2,8 @@
 """keydrop — hand a secret to a local tool or agent through a one-shot link
 instead of pasting it into a chat.
 
-    keydrop request <name> [--type secret|credential|<template>] [--fields totp,url,notes]
+    keydrop request <name> [--type secret|card|address|login|credential|<template>]
+                   [--fields totp,url,notes]
                    [--note "what it's for"] [--ttl 15m] [--http]
     keydrop vault [--ttl 15m] [--http]
                               a session link for listing, adding, replacing
@@ -187,12 +188,22 @@ path in KEYDROP_CONFIG), and environment variables, which win over the file:
                                              tailscale on PATH, else the first of
                                              TAILSCALE_CANDIDATES that is an executable file
     tailscale_socket KEYDROP_TS_SOCKET       passed as --socket only when set
+    op_vault         KEYDROP_OP_VAULT        1Password vault for new items; empty (the
+                                             default) keeps them in the keychain
+    op_token_item    KEYDROP_OP_TOKEN_ITEM   the keydrop item holding that vault's service account
+                                             token (default op-service-account-token)
+    op               KEYDROP_OP              the 1Password CLI; empty: op on PATH, else OP_CANDIDATES
+
+With op_vault set and the token item stored, a new name is saved in 1Password
+(OpVault). Without either, everything stays in the keychain. A name already in
+the keychain is read and replaced there, and the token item never leaves it.
+See Vaults.
 
 Test-only overrides: KEYDROP_SECURITY (the `security` binary) and
 KEYDROP_WATCH_INTERVAL (seconds, capped at WATCH_INTERVAL).
 """
-import base64, calendar, email.message, errno, fcntl, hashlib, hmac, html, http.server, io, json, math, os, re
-import secrets, shutil, signal, socket, stat, subprocess, sys, threading, time, urllib.parse
+import base64, calendar, contextlib, email.message, errno, fcntl, hashlib, hmac, html, http.server, io, json, math, os, re
+import secrets, shutil, signal, socket, stat, subprocess, sys, threading, time, unicodedata, urllib.parse
 
 CONFIG_PATH = os.environ.get("KEYDROP_CONFIG") or os.path.expanduser("~/.config/keydrop/config.json")
 CONFIG_KEYS = {   # file key: (env var, default)
@@ -204,12 +215,17 @@ CONFIG_KEYS = {   # file key: (env var, default)
     "home_port": ("KEYDROP_HOME_PORT", "9443"),
     "tailscale": ("KEYDROP_TAILSCALE", ""),
     "tailscale_socket": ("KEYDROP_TS_SOCKET", ""),
+    "op_vault": ("KEYDROP_OP_VAULT", ""),
+    "op_token_item": ("KEYDROP_OP_TOKEN_ITEM", "op-service-account-token"),
+    "op": ("KEYDROP_OP", ""),
 }
 # These end up inside the `security -i` command line, which splits on
 # whitespace and honours quotes, so they are held to a plain charset.
 ACCOUNT_RE = re.compile(r"[A-Za-z0-9._@+-]{1,64}")
 PREFIX_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 LABEL_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+# A 1Password vault's name or ID. It goes on op's argv, so it can't look like a flag.
+OP_VAULT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}")
 # A Tailscale login as serve sends it: user@domain, or user@github and the like.
 LOGIN_RE = re.compile(r"[^\s@\x00-\x1f\x7f]+@[^\s@\x00-\x1f\x7f]+")
 
@@ -239,6 +255,14 @@ def load_config():
         if val is None:
             val = data.get(key, default)
         out[key] = str(val).strip() if val is not None else ""
+
+    def every(key):
+        """The setting from the environment, the file and the default."""
+        env, default = CONFIG_KEYS[key]
+        return {str(v).strip() for v in (os.environ.get(env), data.get(key), default) if v is not None}
+    # Where the 1Password token may be. get and run refuse all of these, so
+    # setting a variable for one command doesn't hide the one in use.
+    out["token_services"] = frozenset(p + t for p in every("service_prefix") for t in every("op_token_item"))
     out["owner_login"] = out["owner_login"].lower()
     if out["owner_login"] and not LOGIN_RE.fullmatch(out["owner_login"]):
         problems.append(("owner_login", f"owner_login {out['owner_login']!r} doesn't look like a tailnet login (user@domain)"))
@@ -248,6 +272,10 @@ def load_config():
         problems.append(("service_prefix", "service_prefix must be 1-64 of A-Z a-z 0-9 . _ -"))
     if not LABEL_RE.fullmatch(out["launchd_label"]):
         problems.append(("launchd_label", "launchd_label must be 1-128 of A-Z a-z 0-9 . _ -"))
+    if out["op_vault"] and not OP_VAULT_RE.fullmatch(out["op_vault"]):
+        problems.append(("op_vault", "op_vault must be 1-64 of A-Z a-z 0-9 space . _ -, starting with a letter or digit"))
+    if not re.fullmatch(r"[a-z0-9._-]{1,64}", out["op_token_item"]):
+        problems.append(("op_token_item", "op_token_item must be a keydrop item name ([a-z0-9._-], 1-64 chars)"))
     try:
         port = int(out["home_port"])
         if not 1 <= port <= 65535:
@@ -297,11 +325,25 @@ def find_tailscale():
 
 
 TAILSCALE = find_tailscale()
+OP_VAULT = CONFIG["op_vault"]            # "" means 1Password is off
+OP_TOKEN_ITEM = CONFIG["op_token_item"]
+TOKEN_SERVICES = CONFIG["token_services"]
+OP_CANDIDATES = ("/opt/homebrew/bin/op", "/usr/local/bin/op")
+
+
+def find_op():
+    if CONFIG["op"]:
+        return CONFIG["op"]
+    found = shutil.which("op")
+    return found or next((p for p in OP_CANDIDATES if os.path.isfile(p) and os.access(p, os.X_OK)), "")
+
+
 SECURITY = os.environ.get("KEYDROP_SECURITY", "/usr/bin/security")
 
 SERVICE_PREFIX = CONFIG["service_prefix"]
 ACCOUNT = CONFIG["account"]
 NAME_RE = re.compile(r"^[a-z0-9._-]{1,64}$")
+FIELD_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")   # a schema's field names
 NOTE_MAX = 200
 DEFAULT_TTL = 15 * 60
 MAX_TTL = 60 * 60
@@ -355,6 +397,11 @@ class RunStartError(KeydropError):
 BAD_FORM = "That didn't look like the form."
 
 
+class VaultTrouble(KeydropError):
+    """A vault left in a state the owner has to clear up. Names the item and
+    what to do, never a value, so a page may show it."""
+
+
 class BadForm(KeydropError):
     """S-BAD-FORM: a body that isn't the page's own form. Counts as a bad request."""
 
@@ -364,11 +411,13 @@ class BadForm(KeydropError):
 
 class FieldError(KeydropError):
     """A value the owner can fix, naming the form control it belongs to, so
-    the page can point at it."""
+    the page can point at it. problems is {control: message}: everything
+    wrong with an autofill kind's form, in page order, and otherwise this one."""
 
-    def __init__(self, message, control):
+    def __init__(self, message, control, problems=None):
         super().__init__(message)
         self.control = control
+        self.problems = problems or ({control: message} if control else {})
 
 
 class Expired(KeydropError):
@@ -481,6 +530,303 @@ TEMPLATES = {
 }
 
 
+# The kinds a phone's autofill can fill (SPEC 5.7). Kept apart from TEMPLATES,
+# so a bare `request card` is still the plain secret it always was. Everything
+# but a username is kind `secret`: an address is private too.
+KINDS = {
+    "card": [
+        schema_field("name", label="Name on card", max=128),
+        schema_field("number", label="Card number", max=32),
+        schema_field("exp", label="Expiry", max=16),
+        schema_field("csc", label="Security code", max=4),
+    ],
+    "address": [
+        schema_field("name", label="Full name", max=128),
+        schema_field("line1", label="Address line 1", max=256),
+        schema_field("line2", required=False, label="Address line 2", max=256),
+        schema_field("city", label="City", max=128),
+        schema_field("state", required=False, label="State or region", max=128),
+        schema_field("postal_code", label="Postal code", max=32),
+        schema_field("country", label="Country", max=64),
+        schema_field("tel", required=False, label="Phone", max=64),
+        schema_field("email", required=False, label="Email", max=254),
+    ],
+    "login": [
+        # Not credential's "Username": the label keeps the two apart in schema_kind.
+        schema_field("username", "text", label="Username or email", max=512),
+        schema_field("password"),
+    ],
+}
+
+
+def kind_schema(kind):
+    """A kind's schema. Its `service` is the kind, which is how a stored
+    definition still says what it is (schema_kind)."""
+    return validate_schema({"service": kind, "fields": KINDS[kind]})
+
+
+def schema_kind(schema):
+    """card, address or login when the schema is exactly that kind's, else
+    None. Compared field by field, so a custom schema that only borrows the
+    name gets no autofill markup and stays under the credential policy."""
+    kind = (schema or {}).get("service")
+    return kind if kind in KINDS and schema["fields"] == KINDS[kind] else None
+
+
+def luhn_ok(digits):
+    total = 0
+    for i, c in enumerate(reversed(digits)):
+        n = int(c) * (1 + i % 2)
+        total += n - 9 if n > 9 else n
+    return total % 10 == 0
+
+
+# The first digits each card network gives out, as (first, last) pairs.
+CARD_NETWORKS = (
+    ("Visa", (("4", "4"),)),
+    ("Mastercard", (("51", "55"), ("2221", "2720"))),
+    ("American Express", (("34", "34"), ("37", "37"))),
+    ("Discover", (("6011", "6011"), ("644", "649"), ("65", "65"))),
+    ("Diners", (("300", "305"), ("3095", "3095"), ("36", "36"), ("38", "39"))),
+    ("JCB", (("3528", "3589"),)),
+    ("UnionPay", (("62", "62"),)),
+)
+OTHER_NETWORK = "Other"
+
+
+def card_network(digits):
+    """The network a card number belongs to, or "Other". Only a label: an
+    unknown one never refuses a card."""
+    for network, ranges in CARD_NETWORKS:
+        if any(first <= digits[:len(first)] <= last for first, last in ranges):
+            return network
+    return OTHER_NETWORK
+
+
+def csc_fits(network, csc):
+    return network == OTHER_NETWORK or len(csc) == (4 if network == "American Express" else 3)
+
+
+def stored_message(schema, value):
+    """What the request page says once value is saved: (heading, detail). A
+    card's network and last four digits are the only part of any value a page
+    shows, and only in the reply to the submit that saved it (SPEC I8)."""
+    if schema_kind(schema) != "card":
+        return "Stored. You can close this.", ""
+    card = json.loads(value)["fields"]
+    network = "Card" if card["network"] == OTHER_NETWORK else card["network"]
+    return f"Stored. {network} ending in {card['number'][-4:]}.", "You can close this."
+
+
+MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+          "November", "December")
+EXPIRY_YEARS = 30   # how far ahead an expiry may be, and how far the year picker goes
+
+
+def expiry_date(value):
+    """(year, month) from what a phone or a person enters (04/31, 4/2031,
+    0431, 2031-04, April 2031), or None."""
+    v = value.strip()
+    m = (re.fullmatch(r"([0-9]{1,2}|[A-Za-z]{3,9})[\s/.,\u2010-\u2015-]+([0-9]{4}|[0-9]{2})", v)
+         or re.fullmatch(r"([0-9]{2})([0-9]{4}|[0-9]{2})", v))
+    if m:
+        month, year = m.groups()
+    else:
+        m = re.fullmatch(r"([0-9]{4})[\s/.\u2010-\u2015-]+([0-9]{1,2})", v)
+        if not m:
+            return None
+        year, month = m.groups()
+    if not month.isdigit():
+        month = next((i for i, name in enumerate(MONTHS, 1) if name.lower().startswith(month.lower())), 0)
+    month, year = int(month), int(year) + (2000 if len(year) == 2 else 0)
+    return (year, month) if 1 <= month <= 12 else None
+
+
+def expired(date):
+    return date < time.localtime()[:2]
+
+
+def card_expiry(value):
+    """MM/YYYY, or None. A past month is refused: it's a typo, or a year cut
+    to its first two digits."""
+    date = expiry_date(value)
+    if not date or expired(date) or date[0] > time.localtime().tm_year + EXPIRY_YEARS:
+        return None
+    return f"{date[1]:02d}/{date[0]}"
+
+
+# ISO 3166-1 codes, plus XK, which has none of its own. The United States is
+# first in the picker; the rest are by name.
+COUNTRIES = dict(c.split(" ", 1) for c in (
+    "US United States|AF Afghanistan|AX Åland Islands|AL Albania|DZ Algeria|AS American Samoa|AD Andorra|AO Angola|"
+    "AI Anguilla|AQ Antarctica|AG Antigua and Barbuda|AR Argentina|AM Armenia|AW Aruba|AU Australia|AT Austria|"
+    "AZ Azerbaijan|BS Bahamas|BH Bahrain|BD Bangladesh|BB Barbados|BY Belarus|BE Belgium|BZ Belize|BJ Benin|"
+    "BM Bermuda|BT Bhutan|BO Bolivia|BA Bosnia and Herzegovina|BW Botswana|BV Bouvet Island|BR Brazil|"
+    "IO British Indian Ocean Territory|VG British Virgin Islands|BN Brunei|BG Bulgaria|BF Burkina Faso|BI Burundi|"
+    "KH Cambodia|CM Cameroon|CA Canada|CV Cape Verde|BQ Caribbean Netherlands|KY Cayman Islands|"
+    "CF Central African Republic|TD Chad|CL Chile|CN China|CX Christmas Island|CC Cocos (Keeling) Islands|"
+    "CO Colombia|KM Comoros|CG Congo (Brazzaville)|CD Congo (Kinshasa)|CK Cook Islands|CR Costa Rica|"
+    "CI Côte d'Ivoire|HR Croatia|CU Cuba|CW Curaçao|CY Cyprus|CZ Czechia|DK Denmark|DJ Djibouti|DM Dominica|"
+    "DO Dominican Republic|EC Ecuador|EG Egypt|SV El Salvador|GQ Equatorial Guinea|ER Eritrea|EE Estonia|"
+    "SZ Eswatini|ET Ethiopia|FK Falkland Islands|FO Faroe Islands|FJ Fiji|FI Finland|FR France|GF French Guiana|"
+    "PF French Polynesia|TF French Southern Territories|GA Gabon|GM Gambia|GE Georgia|DE Germany|GH Ghana|"
+    "GI Gibraltar|GR Greece|GL Greenland|GD Grenada|GP Guadeloupe|GU Guam|GT Guatemala|GG Guernsey|GN Guinea|"
+    "GW Guinea-Bissau|GY Guyana|HT Haiti|HM Heard and McDonald Islands|HN Honduras|HK Hong Kong|HU Hungary|"
+    "IS Iceland|IN India|ID Indonesia|IR Iran|IQ Iraq|IE Ireland|IM Isle of Man|IL Israel|IT Italy|JM Jamaica|"
+    "JP Japan|JE Jersey|JO Jordan|KZ Kazakhstan|KE Kenya|KI Kiribati|XK Kosovo|KW Kuwait|KG Kyrgyzstan|LA Laos|"
+    "LV Latvia|LB Lebanon|LS Lesotho|LR Liberia|LY Libya|LI Liechtenstein|LT Lithuania|LU Luxembourg|MO Macao|"
+    "MG Madagascar|MW Malawi|MY Malaysia|MV Maldives|ML Mali|MT Malta|MH Marshall Islands|MQ Martinique|"
+    "MR Mauritania|MU Mauritius|YT Mayotte|MX Mexico|FM Micronesia|MD Moldova|MC Monaco|MN Mongolia|ME Montenegro|"
+    "MS Montserrat|MA Morocco|MZ Mozambique|MM Myanmar|NA Namibia|NR Nauru|NP Nepal|NL Netherlands|"
+    "NC New Caledonia|NZ New Zealand|NI Nicaragua|NE Niger|NG Nigeria|NU Niue|NF Norfolk Island|KP North Korea|"
+    "MK North Macedonia|MP Northern Mariana Islands|NO Norway|OM Oman|PK Pakistan|PW Palau|PS Palestine|PA Panama|"
+    "PG Papua New Guinea|PY Paraguay|PE Peru|PH Philippines|PN Pitcairn Islands|PL Poland|PT Portugal|"
+    "PR Puerto Rico|QA Qatar|RE Réunion|RO Romania|RU Russia|RW Rwanda|WS Samoa|SM San Marino|"
+    "ST São Tomé and Príncipe|SA Saudi Arabia|SN Senegal|RS Serbia|SC Seychelles|SL Sierra Leone|SG Singapore|"
+    "SX Sint Maarten|SK Slovakia|SI Slovenia|SB Solomon Islands|SO Somalia|ZA South Africa|"
+    "GS South Georgia and South Sandwich Islands|KR South Korea|SS South Sudan|ES Spain|LK Sri Lanka|"
+    "BL St. Barthélemy|SH St. Helena|KN St. Kitts and Nevis|LC St. Lucia|MF St. Martin|PM St. Pierre and Miquelon|"
+    "VC St. Vincent and the Grenadines|SD Sudan|SR Suriname|SJ Svalbard and Jan Mayen|SE Sweden|CH Switzerland|"
+    "SY Syria|TW Taiwan|TJ Tajikistan|TZ Tanzania|TH Thailand|TL Timor-Leste|TG Togo|TK Tokelau|TO Tonga|"
+    "TT Trinidad and Tobago|TN Tunisia|TR Turkey|TM Turkmenistan|TC Turks and Caicos Islands|TV Tuvalu|"
+    "UM U.S. Outlying Islands|VI U.S. Virgin Islands|UG Uganda|UA Ukraine|AE United Arab Emirates|"
+    "GB United Kingdom|UY Uruguay|UZ Uzbekistan|VU Vanuatu|VA Vatican City|VE Venezuela|VN Vietnam|"
+    "WF Wallis and Futuna|EH Western Sahara|YE Yemen|ZM Zambia|ZW Zimbabwe").split("|"))
+
+# What postal addresses in the United States use, territories and military included.
+US_STATES = dict(c.split(" ", 1) for c in (
+    "AL Alabama|AK Alaska|AS American Samoa|AZ Arizona|AR Arkansas|AA Armed Forces Americas|AE Armed Forces Europe|"
+    "AP Armed Forces Pacific|CA California|CO Colorado|CT Connecticut|DE Delaware|DC District of Columbia|FL Florida|"
+    "GA Georgia|GU Guam|HI Hawaii|ID Idaho|IL Illinois|IN Indiana|IA Iowa|KS Kansas|KY Kentucky|LA Louisiana|"
+    "ME Maine|MD Maryland|MA Massachusetts|MI Michigan|MN Minnesota|MS Mississippi|MO Missouri|MT Montana|"
+    "NE Nebraska|NV Nevada|NH New Hampshire|NJ New Jersey|NM New Mexico|NY New York|NC North Carolina|"
+    "ND North Dakota|MP Northern Mariana Islands|OH Ohio|OK Oklahoma|OR Oregon|PA Pennsylvania|PR Puerto Rico|"
+    "RI Rhode Island|SC South Carolina|SD South Dakota|TN Tennessee|TX Texas|VI U.S. Virgin Islands|UT Utah|"
+    "VT Vermont|VA Virginia|WA Washington|WV West Virginia|WI Wisconsin|WY Wyoming").split("|"))
+
+
+def letters(text):
+    """text as compared with a list of places: no case, accents, spaces, dots,
+    commas, apostrophes, dashes or parentheses, so "D.C." is "dc" and "Cote
+    d'Ivoire" is "Côte d'Ivoire". Anything else stays, so "N/A" is no place.
+    The page's script has the same rule."""
+    plain = unicodedata.normalize("NFKD", text.replace("&", " and ")).casefold()
+    return "".join(c for c in plain if c not in ".,'\u2018\u2019()"
+                   and unicodedata.category(c) not in ("Mn", "Mc", "Me", "Lm", "Zs", "Zl", "Zp", "Cf", "Pd"))
+
+
+def place_names(places, also):
+    names = {letters(name): code for code, name in places.items()}
+    names.update((letters(name), code) for name, code in also.items())
+    names.update((code.lower(), code) for code in places)
+    return names
+
+
+COUNTRY_NAMES = place_names(COUNTRIES, {
+    "USA": "US", "United States of America": "US", "The United States": "US", "America": "US",
+    "UK": "GB", "GBR": "GB", "Great Britain": "GB", "Britain": "GB", "England": "GB", "Scotland": "GB", "Wales": "GB",
+    "Northern Ireland": "GB", "CAN": "CA", "AUS": "AU", "MEX": "MX", "Korea": "KR", "Republic of Korea": "KR",
+    "Korea, Republic of": "KR", "Czech Republic": "CZ", "Holland": "NL", "The Netherlands": "NL", "UAE": "AE",
+    "Ivory Coast": "CI", "Burma": "MM", "Swaziland": "SZ", "Cabo Verde": "CV", "Türkiye": "TR", "Macedonia": "MK",
+    "Vatican": "VA", "Holy See": "VA", "Russian Federation": "RU", "Macau": "MO", "East Timor": "TL",
+    "The Bahamas": "BS", "The Gambia": "GM", "The Philippines": "PH", "Republic of Ireland": "IE", "Eire": "IE",
+    "Saint Lucia": "LC", "Saint Martin": "MF", "Saint Helena": "SH", "Saint Barthélemy": "BL",
+    "Saint Kitts and Nevis": "KN", "Saint Pierre and Miquelon": "PM", "Saint Vincent and the Grenadines": "VC",
+    "Democratic Republic of the Congo": "CD", "DRC": "CD", "Republic of the Congo": "CG", "Hong Kong SAR": "HK",
+    "Virgin Islands": "VI"})
+STATE_NAMES = place_names(US_STATES, {"Washington DC": "DC", "Virgin Islands": "VI", "CNMI": "MP"})
+
+# Marks that come along with a pasted number and can't be seen: contacts apps
+# wrap phone numbers in them.
+UNSEEN = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+BETWEEN_DIGITS = re.compile(r"[\s.()\u2010-\u2015\u2212-]")
+
+
+def us_phone(value):
+    """(555) 555-5555, with an extension kept as x12, or None."""
+    m = re.fullmatch(r"([^a-zA-Z#]*)(?:(?:x|ext\.?|extension|#)\s*([0-9]{1,6}))?", value, re.IGNORECASE)
+    digits = BETWEEN_DIGITS.sub("", m.group(1)) if m else ""
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    if not re.fullmatch(r"[2-9][0-9]{9}", digits):   # no area code starts with 0 or 1
+        return None
+    return f"({digits[:3]}) {digits[3:6]}-{digits[6:]}" + (f" x{m.group(2)}" if m.group(2) else "")
+
+
+def kind_value(kind, name, value, us=False):
+    """The value to store for one field of a kind, or None if it can't be
+    right. Each is put in one form, so a reader doesn't have to guess and the
+    owner doesn't have to know it; a password is kept exactly. us says the
+    address is in the United States, whose formats are the only ones known
+    here: anywhere else, the postal code, phone and region stay as typed."""
+    if name == "password":
+        return value
+    value = value.strip()
+    if name in ("number", "csc", "tel", "postal_code"):
+        value = UNSEEN.sub("", value).strip()
+    if name in ("number", "csc"):
+        value = BETWEEN_DIGITS.sub("", value)
+    if name == "number":
+        return value if re.fullmatch(r"[0-9]{12,19}", value) and luhn_ok(value) else None
+    if name == "exp":
+        return card_expiry(value)
+    if name == "csc":
+        return value if re.fullmatch(r"[0-9]{3,4}", value) else None
+    if re.search(r"[\x00-\x1f\x7f]", value):
+        return None
+    if name == "email":
+        return value if re.fullmatch(r"[^\s@]+@[^\s@]+", value) else None
+    if name == "country":
+        return COUNTRY_NAMES.get(letters(value))
+    if name == "state" and us:
+        return STATE_NAMES.get(letters(value))
+    if name == "postal_code" and us:
+        digits = BETWEEN_DIGITS.sub("", value)
+        return re.sub(r"(.{5})(.{4})", r"\1-\2", digits) if re.fullmatch(r"[0-9]{5}(?:[0-9]{4})?", digits) else None
+    if name == "tel":
+        if us and not value.startswith("+"):
+            return us_phone(value)
+        return value if len(re.findall(r"[0-9]", value)) >= 5 else None
+    return value
+
+
+# The same for every card: which length this one needs would give its network away.
+CSC_ADVICE = "American Express codes have 4 digits, on the front. Other cards have 3, on the back."
+
+
+def kind_advice(name, value, us):
+    """What to do about a value kind_value refused. It never quotes the value."""
+    if name == "exp":
+        date = expiry_date(value)
+        if date and expired(date):
+            return "That card has expired. Check the month and year."
+    return {
+        "number": "Check each digit: one may be missing or mistyped.",
+        "exp": "Choose the month and year on the card.",
+        "csc": CSC_ADVICE,
+        "email": "It needs an @, like name@example.com.",
+        "country": "Choose one from the list.",
+        "state": "Use a US state, such as CA or California, or change the country.",
+        "postal_code": "A US ZIP code has 5 digits, or 9." if us else "",
+        "tel": ("A US number has 10 digits. For any other, start with + and the country code." if us
+                else "It needs at least 5 digits."),
+    }.get(name) or "Type it again as one line of text."
+
+
+def picked_expiry(fields):
+    """The expiry from the page's month and year pickers, or from one
+    `f_exp`, never both."""
+    if "f_exp" in fields:
+        if "f_exp_month" in fields or "f_exp_year" in fields:
+            raise BadForm()
+        return field(fields, "f_exp")
+    picked = {what: field(fields, f"f_exp_{what}").strip() for what in ("month", "year")}
+    blank = [what for what in picked if not picked[what]]
+    if blank:
+        raise FieldError(f"Choose the expiry {' and '.join(blank)}.", f"f_exp_{blank[0]}")
+    return "/".join(picked.values())
+
+
 def schema_json(raw):
     if len(raw.encode("utf-8", "surrogatepass")) > 16384:
         raise ValueError("schema is too large")
@@ -523,7 +869,7 @@ def validate_schema(data):
             raise fail
         name = f.get("name", f.get("id"))
         if ("name" in f and "id" in f or not isinstance(name, str)
-                or not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", name) or name in seen
+                or not FIELD_RE.fullmatch(name) or name in seen
                 or not safe_label(f.get("label")) or f.get("kind") not in ("secret", "text", "url", "select")
                 or type(f.get("required")) is not bool
                 or type(f.get("max", 8192)) is not int or not 1 <= f.get("max", 8192) <= 8192):
@@ -576,7 +922,7 @@ def read_policy():
 
 def check_policy(schema):
     policy = read_policy()
-    typ = "credential" if schema else "secret"
+    typ = (schema_kind(schema) or "credential") if schema else "secret"
     if typ not in policy["types_enabled"]:
         raise PolicyError(f"{typ} requests are turned off on this machine")
     for f in (schema or {}).get("fields", []):
@@ -672,6 +1018,42 @@ def rotation_date(value):
 TOO_LONG = "That's too long to store in this vault."
 
 
+def field_value(f, kind, fields, us):
+    """What to store for one field of a typed item ("" for a blank optional
+    one), or a FieldError."""
+    label = f["label"]
+    if takes_file(f):
+        control = "file_" + f["name"]
+        v = one_value("", uploaded(fields, control), f["max"], f"{label} is too long.", control)
+    else:
+        control = "f_" + f["name"]
+        v = field(fields, control)
+        if kind and f["name"] == "exp":
+            v, control = picked_expiry(fields), "f_exp_month"
+        if kind and v.strip():
+            # Before the length check, so spaces and dashes don't count toward it.
+            typed, v = v, kind_value(kind, f["name"], v, us)
+            if v is None:
+                raise FieldError(f"{label} doesn't look right. {kind_advice(f['name'], typed, us)}", control)
+        elif kind:
+            v = ""
+        v = one_value(v, b"", f["max"], f"{label} is too long.", control)
+    if f["required"] and not v.strip():
+        raise FieldError(f"Nothing was entered for {label}.", control)
+    if v and f["kind"] == "url":
+        try:
+            url = urllib.parse.urlsplit(v)
+        except ValueError:
+            raise FieldError(f"{label} doesn't look right.", control)
+        if url.scheme not in ("http", "https") or not url.netloc or re.search(r"[\x00-\x20]", v):
+            raise FieldError(f"{label} doesn't look right.", control)
+    if v and f.get("check") == "totp" and not totp_ok(v):
+        raise FieldError(f"{label} doesn't look right.", control)
+    if v and f["kind"] == "select" and v not in f["options"]:
+        raise FieldError(f"Choose one of the listed options for {label}.", control)
+    return v
+
+
 def submitted_item(fields, fallback=None, form_schema=True):
     """(value to store, schema or None) from a submitted form, or a
     KeydropError fit to show on the page: BadForm for a body that isn't the
@@ -701,35 +1083,35 @@ def submitted_item(fields, fallback=None, form_schema=True):
             raise FieldError("Nothing was entered.", "value")
         return value, None
     schema = validate_schema(schema)
+    kind = schema_kind(schema)
     allowed = {"csrf", "action", "name", "note", "schema", "rotate_by"}
     for f in schema["fields"]:
         allowed.add(("file_" if takes_file(f) else "f_") + f["name"])
+    if kind == "card":
+        allowed |= {"f_exp_month", "f_exp_year"}
     if set(fields) - allowed:
         raise BadForm()
     values = {}
+    us = kind == "address" and kind_value(kind, "country", field(fields, "f_country")) == "US"
+    problems = {}
     for f in schema["fields"]:
-        label = f["label"]
-        if takes_file(f):
-            control = "file_" + f["name"]
-            v = one_value("", uploaded(fields, control), f["max"], f"{label} is too long.", control)
-        else:
-            control = "f_" + f["name"]
-            v = one_value(field(fields, control), b"", f["max"], f"{label} is too long.", control)
-        if f["required"] and not v.strip():
-            raise FieldError(f"Nothing was entered for {label}.", control)
-        if v and f["kind"] == "url":
-            try:
-                url = urllib.parse.urlsplit(v)
-            except ValueError:
-                raise FieldError(f"{label} doesn't look right.", control)
-            if url.scheme not in ("http", "https") or not url.netloc or re.search(r"[\x00-\x20]", v):
-                raise FieldError(f"{label} doesn't look right.", control)
-        if v and f.get("check") == "totp" and not totp_ok(v):
-            raise FieldError(f"{label} doesn't look right.", control)
-        if v and f["kind"] == "select" and v not in f["options"]:
-            raise FieldError(f"Choose one of the listed options for {label}.", control)
+        try:
+            v = field_value(f, kind, fields, us)
+        except FieldError as e:
+            if not kind:
+                raise
+            problems.update(e.problems)   # all of them at once: the form comes back empty
+            continue
         if v:
             values[f["name"]] = v
+    if kind == "card":
+        # Worked out here, never asked for: a form that sends it was refused above.
+        values["network"] = card_network(values.get("number", ""))
+        if "csc" in values and not csc_fits(values["network"], values["csc"]):
+            problems["f_csc"] = f"Security code doesn't look right. {CSC_ADVICE}"
+    if problems:
+        control, message = next(iter(problems.items()))
+        raise FieldError(message, control, problems)
     return json.dumps({"keydrop": 1, "type": "credential", "fields": values}, ensure_ascii=False), schema
 
 
@@ -882,7 +1264,7 @@ def totp_ok(value):
 
 def item_typed(name):
     # State marks envelopes we wrote: a legacy secret that resembles JSON stays raw.
-    entry = STORE.list().get(name)
+    entry = STORE.entry(name)
     if entry is None:
         raise KeydropError("Cannot establish the item type.")
     return entry.get("type") == "credential" or bool(read_items().get(name, {}).get("schema"))
@@ -895,9 +1277,12 @@ def envelope_field(raw, selected, name):
             raise ValueError()
         fields = data["fields"]
         if selected not in fields:
-            # Name the fields the item has: ids are schema, never values. The
-            # --field argument itself isn't echoed, as no argument is.
-            raise KeydropError(f"Field is absent: {name} has {', '.join(fields) or 'no fields'}.")
+            # Name the fields the item has, but only those that look like a
+            # schema's: in 1Password anyone with the vault can type any label.
+            # The --field argument itself isn't echoed, as no argument is.
+            known = [f for f in fields if FIELD_RE.fullmatch(f)]
+            others = ["others not named here"] if len(known) < len(fields) else []
+            raise KeydropError(f"Field is absent: {name} has {', '.join(known + others) or 'no fields'}.")
         value = fields[selected]
         if not isinstance(value, str):
             raise ValueError()
@@ -1088,6 +1473,19 @@ def keychain_exists(name):
     return r.returncode == 0
 
 
+def keychain_has(name):
+    """keychain_exists, but only 44 (errSecItemNotFound) means no. Any other
+    failure raises: choosing a vault on a wrong no would put a value in the
+    one the owner didn't choose."""
+    if not valid_name(name):
+        raise KeydropError("bad name")
+    r = subprocess.run([SECURITY, "find-generic-password", "-a", ACCOUNT, "-s", service(name),
+                        vault_keychain()], capture_output=True, text=True, timeout=30)
+    if r.returncode not in (0, 44):
+        raise KeydropError("Couldn't read the keychain.")
+    return r.returncode == 0
+
+
 def keychain_delete(name):
     """Only ever <prefix><NAME_RE> with the configured account: the name is validated
     here, not just by callers, and the service is built from the prefix."""
@@ -1102,8 +1500,7 @@ def keychain_delete(name):
 class KeychainVault:
     """The macOS login keychain (and only it: see vault_keychain), behind the SPEC 8.1 vault interface. This is
     the only macOS-specific part of keydrop: pages, handlers and the CLI reach
-    the store through STORE, so another store is another class with these
-    methods. A typed item arrives already encoded per SPEC 5.4."""
+    it through STORE (see Vaults). A typed item arrives already encoded per SPEC 5.4."""
     name = "keychain"
 
     def capabilities(self):
@@ -1129,7 +1526,527 @@ class KeychainVault:
         keychain_delete(name)
 
 
-STORE = KeychainVault()
+class OpNotRun(KeydropError):
+    """op never started, so it did nothing. After any other failure, what it
+    did isn't known: op's exit status can't tell a refusal from a lost answer."""
+
+
+class OldCopyLeft(VaultTrouble):
+    """A replace whose new item is saved and verified (revision is its), but
+    whose old item may still be there."""
+
+    def __init__(self, message, revision):
+        super().__init__(message)
+        self.revision = revision
+
+
+def copies_message(name):
+    return (f"1Password has more than one item named {name}. Delete {name} on the vault page to clear them all, "
+            "or keep one by deleting the others in 1Password.")
+
+
+CANCELS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
+class Terminated(BaseException):
+    """A signal ended the work. detail says what that left behind, if known.
+    event is the fixed words a page logs for it, if not just "cancelled"."""
+    detail = event = None
+
+
+# What the logs say, in place of any error's own text.
+CANCELLED_COPY = "cancelled, a copy may remain"
+CANCELLED_FAILED = "cancelled, the save failed or couldn't be checked"
+NOT_RECORDED = "stored, but its records weren't"
+DELETE_NOT_RECORDED = "deleted, but its records weren't"
+
+
+class NotRecorded(VaultTrouble):
+    """The value is saved, but its type, dates, note or log line isn't. copy:
+    an old copy may be there too."""
+
+    def __init__(self, message, copy):
+        super().__init__(message)
+        self.copy = copy
+        self.event = NOT_RECORDED + (", and a copy may remain" if copy else "")
+
+
+@contextlib.contextmanager
+def records_of(name, trouble, notice):
+    """The steps after name's value is saved: one that fails isn't a failed
+    save. trouble and notice are what the save had to say (save_item)."""
+    try:
+        yield
+    except (KeydropError, OSError, subprocess.TimeoutExpired):
+        said = (f"{name} was saved, but its records weren't. Its type, note or rotate-by date may be wrong until "
+                "it is rotated on the vault page.")
+        raise NotRecorded(" ".join(filter(None, (said, str(trouble or ""), notice))), bool(trouble)) from None
+
+
+@contextlib.contextmanager
+def signal_mask(how):
+    # The old mask is read first: changing it can itself raise Terminated.
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    try:
+        signal.pthread_sigmask(how, CANCELS)
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+
+def signals_held():
+    """Put off a cancel to the end of the block, so it can't come between a
+    write and its record, or interrupt the clean-up after a first cancel."""
+    return signal_mask(signal.SIG_BLOCK)
+
+
+def signals_let_in():
+    """Inside signals_held, a wait that a cancel may end."""
+    return signal_mask(signal.SIG_UNBLOCK)
+
+
+@contextlib.contextmanager
+def page_save():
+    """A page's save and the records of it. A cancel that comes once the save
+    is past stopping waits for the block to end, and then carries what the
+    save left behind (event), since the page can't show it any more."""
+    event = None
+    try:
+        with signals_held():
+            try:
+                yield
+            except NotRecorded as e:
+                event = CANCELLED_COPY if e.copy else None
+                raise
+            except VaultTrouble:
+                event = CANCELLED_COPY
+                raise
+            except (KeydropError, OSError, subprocess.TimeoutExpired):
+                event = CANCELLED_FAILED
+                raise
+    except Terminated as e:
+        e.event = event or (CANCELLED_COPY if e.detail else None)
+        raise
+
+
+@contextlib.contextmanager
+def cancels_raised():
+    """While put writes, SIGTERM, SIGINT or SIGHUP raises Terminated instead of
+    ending the process, so a create that was cut off is taken back. Only the
+    first one does. One that was already ignored (nohup) stays ignored."""
+    if threading.current_thread() is not threading.main_thread():
+        yield   # Python sets handlers in the main thread only
+        return
+    before = {s: signal.getsignal(s) for s in CANCELS if signal.getsignal(s) not in (signal.SIG_IGN, None)}
+
+    def stop(signum, _frame):
+        for s in before:
+            signal.signal(s, signal.SIG_IGN)
+        raise Terminated(signal.Signals(signum).name)
+    try:
+        for s in before:
+            signal.signal(s, stop)
+        yield
+    finally:
+        for s, handler in before.items():
+            signal.signal(s, handler)
+
+
+class OpVault:
+    """One 1Password vault (op_vault), through the op CLI and a service account
+    that can reach only that vault. Same methods as KeychainVault.
+
+    - Values go to `op item create -` as a JSON template on stdin. Never argv,
+      never a file.
+    - The token comes from the keychain for each call and is given to that op
+      process alone, as OP_SERVICE_ACCOUNT_TOKEN, the one way op takes it. The
+      rest of op's environment is an allowlist: OP_CONNECT_* would override the
+      token, and OP_DEBUG would log.
+    - The namespace is this vault's items tagged OP_TAG. Nothing else in the
+      vault is listed, read or deleted.
+    - op's stderr may quote its input, so no message carries it.
+    - A replace creates the new item, reads it back, then deletes the old one
+      by ID, so a failed write leaves the old value. 1Password keeps a deleted
+      item in Recently Deleted for 30 days.
+    - Any call can take effect and still fail here: op times out, or a signal
+      ends the wait. So each write carries its own random tag, by which an
+      item whose ID never arrived is found and taken back (_withdraw), and a
+      new item that has been verified is never deleted (_retire). store lets a
+      signal in only while op looks up, creates or reads. SIGKILL can't be held
+      off, and leaves whatever op had done."""
+    name = "1password"
+    OP_TAG, OP_TYPED = "keydrop", "keydrop-typed"
+    OP_WRITE = OP_TAG + "/write-"   # nested, so 1Password's tag list shows them under keydrop
+    SETTLE = (0, 1, 2)   # seconds before each look for an item a failed create may have made
+    MAX_BYTES = 16 * 1024   # keydrop's own cap
+    ENV_KEPT = ("HOME", "PATH", "TMPDIR", "USER", "LANG")
+
+    def __init__(self, keychain):
+        self.keychain = keychain
+
+    def active(self):
+        """Whether pages save here: a vault is named and its token is stored.
+        Attributes only, so this reads no value. Raises if that can't be told."""
+        return bool(OP_VAULT) and keychain_has(OP_TOKEN_ITEM)
+
+    def _op(self, *args, stdin=None):
+        binary = find_op()
+        if not binary:
+            raise OpNotRun("no op binary found (set op in the config to its full path)")
+        try:
+            token = self.keychain.get(OP_TOKEN_ITEM)
+        except (KeydropError, OSError, subprocess.TimeoutExpired):
+            token = None
+        if not token:
+            raise OpNotRun(f"couldn't read {OP_TOKEN_ITEM}")
+        env = {k: os.environ[k] for k in self.ENV_KEPT if k in os.environ}
+        env["OP_SERVICE_ACCOUNT_TOKEN"] = token.strip()
+        try:
+            # --cache=false: a read-back from op's cache would prove nothing.
+            # With no input stdin is closed: op treats a pipe as an item.
+            r = subprocess.run([binary, "item", *args, f"--vault={OP_VAULT}", "--format=json", "--cache=false"],
+                               env=env, capture_output=True, text=True, timeout=30,
+                               **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
+        except subprocess.TimeoutExpired:
+            # Its own message would be safe, but the exception holds op's output.
+            raise KeydropError("1Password didn't answer in time") from None
+        except OSError:
+            raise OpNotRun("couldn't run op") from None
+        finally:
+            token = env = None
+        if r.returncode != 0:
+            raise KeydropError(f"op item {args[0]} exited {r.returncode}")
+        return r.stdout
+
+    @staticmethod
+    def _parse(text, shape):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if not isinstance(data, shape):
+            raise KeydropError("couldn't read op's answer")
+        return data
+
+    def _items(self):
+        """{name: [op's item summaries]} for this vault's keydrop items."""
+        out = {}
+        for item in self._parse(self._op("list", f"--tags={self.OP_TAG}").strip() or "[]", list):
+            if not isinstance(item, dict):
+                raise KeydropError("couldn't read op's answer")
+            # --tags also matches nested tags (keydrop/x), which aren't ours.
+            if (self.OP_TAG in (item.get("tags") or []) and valid_name(item.get("title"))
+                    and re.fullmatch(r"[a-z0-9]{10,64}", str(item.get("id")))):
+                out.setdefault(item["title"], []).append(item)
+        return out
+
+    @staticmethod
+    def _revision(item):
+        if type(item.get("version")) is not int:
+            return None
+        return hashlib.sha256(f"{item['id']}:{item['version']}".encode()).hexdigest()[:32]
+
+    @staticmethod
+    def _epoch(text):
+        try:
+            return calendar.timegm(time.strptime(str(text)[:19], "%Y-%m-%dT%H:%M:%S"))
+        except ValueError:
+            return None
+
+    def capabilities(self):
+        return {"native_types": ["login"], "write_channel": "stdin", "lists_without_unlock": True,
+                "max_bytes": self.MAX_BYTES}
+
+    def fits(self, name, value, typed=False):
+        return len(value.encode("utf-8", "surrogatepass")) <= self.MAX_BYTES
+
+    def list(self):
+        """Two items with one name (a replace whose delete failed) are listed
+        with no revision, which every replace refuses. `copies` counts them,
+        and `copies_revision` lets the delete screen clear them all."""
+        out = {}
+        for name, items in self._items().items():
+            item = items[0]
+            out[name] = {"vault": self.name, "created": self._epoch(item.get("created_at")),
+                         "updated": self._epoch(item.get("updated_at")),
+                         "type": "credential" if self.OP_TYPED in item["tags"] else "secret"}
+            revision = self._revision(item)
+            if len(items) > 1:
+                marks = sorted(f"{i['id']}:{i.get('version')}" for i in items)
+                out[name].update(copies=len(items),
+                                 copies_revision=hashlib.sha256("\n".join(marks).encode()).hexdigest()[:32])
+            elif revision:
+                out[name]["revision"] = revision
+        return out
+
+    def entry(self, name):
+        return self.list().get(name)
+
+    def exists(self, name):
+        return name in self._items()
+
+    def _one(self, name):
+        items = self._items().get(name, [])
+        if len(items) > 1:
+            raise VaultTrouble(copies_message(name))
+        return items[0] if items else None
+
+    def _read(self, name, ident):
+        """(item, {field: value}) for one item ID. name is for the error."""
+        item = self._parse(self._op("get", ident, "--reveal"), dict)
+        fields = item.get("fields")
+        if not isinstance(fields, list) or not all(isinstance(f, dict) for f in fields):
+            raise KeydropError("couldn't read op's answer")
+        out = {}
+        for f in fields:
+            label = f.get("label")
+            if not f.get("value"):
+                continue   # 1Password adds its own empty notes field
+            if label and label in out:
+                # The label isn't quoted: someone typed it in 1Password.
+                raise VaultTrouble(f"{name} has two fields with the same name in 1Password, so keydrop can't tell "
+                                   "which one to use. Rename or remove one there")
+            out[label] = f["value"]
+        return item, out
+
+    @staticmethod
+    def _decode(value, typed):
+        return json.loads(value)["fields"] if typed else {"value": value}
+
+    def store(self, name, value, typed=False):
+        if not valid_name(name):
+            raise KeydropError("bad name")
+        if not self.fits(name, value, typed):
+            raise KeydropError("too long for 1Password")
+        fields = self._decode(value, typed)
+        login = {"username", "password"} <= set(fields)
+        purpose = {"username": ("STRING", "USERNAME"), "password": ("CONCEALED", "PASSWORD")} if login else {}
+        mark = self.OP_WRITE + secrets.token_hex(8)
+        tags = [self.OP_TAG, mark] + ([self.OP_TYPED] if typed else [])
+        template = {"title": name, "category": "LOGIN" if login else "SECURE_NOTE", "tags": tags, "fields": [
+            {"id": k, "label": k, "value": v, "type": purpose.get(k, ("CONCEALED",))[0],
+             **({"purpose": purpose[k][1]} if k in purpose else {})} for k, v in fields.items()]}
+        with signals_held():
+            with signals_let_in():
+                old = self._one(name)
+            revision = self._create(name, template, fields, mark)
+            trouble = self._retire(name, old["id"]) if old else None
+        if trouble:
+            raise OldCopyLeft(trouble, revision)
+        return revision
+
+    def _create(self, name, template, fields, mark):
+        """Make the item and check it; returns its revision. After a failure
+        or a cancel the item is taken back, or the error says it may be there."""
+        new = None
+        try:
+            with signals_let_in():
+                made = self._parse(self._op("create", "-", stdin=json.dumps(template)), dict).get("id")
+            if not re.fullmatch(r"[a-z0-9]{10,64}", str(made)):
+                raise KeydropError("couldn't read op's answer")
+            new = made
+            # op's exit status isn't evidence (SPEC I6): compare what it holds.
+            with signals_let_in():
+                item, back = self._read(name, new)
+            digest = [hashlib.sha256(json.dumps(d, sort_keys=True).encode()).digest() for d in (back, fields)]
+            if (not hmac.compare_digest(*digest) or item.get("title") != name
+                    or not set(template["tags"]) <= set(item.get("tags") or [])):
+                raise KeydropError("the item doesn't read back from 1Password as stored")
+            revision = self._revision(item)
+            if not revision:
+                raise KeydropError("1Password gave the item no version")
+            return revision
+        except BaseException as e:   # a cancel (Terminated) isn't an Exception
+            with signals_held():
+                clear = (new is None and isinstance(e, OpNotRun)) or self._withdraw(mark, new)
+            if clear:
+                raise
+            left = (f"1Password may still have saved an unchecked copy of {name}: look for it on the vault page "
+                    "before trying again.")
+            if isinstance(e, KeydropError):
+                raise VaultTrouble(f"{e}. {left}") from None
+            if isinstance(e, Terminated):
+                e.detail = left
+            raise
+
+    def _withdraw(self, mark, ident):
+        """Take back the item a failed write made. ident is its ID if op gave
+        one; otherwise mark, the write's own tag, finds it. True only if there
+        was one and it is gone. Looks more than once, because a create that op
+        gave up on can land late; for the same reason, never seeing one proves
+        nothing."""
+        known, seen = {ident} if ident else set(), False
+        for wait in self.SETTLE:
+            time.sleep(wait)
+            try:
+                found = {i["id"] for items in self._items().values() for i in items if mark in i["tags"]}
+            except (KeydropError, OSError, subprocess.TimeoutExpired):
+                found = None
+            if found == set() and seen:
+                return True   # a delete that reported failure had worked
+            if found:
+                seen, known = True, known | found
+            try:
+                for i in sorted(known):
+                    self._op("delete", i)
+                if known:
+                    return True
+            except (KeydropError, OSError, subprocess.TimeoutExpired):
+                pass
+        return False
+
+    def _retire(self, name, old):
+        """Delete the item a verified new one replaces. A delete that reports
+        failure may have worked or may land later, so it is asked for again,
+        which is safe by ID, and the new item is kept whatever happens.
+        Returns None, or what to tell the owner if the old one may be left."""
+        for _ in range(2):
+            with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
+                self._op("delete", old)
+                return None
+            with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
+                if old not in [i["id"] for i in self._items().get(name, [])]:
+                    return None
+        return (f"1Password saved the new {name} but didn't confirm deleting the old one, so both may be "
+                f"there. If {name} can't be read, delete the older one in 1Password.")
+
+    def get(self, name):
+        item = self._one(name) if valid_name(name) else None
+        if item is None:
+            return None
+        fields = self._read(name, item["id"])[1]
+        if self.OP_TYPED in item["tags"]:
+            return json.dumps({"keydrop": 1, "type": "credential", "fields": fields}, ensure_ascii=False)
+        return fields.get("value")
+
+    def delete(self, name):
+        if not valid_name(name):
+            raise KeydropError("bad name")
+        # Oldest first, stopping at a failure: if one copy is left, get returns
+        # it, so it has to be the newest. An undated one counts as oldest.
+        items = sorted(self._items().get(name, []), key=lambda i: self._epoch(i.get("created_at")) or 0)
+        try:
+            for item in items:
+                self._op("delete", item["id"])
+            if self.exists(name):
+                raise KeydropError("1Password didn't delete it")
+        except KeydropError:
+            if len(items) < 2:
+                raise
+            raise VaultTrouble(f"Some copies of {name} may be gone and others left. The newest is deleted last. "
+                               "Check the list, then choose Delete again.") from None
+
+
+class Vaults:
+    """Where everything looks an item up and saves it: the keychain, plus 1Password once it is set up (OpVault.active).
+
+    A name lives in one of them. One already in the keychain stays there, so
+    turning 1Password on moves nothing and breaks no reader. A new name goes to
+    1Password. If 1Password is set up and fails, the write fails: quietly
+    using the keychain would put a value where the owner didn't choose. With it
+    off, every call is the keychain's own. With op_vault set but its token
+    missing, new names go to the keychain and the owner is told so."""
+    name = "vaults"
+
+    def __init__(self, keychain):
+        self.keychain, self.op = keychain, OpVault(keychain)
+
+    def _home(self, name):
+        """The vault a write to name belongs in."""
+        if name == OP_TOKEN_ITEM or not self.op.active() or keychain_has(name):
+            return self.keychain
+        return self.op
+
+    def token_missing(self):
+        """1Password is named in the config but its token isn't stored, so
+        nothing can be read from it or saved there."""
+        return bool(OP_VAULT) and not self.op.active()
+
+    def keychain_instead(self, name):
+        """What to tell the owner once name is saved, if it is about to go to
+        the keychain only because the token is missing; otherwise ""."""
+        if name == OP_TOKEN_ITEM or not self.token_missing() or keychain_has(name):
+            return ""
+        return f"The 1Password token is missing, so {name} was saved in this Mac's keychain instead."
+
+    def capabilities(self):
+        """The page shows one size limit before it knows the vault: the smaller."""
+        caps = self.keychain.capabilities()
+        if OP_VAULT:
+            caps = dict(caps, max_bytes=min(caps["max_bytes"], self.op.capabilities()["max_bytes"]))
+        return caps
+
+    def fits(self, name, value, typed=False):
+        return self._home(name).fits(name, value, typed)
+
+    def store(self, name, value, typed=False):
+        return self._home(name).store(name, value, typed)
+
+    def get(self, name):
+        """What get and run hand out, so never the 1Password token: only op may
+        have that (SPEC 8.2), and OpVault reads it from the keychain itself.
+        Checked by the keychain service, which a different prefix can't disguise."""
+        if service(name) in TOKEN_SERVICES:
+            raise RefusedError(f"{name} is the 1Password access token, which keydrop gives only to op. "
+                               f"To change it: keydrop request {name}")
+        value = self.keychain.get(name)
+        if value is not None or not valid_name(name) or not self.op.active():
+            return value
+        if keychain_has(name):
+            # 1Password may hold another value under this name.
+            raise KeydropError(f"Couldn't read {name} from the keychain.")
+        return self.op.get(name)
+
+    def list(self):
+        entries = self.keychain.list()
+        return dict(self.op.list(), **entries) if self.op.active() else entries
+
+    def list_available(self):
+        """(entries, notice), for the vault page: an outage at 1Password doesn't
+        hide what the keychain has. The notice is "" unless its items are missing."""
+        entries, out = self.keychain.list(), "1Password is unavailable, so only keychain items are listed."
+        if not OP_VAULT:
+            return entries, ""
+        if not self.op.active():
+            return entries, out + " Its token is missing, so new items are saved in this Mac's keychain."
+        try:
+            return dict(self.op.list(), **entries), ""
+        except (KeydropError, OSError, subprocess.TimeoutExpired):
+            return entries, out
+
+    def entry(self, name):
+        """One name's list entry, without asking 1Password about a keychain item."""
+        found = self.keychain.list().get(name)
+        return self.op.entry(name) if found is None and self.op.active() else found
+
+    def exists(self, name):
+        return self.keychain.exists(name) or (self.op.active() and self.op.exists(name))
+
+    def delete(self, name):
+        """From the one vault that name is read from. 1Password may hold the
+        same name behind a keychain item, so callers check exists() after."""
+        self._home(name).delete(name)
+
+
+STORE = Vaults(KeychainVault())
+NO_TOKEN_READ = "The 1Password token is missing, so only the keychain was checked."
+
+
+def save_item(name, value, schema, rotate_by, by_put=False):
+    """Store a value and record its schema and rotate-by date. Callers hold
+    store_lock. Returns (trouble, notice). trouble is None, or an OldCopyLeft
+    for the caller to raise once its own records are written: the new value is
+    saved, so they must describe it. notice is for the owner, or "". Raises
+    NotRecorded if the value is saved and recording it fails."""
+    notice, trouble = STORE.keychain_instead(name), None
+    with signals_held():
+        try:
+            revision = STORE.store(name, value, typed=bool(schema))
+        except OldCopyLeft as e:
+            trouble, revision = e, e.revision
+        with records_of(name, trouble, notice):
+            write_item_meta(name, schema, rotate_by, put_revision=revision if by_put else None)
+    return trouble, notice
 
 
 # ---------- notes ----------
@@ -1536,6 +2453,7 @@ label{{display:block;font-size:13px;margin:15px 0 7px}}
 input,select,button{{font:inherit;font-size:16px;padding:12px;border-radius:5px;min-height:44px}}
 input,select{{width:100%;border:1px solid var(--line);background:var(--panel);color:var(--ink)}}
 input[type=checkbox]{{width:auto}}
+select{{-webkit-appearance:none;appearance:none;padding-right:34px;text-overflow:ellipsis;background:linear-gradient(45deg,transparent 50%,var(--muted) 50%) right 18px center/6px 6px no-repeat,linear-gradient(-45deg,transparent 50%,var(--muted) 50%) right 12px center/6px 6px no-repeat,var(--panel)}}
 button{{border:1px solid transparent;background:var(--accent);color:white;cursor:pointer;margin:12px 0}}
 button.quiet{{background:var(--panel);border-color:var(--line);color:var(--ink)}}
 button.del{{background:#a73239}}
@@ -1561,6 +2479,11 @@ td p{{margin:6px 0}}
 .metrics strong{{color:var(--ink);font-size:24px;margin-right:8px}}
 .field-row{{border-bottom:1px solid var(--line);padding:16px 0}}
 .field-grid{{display:grid;grid-template-columns:1fr 1fr;gap:12px}}
+.pair{{display:grid;grid-template-columns:3fr 2fr;gap:12px}}
+.pick{{display:grid}}
+.pick>*{{grid-area:1/1;min-width:0}}
+.reveal{{display:flex;gap:8px}}
+.reveal button{{margin:0;flex:none}}
 a{{color:var(--accent)}}
 @media(prefers-color-scheme:dark){{:root{{--bg:#101719;--panel:#162023;--ink:#e1e9e9;--muted:#97a9af;--line:#304044;--accent:#65cbb0}}
 button{{color:#10231e}}
@@ -1583,6 +2506,251 @@ def hidden(name, value):
     return f'<input type="hidden" name="{html.escape(name)}" value="{html.escape(value)}">'
 
 
+# The only script on any page: it types the spaces, dashes and brackets in the
+# autofill kinds' forms. The same bytes on every page that has it, allowed by
+# their hash in that page's policy (SPEC 7.1), so nothing from a request may
+# ever be put in it. It works only on the form's own controls, keeps nothing
+# past the page and sends nothing. Every form works without it: the server
+# puts each value in form itself (kind_value) and is the only judge.
+#
+# - A mistake is reported before anything is sent, since a refused form comes
+#   back empty.
+# - The cursor stays by the same digit: what's counted is the digits after it.
+# - Autofill may set the country last. `came` holds what a US-formatted field
+#   was given, so choosing another country puts it back as it was.
+# - The state picker lies over the state's text input, which stays in the page
+#   for autofill to fill, with a name or a code from any country. The picker
+#   shows while the country is the US and that text is blank or a US state.
+PAGE_SCRIPT = r"""
+(function () {
+  'use strict';
+  var at = function (id) { return document.getElementById(id); };
+  var number = at('f_number'), csc = at('f_csc'), country = at('f_country'), state = at('f_state'),
+      states = at('pick_state'), zip = at('f_postal_code'), tel = at('f_tel'), password = at('f_password'),
+      reveal = at('reveal_password'), month = at('f_exp_month'), year = at('f_exp_year'),
+      store = at('store'), saving = at('saving'), hint = saving && saving.textContent;
+  var ALSO = new Map([['washingtondc', 'DC'], ['virginislands', 'VI'], ['cnmi', 'MP']]);
+  var AMEX = /^3[47]/;
+  var THREE = /^(4|5[1-5]|222[1-9]|22[3-9]|2[3-6]|27[01]|2720|6011|64[4-9]|65|62|30[0-5]|3095|36|38|39|352[89]|35[3-8])/;
+  var TYPED = /^[0-9\s().\-\u2010-\u2015\u2212\u200b-\u200f\u202a-\u202e\u2060-\u2069]*$/;
+  var came = new Map();
+
+  function digits(text) { return text.replace(/[^0-9]/g, ''); }
+  function letters(text) {
+    return text.trim().normalize('NFKD').replace(/&/g, ' and ').toLowerCase()
+      .replace(/[\p{M}\p{Lm}\p{Z}\p{Cf}\p{Pd}.,'\u2018\u2019()]/gu, '');
+  }
+  function inUS() { return country.value === 'US'; }
+
+  function write(el, text, e) {
+    var old = el.value;
+    if (text === old) return;
+    var here = document.activeElement === el, after = here ? digits(old.slice(el.selectionStart)).length : 0;
+    el.value = text;
+    if (!here) return;
+    var i = text.length;
+    while (after > 0 && i > 0) if (digits(text[--i])) after--;
+    if (/Backward$/.test(e && e.inputType || '')) while (i > 0 && !digits(text[i - 1])) i--;
+    el.setSelectionRange(i, i);
+  }
+
+  function cardNumber(e) {
+    var left = digits(number.value), sizes = AMEX.test(left) ? [4, 6, 5] : [], groups = [];
+    while (left) {
+      var size = sizes[groups.length] || 4;
+      groups.push(left.slice(0, size));
+      left = left.slice(size);
+    }
+    write(number, groups.join(' '), e);
+  }
+
+  function codeLength() {
+    var d = digits(number.value);
+    return AMEX.test(d) ? 4 : THREE.test(d) ? 3 : 0;
+  }
+  function code(e) {
+    var old = csc.value, text = digits(old).slice(0, codeLength() || 4);
+    if (text !== old) {
+      var caret = document.activeElement === csc ? digits(old.slice(0, csc.selectionStart)).length : -1;
+      csc.value = text;
+      if (caret >= 0) csc.setSelectionRange(Math.min(caret, text.length), Math.min(caret, text.length));
+    }
+  }
+
+  // What the server would refuse, said before anything is sent, so the rest
+  // of the form isn't lost. Nothing here refuses what the server would take.
+  function luhn(d) {
+    var sum = 0;
+    for (var i = 0; i < d.length; i++) {
+      var n = d[d.length - 1 - i] * (1 + i % 2);
+      sum += n > 9 ? n - 9 : n;
+    }
+    return sum % 10 === 0;
+  }
+  function phoneFits(text) {
+    if (!inUS() || /^[\s\u200b-\u200f\u202a-\u202e\u2060-\u2069]*\+/.test(text)) return digits(text).length > 4;
+    var main = text.replace(/\s*(x|ext\.?|extension|#)\s*[0-9]{1,6}\s*$/i, ''), d = digits(main);
+    return TYPED.test(main) && /^1?[2-9][0-9]{9}$/.test(d);
+  }
+  function check() {
+    function say(el, fits, text) { el.setCustomValidity(!el.value.trim() || fits ? '' : text); }
+    if (number) {
+      var d = digits(number.value), want = codeLength(), has = csc.value.length, now = new Date();
+      say(number, d.length > 11 && d.length < 20 && luhn(d), 'Check each digit: one may be missing or mistyped.');
+      say(csc, want ? has === want : has === 3 || has === 4,
+        want === 4 ? 'American Express codes have 4 digits, on the front.'
+          : want ? 'This card\'s code has 3 digits, on the back.' : 'The code has 3 or 4 digits.');
+      say(month, +year.value !== now.getFullYear() || +month.value > now.getMonth(),
+        'That card has expired. Check the month and year.');
+    }
+    if (country) {
+      var z = digits(zip.value).length;
+      say(zip, !inUS() || (TYPED.test(zip.value) && (z === 5 || z === 9)), 'A US ZIP code has 5 digits, or 9.');
+      say(tel, phoneFits(tel.value), inUS()
+        ? 'A US number has 10 digits. For any other, start with + and the country code.' : 'It needs at least 5 digits.');
+      say(state, !inUS() || usState(), 'Use a US state, or change the country.');
+    }
+  }
+
+  function usZip(text) {
+    var d = digits(text);
+    return d.length > 5 ? d.slice(0, 5) + '-' + d.slice(5) : d;
+  }
+  function usPhone(text) {
+    var d = digits(text);
+    if (d.length > 1 && d[0] === '1') d = d.slice(1);
+    return d.length > 6 ? '(' + d.slice(0, 3) + ') ' + d.slice(3, 6) + '-' + d.slice(6)
+      : d.length > 3 ? '(' + d.slice(0, 3) + ') ' + d.slice(3) : d && '(' + d;
+  }
+  function local(el, e) {
+    var value = el.value, last = came.get(el);
+    if (last && last.shown === value) return;
+    var typed = TYPED.test(value);
+    show(el, last && last.shown && typed && inUS() ? digits(value) : value, typed && inUS(), e);
+  }
+  function show(el, given, format, e) {
+    var shown = format ? (el === zip ? usZip : usPhone)(given) : given;
+    write(el, shown, e);
+    came.set(el, {given: given, shown: shown});
+  }
+
+  function usState() {
+    var text = letters(state.value), found = ALSO.get(text) || '';
+    for (var i = 1; i < states.options.length; i++) {
+      var o = states.options[i];
+      if (text && (letters(o.value) === text || letters(o.text) === text)) found = o.value;
+    }
+    return found;
+  }
+  function placeState() {
+    var found = usState(), pick = inUS() && (!state.value.trim() || found !== '');
+    states.value = found;
+    states.hidden = !pick;
+    state.tabIndex = pick ? -1 : 0;
+    if (pick) state.setAttribute('aria-hidden', 'true'); else state.removeAttribute('aria-hidden');
+    at('label_state').htmlFor = pick ? 'pick_state' : 'f_state';
+  }
+  function place() {
+    placeState();
+    zip.setAttribute('inputmode', inUS() ? 'numeric' : 'text');
+    [zip, tel].forEach(function (el) {
+      var last = came.get(el), given = last && last.shown === el.value ? last.given : el.value;
+      show(el, given, TYPED.test(given) && inUS());
+    });
+  }
+
+  function mask(hide) {
+    password.type = hide ? 'password' : 'text';
+    reveal.textContent = hide ? 'Show' : 'Hide';
+    reveal.setAttribute('aria-label', hide ? 'Show password' : 'Hide password');
+  }
+
+  function edited(e) {
+    var el = e.target;
+    if (e.isComposing) return;
+    if (number && el === number) cardNumber(e);
+    else if (csc && el === csc) code(e);
+    else if (country && el === country) place();
+    else if (states && el === states) state.value = states.value;
+    else if (state && el === state) { if (e.type === 'change' || document.activeElement !== state) placeState(); }
+    else if (country && (el === zip || el === tel)) local(el, e);
+    check();
+  }
+
+  // The page ends with the first submit, so a second tap would replace
+  // "Stored" with a connection error.
+  function busy(on) {
+    if (!store) return;
+    store.disabled = on;
+    store.textContent = on ? 'Saving\u2026' : 'Store';
+    saving.textContent = on ? 'This can take a few seconds. Keep this page open.' : hint;
+  }
+
+  function start() {
+    if (number) { csc.removeAttribute('maxlength'); cardNumber(); code(); }
+    if (country) {
+      place();
+      if (document.activeElement === state && !states.hidden) states.focus();
+    }
+    if (password) { reveal.hidden = false; mask(true); }
+    check();
+    busy(false);
+  }
+  var form = (number || country || password).form;
+  form.addEventListener('input', edited);
+  form.addEventListener('change', edited);
+  if (password) {
+    reveal.addEventListener('click', function () { mask(password.type === 'text'); });
+  }
+  form.addEventListener('submit', function () {
+    if (password) mask(true);
+    busy(true);
+  });
+  window.addEventListener('pageshow', start);
+  start();
+})();
+"""
+SCRIPT_TAG = f"<script>{PAGE_SCRIPT}</script>"
+PAGE_POLICY = ("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+               "frame-ancestors 'none'; base-uri 'none'")
+SCRIPT_POLICY = (PAGE_POLICY + "; script-src 'sha256-"
+                 + base64.b64encode(hashlib.sha256(PAGE_SCRIPT.encode()).digest()).decode() + "'")
+
+
+# The markup that lets a phone fill a kind's inputs (SPEC 7.3). Standard
+# autocomplete tokens, and none of NO_SAVE's ignore marks, which would turn
+# 1Password away. Card fields are text inputs: Safari takes a password input
+# for a login. Digits get inputmode, not type=number, which mangles them. The
+# expiry and country are pickers, in kind_control.
+NO_FIX = ' autocorrect="off" spellcheck="false"'
+PLAIN = ' autocapitalize="off"' + NO_FIX
+WORDS = ' autocapitalize="words"' + NO_FIX
+AUTOFILL = {
+    "card": {
+        "name": 'type="text" autocomplete="cc-name"' + WORDS,
+        "number": 'type="text" inputmode="numeric" autocomplete="cc-number"' + PLAIN,
+        "csc": 'type="text" inputmode="numeric" autocomplete="cc-csc"' + PLAIN,
+    },
+    "address": {
+        "name": 'type="text" autocomplete="name"' + WORDS,
+        "line1": 'type="text" autocomplete="address-line1"' + WORDS,
+        "line2": 'type="text" autocomplete="address-line2"' + WORDS,
+        "city": 'type="text" autocomplete="address-level2"' + WORDS,
+        "state": 'type="text" autocomplete="address-level1"' + WORDS,
+        "postal_code": 'type="text" autocomplete="postal-code" autocapitalize="characters"' + NO_FIX,
+        "tel": 'type="tel" inputmode="tel" autocomplete="tel"' + PLAIN,
+        "email": 'type="email" inputmode="email" autocomplete="email"' + PLAIN,
+    },
+    "login": {
+        "username": 'type="text" autocomplete="username"' + PLAIN,
+        "password": 'type="password" autocomplete="current-password"' + PLAIN,
+    },
+}
+
+# Password managers match a login to the page's own website, which here is
+# keydrop's, so they can't suggest the right one.
+LOGIN_HINT = "Your phone can't tell which site this is for. Open its passwords list and search for the login."
+
 UPLOAD = "multipart/form-data"
 
 
@@ -1595,13 +2763,20 @@ def upload_limit(field_max):
 ERROR_ID = "form-error"
 
 
-def error_line(error):
-    """The page's one error, which the control it is about points at."""
+def error_line(error, problems=None, schema=None):
+    """The error at the top of a form, where the page opens. On most forms
+    it's the only one, and the control it is about points at it. On an
+    autofill kind's form each problem is beside its control, and this says
+    which to look for."""
+    if any(c.startswith("f_") for c in problems or {}) and schema_kind(schema):
+        labels = [f["label"] for f in schema["fields"]
+                  if {"f_" + f["name"], *(f"f_{f['name']}_{part}" for part in ("month", "year"))} & set(problems)]
+        error = f"Nothing was saved. Enter every field again, and check: {', '.join(labels)}."
     return f'<p class="err" id="{ERROR_ID}" role="alert">{html.escape(error)}</p>' if error else ""
 
 
-def invalid(ident, error_control):
-    return f' aria-invalid="true" aria-describedby="{ERROR_ID}"' if error_control and ident == error_control else ""
+def invalid(ident, problems, error_id=ERROR_ID):
+    return f' aria-invalid="true" aria-describedby="{error_id}"' if ident in (problems or {}) else ""
 
 
 def file_input(ident, label_for, limit, extra=""):
@@ -1609,22 +2784,75 @@ def file_input(ident, label_for, limit, extra=""):
             f'<input id="{ident}" type="file" name="{ident}" aria-label="{html.escape(label_for)} as a text file"{extra}>')
 
 
-def credential_inputs(schema, focus=False, carry_schema=True, error_control=None):
+def options(pairs, chosen=None):
+    return "".join(f'<option value="{html.escape(v)}"{" selected" if v == chosen else ""}>{html.escape(text)}</option>'
+                   for v, text in pairs)
+
+
+def kind_control(kind, f, problems, focus):
+    """One field of an autofill kind: its label, what's wrong with it, and its
+    control. focus is the control that has it. What's `hidden` here only the
+    script shows."""
+    def extra(ident):
+        return ((" autofocus" if ident == focus else "") + (" required" if f["required"] else "")
+                + invalid(ident, problems, "error-" + ident))
+
+    def beside(*idents):
+        return "".join(f'<p class="err" id="error-{c}">{html.escape(problems[c])}</p>' for c in idents if c in problems)
+
+    name, ident = f["name"], "f_" + f["name"]
+    if name == "exp":
+        this_year = time.localtime().tm_year
+        months = [("", "Month")] + [(f"{i:02d}", f"{i:02d} - {m}") for i, m in enumerate(MONTHS, 1)]
+        years = [("", "Year")] + [(str(y), str(y)) for y in range(this_year, this_year + EXPIRY_YEARS + 1)]
+        return (beside("f_exp_month", "f_exp_year") + '<div class="pair">' + "".join(
+            f'<div><label for="f_exp_{part}">{f["label"]} {part}</label>'
+            f'<select id="f_exp_{part}" name="f_exp_{part}" autocomplete="cc-exp-{part}"{extra(f"f_exp_{part}")}>'
+            f'{options(choices)}</select></div>' for part, choices in (("month", months), ("year", years))) + '</div>')
+    label = (f'<label for="{ident}"{" id=" + chr(34) + "label_state" + chr(34) if name == "state" else ""}>'
+             f'{html.escape(f["label"])}' + ("" if f["required"] else " (optional)") + '</label>' + beside(ident))
+    if name == "country":
+        return (label + f'<select id="{ident}" name="{ident}" autocomplete="country"{extra(ident)}>'
+                + options(COUNTRIES.items(), "US") + '</select>')
+    # No limit where the owner may paste spaces or dashes: the browser would cut the end off.
+    limit = "" if name in ("number", "postal_code", "tel") else f' maxlength="{f["max"]}"'
+    control = f'<input id="{ident}" name="{ident}" {AUTOFILL[kind][name]}{limit}{extra(ident)}>'
+    if name == "state":
+        # No name, so it isn't sent: the script copies the choice into the input under it.
+        control = (f'<div class="pick">{control}<select id="pick_state" autocomplete="off" hidden'
+                   + extra(ident).replace(" autofocus", "") + '>'
+                   + options([("", "Choose a state"), *US_STATES.items()]) + '</select></div>')
+    elif name == "password":
+        control = (f'<div class="reveal">{control}<button type="button" class="quiet" id="reveal_password" hidden>'
+                   'Show</button></div>')
+    return label + control
+
+
+def credential_inputs(schema, focus=False, carry_schema=True, problems=None):
     """The value inputs. A plain secret takes a paste or a file, so neither
     of its inputs is `required`: submitted_item says when neither (or both)
     came in. Every typed field has exactly one input, a file picker for an
     input=file field and a typed input otherwise, and it carries `required`
     when the field is required. carry_schema=False leaves out the hidden
-    schema: the request page's schema is the requester's, held server-side."""
+    schema: the request page's schema is the requester's, held server-side.
+    An autofill kind's form gets its errors here, each beside its control,
+    and the first of them has the focus."""
     if not schema:
         return ('<label for="value">Secret value</label><input id="value" type="password" name="value" '
-                + NO_SAVE + (' autofocus' if focus else '') + invalid("value", error_control) + '>'
+                + NO_SAVE + (' autofocus' if focus else '') + invalid("value", problems) + '>'
                 + file_input("file", "Secret value", upload_limit(8192)))
     out = hidden("schema", json.dumps(schema)) if carry_schema else ""
+    kind = schema_kind(schema)
+    if kind:
+        problems = problems or {}
+        first = next((c for c in problems if c.startswith("f_")), "f_" + schema["fields"][0]["name"] if focus else None)
+        for f in schema["fields"]:
+            out += kind_control(kind, f, problems, first)
+        return out
     for i, f in enumerate(schema["fields"]):
         ident = ("file_" if takes_file(f) else "f_") + f["name"]
         extra = ((" autofocus" if focus and i == 0 else "") + (" required" if f["required"] else "")
-                 + invalid(ident, error_control))
+                 + invalid(ident, problems))
         out += f'<label for="{ident}">{html.escape(f["label"])}' + ("" if f["required"] else " (optional)") + '</label>'
         if f["kind"] == "select":
             out += f'<select id="{ident}" name="{ident}"{extra}><option value="">Choose…</option>'
@@ -1635,27 +2863,37 @@ def credential_inputs(schema, focus=False, carry_schema=True, error_control=None
                     f'<p class="meta">a text file, up to {upload_limit(f["max"])} bytes</p>')
             continue
         kind = {"secret": "password", "text": "text", "url": "url"}[f["kind"]]
-        attrs = NO_SAVE if kind == "password" else NO_SAVE.replace('new-password', 'off')
-        out += f'<input id="{ident}" name="{ident}" type="{kind}" {attrs} maxlength="{f["max"]}"{extra}>'
+        attrs = f'type="{kind}" ' + (NO_SAVE if kind == "password" else NO_SAVE.replace('new-password', 'off'))
+        out += f'<input id="{ident}" name="{ident}" {attrs} maxlength="{f["max"]}"{extra}>'
     return out
 
 
-def render_form(name, note, action, error="", schema=None, expires=None, csrf="", error_control=None):
+# A second tap gets no answer, since the page ends with the first, and would
+# hide the "Stored" screen. The script turns the button off as well.
+SAVING_HINT = "Saving can take a few seconds. Tap Store once."
+
+
+def render_form(name, note, action, error="", schema=None, expires=None, csrf="", problems=None):
     """The request page: exactly the requester's fields. There is no field
     editor here: what the requester asked for is what gets stored."""
-    heading = "CREDENTIAL REQUEST" if schema else "SECRET REQUEST"
+    kind = schema_kind(schema)
+    heading = f"{kind.upper()} REQUEST" if kind else "CREDENTIAL REQUEST" if schema else "SECRET REQUEST"
+    shown = ("Once it's stored, this page shows only the card network and the last four digits." if kind == "card"
+             else "Stored values never appear on this page.")
     body = (f'<div class="entry"><p class="meta">{heading}</p><h1>{html.escape(name)}</h1>'
             + (f"<p>{html.escape(note)}</p>" if note else "")
-            + '<p>It goes straight into the vault. Stored values never appear on this page.</p>'
-            + error_line(error)
-            + f'<form method="post" action="{html.escape(action)}" autocomplete="off" enctype="{UPLOAD}">'
+            + f'<p>It goes straight into the vault. {shown}</p>'
+            + (f"<p>{LOGIN_HINT}</p>" if kind == "login" else "")
+            + error_line(error, problems, schema)
+            + f'<form method="post" action="{html.escape(action)}" autocomplete="{"on" if kind else "off"}" enctype="{UPLOAD}">'
             + hidden("csrf", csrf)
-            + credential_inputs(schema, focus=True, carry_schema=False, error_control=error_control)
-            + '<button type="submit">Store</button></form>')
+            + credential_inputs(schema, focus=True, carry_schema=False, problems=problems)
+            + (f'<button type="submit" id="store">Store</button><p class="meta" id="saving" role="status">{SAVING_HINT}</p>'
+               if kind else '<button type="submit">Store</button>') + '</form>')
     if expires:
         end = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(expires))
         body += f'<p class="meta">Link ends {end}.</p>'
-    return PAGE.format(body=body + '</div>')
+    return PAGE.format(body=body + '</div>' + (SCRIPT_TAG if kind else ""))
 
 
 def schema_editor(action, csrf, name, schema, act="add"):
@@ -1710,7 +2948,7 @@ def schema_from_editor(fields):
 
 
 def render_entry(action, csrf, name="", schema=None, act="add", rotate_by="", error="", note="",
-                 error_control=None):
+                 problems=None):
     """The vault's add or rotate form. After a refused submit it comes back
     with the same fields, the error, and the name, note and date the owner
     typed; never a value."""
@@ -1718,17 +2956,17 @@ def render_entry(action, csrf, name="", schema=None, act="add", rotate_by="", er
     title = "Rotate " + name if rotating else "Add a credential"
     fields = (hidden("name", name) if rotating else
               '<label for="entry-name">Name</label><input id="entry-name" name="name" value="' + html.escape(name)
-              + '" required pattern="[a-z0-9._-]{1,64}" maxlength="64"' + invalid("name", error_control) + '>')
+              + '" required pattern="[a-z0-9._-]{1,64}" maxlength="64"' + invalid("name", problems) + '>')
     fields += ('<label for="entry-note">Note · never put secrets here</label><input id="entry-note" name="note" maxlength="200" value="'
-               + html.escape(note) + '"' + invalid("note", error_control) + '>')
+               + html.escape(note) + '"' + invalid("note", problems) + '>')
     fields += ('<label for="entry-rotate-by">Rotate by (optional)</label><input id="entry-rotate-by" type="date" name="rotate_by" value="'
-               + html.escape(rotate_by) + '"' + invalid("rotate_by", error_control) + '>'
-               + credential_inputs(schema, error_control=error_control))
+               + html.escape(rotate_by) + '"' + invalid("rotate_by", problems) + '>'
+               + credential_inputs(schema, problems=problems))
     return PAGE.format(body='<div class="entry"><p class="meta">KEY MANAGEMENT</p><h1>' + html.escape(title) + '</h1><p>Rotation replaces the complete credential. Update the service first, then store all new fields here.</p>'
-        + error_line(error)
+        + error_line(error, problems, schema)
         + vault_form(action, csrf, act, fields, "Rotate credential" if rotating else "Store", enctype=UPLOAD)
         + schema_editor(action, csrf, name, schema, act="rotate" if rotating else "add")
-        + vault_form(action, csrf, "back", "", "Back", "quiet") + '</div>')
+        + vault_form(action, csrf, "back", "", "Back", "quiet") + '</div>' + (SCRIPT_TAG if schema_kind(schema) else ""))
 
 
 def render_message(text, detail=""):
@@ -1805,6 +3043,8 @@ def render_vault(action, csrf, entries, notes, expires, flash="", error="",
         date = metadata.get(name, {}).get("rotate_by", "")
         schema = metadata.get(name, {}).get("schema")
         description = (schema["service"] + " · " + str(len(schema["fields"])) + " fields") if schema else e.get("type", "secret")
+        if e.get("copies"):
+            description += f" · {e['copies']} copies in 1Password, unreadable until one is left"
         age = str(max(0, int((time.time() - e["updated"]) / 86400))) + "d" if e.get("updated") else "Unknown"
         rows.append('<tr><td><b>' + hname + '</b><p class="meta">' + html.escape(notes.get(name, "")) + '</p><span class="meta">' + html.escape(description) + '</span></td>'
             + f'<td data-label="Created">{when(e.get("created"))}</td><td data-label="Updated">{when(e.get("updated"))}<p class="meta">Age {age}</p></td>'
@@ -1824,9 +3064,15 @@ def render_vault(action, csrf, entries, notes, expires, flash="", error="",
     return PAGE.format(body=body)
 
 
-def render_confirm_delete(action, csrf, name, offer=""):
-    hname = html.escape(name)
-    body = (f"<h1>Delete {hname}?</h1><p>It goes from the keychain for good.</p>"
+def render_confirm_delete(action, csrf, name, offer="", entry=None):
+    hname, entry = html.escape(name), entry or {}
+    what = "It goes from the keychain for good."
+    if entry.get("vault") == OpVault.name:
+        what = "It goes from the 1Password vault. 1Password keeps it in Recently Deleted for 30 days."
+        if entry.get("copies"):
+            what = (f"1Password has {entry['copies']} items with this name, and this deletes them all. 1Password keeps "
+                    "them in Recently Deleted for 30 days. To keep one, delete the others in 1Password instead.")
+    body = (f"<h1>Delete {hname}?</h1><p>{what}</p>"
             + vault_form(action, csrf, "delete-confirm",
                          f'<input type="hidden" name="name" value="{hname}">' + hidden("offer", offer),
                          f"Delete {name}", "del")
@@ -1920,7 +3166,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass   # the default request log line contains the token
 
-    def _send(self, code, body=b"", ctype="text/html; charset=utf-8", extra=()):
+    def _send(self, code, body=b"", ctype="text/html; charset=utf-8", extra=(), policy=PAGE_POLICY):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -1928,14 +3174,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy",
-                         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
-                         "frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy", policy)
         for k, v in extra:
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def _send_form(self, code, page, schema):
+        """A page with a form for schema's values on it. Only an autofill
+        kind's has the script, so only that one's policy allows it."""
+        self._send(code, page.encode(), policy=SCRIPT_POLICY if schema_kind(schema) else PAGE_POLICY)
 
     def _not_found(self, path):
         if not path.startswith(AUTO_FETCH) and self._strike_eligible():
@@ -2102,10 +3351,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send(403, render_message("That form is stale. Reload the page.").encode())
         return True
 
-    def _form_page(self, path, error="", control=None, code=200):
+    def _form_page(self, path, error="", problems=None, code=200):
         srv = self.server
-        return self._send(code, render_form(srv.name, srv.note, path, error, srv.schema,
-                                            getattr(srv, "expires", None), srv.issue_csrf(), control).encode())
+        self._send_form(code, render_form(srv.name, srv.note, path, error, srv.schema,
+                                          getattr(srv, "expires", None), srv.issue_csrf(), problems), srv.schema)
 
     def do_GET(self):
         path = self._authorised()
@@ -2126,12 +3375,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             value, schema = submitted_item(fields, self.server.schema, form_schema=False)
             if not STORE.fits(self.server.name, value, bool(schema)):
                 raise FieldError(TOO_LONG, None)
+            heading, detail = stored_message(schema, value)
         except BadForm:
             self._bad_form()
             return
         except (KeydropError, ValueError) as e:
             message = str(e) if isinstance(e, KeydropError) else "Invalid credential schema."
-            self._form_page(path, message, getattr(e, "control", None), 400)
+            self._form_page(path, message, getattr(e, "problems", None), 400)
             return
         try:
             if self._past_deadline():
@@ -2139,7 +3389,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with store_lock(self.server.deadline):
                 if self._past_deadline():
                     raise Expired()
-                current = STORE.list().get(self.server.name)
+                current = STORE.entry(self.server.name)
                 if self._past_deadline():
                     raise Expired()
                 expected = self.server.expected_revision
@@ -2151,23 +3401,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 clear_put_origin(self.server.name, self.server.deadline)
                 if self._past_deadline():
                     raise Expired()
-                STORE.store(self.server.name, value, typed=bool(schema))
-                # A one-shot store keeps whatever rotate-by date the owner set.
-                write_item_meta(self.server.name, schema,
-                                read_items().get(self.server.name, {}).get("rotate_by", ""))
+                with page_save():
+                    try:
+                        # A one-shot store keeps whatever rotate-by date the owner set.
+                        trouble, notice = save_item(self.server.name, value, schema,
+                                                    read_items().get(self.server.name, {}).get("rotate_by", ""))
+                        with records_of(self.server.name, trouble, notice):
+                            if self.server.note:
+                                write_note(self.server.name, self.server.note)
+                    except NotRecorded as e:
+                        self.server.outcome = e.event
+                        raise
+                    if trouble:
+                        raise trouble
+                    self.server.outcome = "stored"
         except Expired:
             self._expired()
             return
-        except (KeydropError, OSError, subprocess.TimeoutExpired):
-            self.server.outcome = "store-failed"
-            self._send(500, render_message("Couldn't store it. Tell whoever sent you the link.").encode())
+        except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
+            said = "Stored, but its records weren't."
+            if not isinstance(e, NotRecorded):
+                self.server.outcome, said = "store-failed", "Couldn't store it."
+            self._send(500, render_message(f"{said} Tell whoever sent you the link.",
+                                           str(e) if isinstance(e, VaultTrouble) else "").encode())
             return
         finally:
             value = fields = None
-        if self.server.note:
-            write_note(self.server.name, self.server.note)
-        self.server.outcome = "stored"
-        self._send(200, render_message("Stored. You can close this.").encode())
+        self._send(200, render_message(heading, " ".join(filter(None, (notice, detail)))).encode())
 
     def _reject(self):
         if self._screened():
@@ -2194,7 +3454,8 @@ class VaultHandler(Handler):
         srv = self.server
         flash, srv.flash = srv.flash, ""
         try:
-            entries = STORE.list()
+            entries, notice = STORE.list_available()
+            error = " ".join(filter(None, (error, notice)))
         except (KeydropError, OSError, subprocess.TimeoutExpired):
             entries, error = {}, error or "Couldn't read the keychain."
         self._send(code, render_vault(path, srv.issue_csrf(), entries, read_notes(), srv.expires,
@@ -2217,6 +3478,12 @@ class VaultHandler(Handler):
             self._act(path, field(fields, "action"), fields)
         finally:
             fields = None
+
+    def _check_transport(self, schema):
+        """The autofill types are HTTPS only (SPEC 5.7), here as in request()."""
+        kind = schema_kind(schema)
+        if kind and self.server.plain_http:
+            raise KeydropError(f"A {kind} item needs HTTPS. Open the vault without --http to change it.")
 
     def _act(self, path, act, fields):
         if act in ("search", "new", "edit-schema", "rotate-form"):
@@ -2241,8 +3508,10 @@ class VaultHandler(Handler):
                     schema = read_items().get(name, {}).get("schema")
                     target = "rotate"
                 check_policy(schema)
+                self._check_transport(schema)
                 rotate_by = read_items().get(name, {}).get("rotate_by", "") if target == "rotate" else ""
-                self._send(200, render_entry(path, self.server.issue_csrf(), name, schema, target, rotate_by).encode())
+                self._send_form(200, render_entry(path, self.server.issue_csrf(), name, schema, target, rotate_by),
+                                schema)
             except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
                 self._page(path, 400, str(e) if isinstance(e, KeydropError) else "Couldn't read the keychain.")
             return
@@ -2259,26 +3528,27 @@ class VaultHandler(Handler):
             return
         if not valid_name(name):
             if act == "add":
-                self._entry_again(path, act, name, fields, "Names are a-z, 0-9, . _ - and up to 64 characters.", "name")
+                rule = "Names are a-z, 0-9, . _ - and up to 64 characters."
+                self._entry_again(path, act, name, fields, rule, {"name": rule})
             else:
                 self._page(path, 400, "Names are a-z, 0-9, . _ - and up to 64 characters.")
             return
         if act == "delete":
             # Only the confirm screen: the delete itself checks again under the lock.
             try:
-                entry = STORE.list().get(name)
+                entry = STORE.entry(name)
             except (KeydropError, OSError, subprocess.TimeoutExpired):
                 self._page(path, 500, "Couldn't read the keychain.")
                 return
             if entry is None:
                 self._page(path, 404, f"There's no {name}.")
                 return
-            revision = entry.get("revision")
+            revision = entry.get("revision") or entry.get("copies_revision")
             if not revision:
                 self._page(path, 409, "This item has no write revision. Rotate it before deleting.")
                 return
             offer = self._offer_delete(name, revision)
-            self._send(200, render_confirm_delete(path, self.server.issue_csrf(), name, offer).encode())
+            self._send(200, render_confirm_delete(path, self.server.issue_csrf(), name, offer, entry).encode())
             return
         if act == "delete-confirm":
             self._delete(path, name, field(fields, "offer"))
@@ -2337,29 +3607,28 @@ class VaultHandler(Handler):
         posted without one, replayed, or left open while the item changed
         deletes nothing."""
         stale = 409, f"That delete screen is out of date, so {name} was kept. Choose Delete again."
+        flash = f"Deleted {name}."
         try:
             with store_lock(self.server.deadline):
                 refusal = self._check_target("delete", name)
                 if refusal is None:
                     revision = self._take_delete_offer(offer, name)
                     try:
-                        entry = STORE.list().get(name) if revision else None
+                        entry = STORE.entry(name) if revision else None
                     except (KeydropError, OSError, subprocess.TimeoutExpired):
                         refusal = 500, "Couldn't read the keychain."
                     else:
-                        if entry is None or entry.get("revision") != revision:
+                        if entry is None or (entry.get("revision") or entry.get("copies_revision")) != revision:
                             refusal = stale
                 if refusal is None:
                     if self._rate_limited(name, "delete"):
                         refusal = 429, "Too many changes in the last hour. Try again later."
                     else:
-                        try:
-                            STORE.delete(name)
-                            write_note(name, None)
-                            write_item_meta(name, None, None)
-                        except (KeydropError, OSError, subprocess.TimeoutExpired):
-                            self.server.audit(name, "delete failed")
-                            refusal = 500, f"Couldn't delete {name}."
+                        # Held, so a cancel can't come between a delete and its log line.
+                        with signals_held():
+                            refusal = self._delete_recorded(name)
+                        if refusal is None:
+                            flash = self._after_delete(name, entry)
         except Expired:
             self._expired()
             return
@@ -2367,12 +3636,53 @@ class VaultHandler(Handler):
             self._page(path, *refusal)
             return
         self._forget_delete_offers(name)
-        self.server.audit(name, "deleted")
-        self._done(path, f"Deleted {name}.")
+        self._done(path, flash)
 
-    def _entry_again(self, path, act, name, fields, error, control=None, schema=None):
+    def _delete_recorded(self, name):
+        """Delete name and its records, and log it. Returns None, or the
+        (code, message) to show."""
+        try:
+            STORE.delete(name)
+        except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
+            self._audit_anyway(name, "delete failed")
+            return 500, f"Couldn't delete {name}." + (f" {e}" if isinstance(e, VaultTrouble) else "")
+        try:
+            write_note(name, None)
+            write_item_meta(name, None, None)
+            self.server.audit(name, "deleted")
+        except (KeydropError, OSError, subprocess.TimeoutExpired):
+            self._audit_anyway(name, DELETE_NOT_RECORDED)
+            return 500, (f"{name} was deleted, but its records weren't. A new {name} may start with the old note or "
+                         "rotate-by date.")
+        return None
+
+    def _audit_anyway(self, name, event):
+        """For a failure: the page still says what happened if the log can't,
+        and a cancel on its way out isn't replaced by the log's own error."""
+        with contextlib.suppress(OSError):
+            self.server.audit(name, event)
+
+    @staticmethod
+    def _after_delete(name, entry):
+        """What to say once name is deleted. A name in both vaults went only
+        from the keychain, and get now finds the other one."""
+        try:
+            if entry.get("vault") == OpVault.name or name == OP_TOKEN_ITEM:
+                return f"Deleted {name}."
+            unknown = STORE.token_missing()
+            if not unknown and not STORE.exists(name):
+                return f"Deleted {name}."
+        except (KeydropError, OSError, subprocess.TimeoutExpired):
+            unknown = True
+        if unknown:
+            return (f"Deleted {name} from the keychain. 1Password is unavailable, so it isn't known whether it has "
+                    "an item with that name too.")
+        return (f"Deleted {name} from the keychain. 1Password still has an item with that name: choose Delete again "
+                "to remove that one too.")
+
+    def _entry_again(self, path, act, name, fields, error, problems=None, schema=None):
         """A refused add or rotate goes back to the same form, with its
-        fields, the error and the control it is about; never a value. If the
+        fields, the error and the controls it is about; never a value. If the
         form's own schema can't be read, back to the list instead."""
         if schema is None and field(fields, "schema"):
             try:
@@ -2380,20 +3690,44 @@ class VaultHandler(Handler):
             except (KeydropError, ValueError, TypeError):
                 self._page(path, 400, error)
                 return
+        try:
+            self._check_transport(schema)
+        except KeydropError as e:
+            self._page(path, 400, str(e))
+            return
         rotate_by = field(fields, "rotate_by")
         note = field(fields, "note")
-        self._send(400, render_entry(path, self.server.issue_csrf(), name, schema, act,
-                                     rotate_by if re.fullmatch(r"[0-9-]{0,10}", rotate_by) else "",
-                                     error, note[:NOTE_MAX], control).encode())
+        self._send_form(400, render_entry(path, self.server.issue_csrf(), name, schema, act,
+                                          rotate_by if re.fullmatch(r"[0-9-]{0,10}", rotate_by) else "",
+                                          error, note[:NOTE_MAX], problems), schema)
+
+    def _save_recorded(self, act, name, value, schema, rotate_by, note):
+        """Save name and its records, and log how it went. Returns save_item's
+        notice. Called in page_save, so a cancel waits for the log line."""
+        try:
+            clear_put_origin(name)
+            trouble, notice = save_item(name, value, schema, rotate_by)
+            with records_of(name, trouble, notice):
+                if note or act == "add":
+                    write_note(name, note or None)
+                if not trouble:
+                    self.server.audit(name, f"{act} stored")
+            if trouble:
+                raise trouble
+            return notice
+        except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
+            self._audit_anyway(name, f"{act} {e.event if isinstance(e, NotRecorded) else 'failed'}")
+            raise
 
     def _store(self, path, act, name, fields):
         try:
             note = clean_note(field(fields, "note"))
         except KeydropError as e:
-            self._entry_again(path, act, name, fields, str(e).replace("--note", "The note"), "note")
+            said = str(e).replace("--note", "The note")
+            self._entry_again(path, act, name, fields, said, {"note": said})
             return
         refusal = again = None
-        bad_form = False
+        notice, bad_form = "", False
         try:
             # One lock from the existence check to the last metadata write,
             # shared with put and the request page.
@@ -2404,6 +3738,7 @@ class VaultHandler(Handler):
                     fallback = previous.get("schema") if act != "add" else None
                     try:
                         value, schema = submitted_item(fields, fallback)
+                        self._check_transport(schema)
                         try:
                             rotate_by = (rotation_date(field(fields, "rotate_by")) if "rotate_by" in fields
                                          else previous.get("rotate_by", ""))
@@ -2414,21 +3749,25 @@ class VaultHandler(Handler):
                     except BadForm:
                         bad_form = True
                     except (KeydropError, ValueError) as e:
+                        value = None
                         again = (str(e) if isinstance(e, KeydropError) else "Invalid field.",
-                                 getattr(e, "control", None), fallback)
+                                 getattr(e, "problems", None), fallback)
                     else:
                         if self._rate_limited(name, act):
                             refusal = 429, "Too many changes in the last hour. Try again later."
                         else:
                             try:
-                                clear_put_origin(name)
-                                STORE.store(name, value, typed=bool(schema))
-                                write_item_meta(name, schema, rotate_by)
-                                if note or act == "add":
-                                    write_note(name, note or None)
-                            except (KeydropError, OSError, subprocess.TimeoutExpired):
-                                self.server.audit(name, f"{act} failed")
-                                refusal = 500, f"Couldn't store {name}."
+                                with page_save():
+                                    notice = self._save_recorded(act, name, value, schema, rotate_by, note)
+                            except NotRecorded as e:
+                                refusal = 500, str(e)
+                            except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
+                                refusal = 500, (f"Couldn't store {name}."
+                                                + (f" {e}" if isinstance(e, VaultTrouble) else ""))
+                            except Terminated as e:
+                                if e.event == CANCELLED_COPY:
+                                    self._audit_anyway(name, f"{act} {CANCELLED_COPY}")
+                                raise
                             finally:
                                 value = None
         except Expired:
@@ -2447,8 +3786,7 @@ class VaultHandler(Handler):
             self._entry_again(path, act, name, fields, again[0], again[1], again[2])
             return
         self._forget_delete_offers(name)
-        self.server.audit(name, f"{act} stored")
-        self._done(path, f"Stored {name}.")
+        self._done(path, f"Stored {name}." + (f" {notice}" if notice else ""))
 
 
 class Server(http.server.HTTPServer):
@@ -2490,6 +3828,7 @@ class Server(http.server.HTTPServer):
         (whether serve keeps the browser's Host or rewrites it to the
         backend). A DNS-rebinding page always carries its own hostname. And
         the exact origins its own pages post from: scheme, host and port."""
+        self.plain_http = plain_http
         port = self.server_address[1]
         hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
         origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
@@ -2580,15 +3919,19 @@ def run_until_done(srv, deadline):
     return srv.outcome
 
 
-class Terminated(BaseException):
-    pass
-
-
 class Refused(Exception):
     """The server's refusal() said no at the last moment before routing."""
 
 
+def _already_ending(_signum, _frame):
+    pass
+
+
 def _on_signal(signum, _frame):
+    # Only the first one raises: a second would cut off the handling of it.
+    # Not SIG_IGN: one that has already arrived would make Python print an error.
+    for s in CANCELS:
+        signal.signal(s, _already_ending)
     raise Terminated(signal.Signals(signum).name)
 
 
@@ -2596,7 +3939,7 @@ def serve_child(srv, rec, report_fd):
     """Runs in the detached child. Owns teardown from the first line."""
     outcome = "crashed"
     serving = False
-    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for s in CANCELS:
         signal.signal(s, _on_signal)
     try:
         with serve_lock():
@@ -2617,7 +3960,9 @@ def serve_child(srv, rec, report_fd):
         report_fd = None
         outcome = run_until_done(srv, srv.deadline)
     except Terminated as e:
-        outcome = f"cancelled ({e})"
+        # Already "stored...": the signal came once a request's value was saved.
+        outcome = (srv.outcome if (srv.outcome or "").startswith("stored") else
+                   f"{e.event or 'cancelled'} ({e})")
     except Refused as e:
         outcome = f"refused ({e})"
     except KeydropError as e:
@@ -2627,8 +3972,8 @@ def serve_child(srv, rec, report_fd):
     except Exception as e:   # noqa: BLE001 - last line before teardown
         outcome = f"crashed ({type(e).__name__})"
     finally:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        for s in CANCELS:
+            signal.signal(s, signal.SIG_IGN)
         srv.server_close()
         log(rec["name"], outcome)
         with serve_lock():
@@ -2694,6 +4039,8 @@ def request_schema(name, typ=None, template=None, fields_arg=None, schema_path=N
         raise RefusedError("choose one of --type and --template")
     typ = typ if typ is not None else template
     json_fields = fields_arg is not None and fields_arg.lstrip().startswith("[")
+    if typ in KINDS and schema_path is None and fields_arg is None:
+        return kind_schema(typ)
     if fields_arg is not None and not json_fields:
         if typ not in (None, "credential") or schema_path is not None:
             raise RefusedError("--fields a,b goes with --type credential")
@@ -2717,7 +4064,7 @@ def request_schema(name, typ=None, template=None, fields_arg=None, schema_path=N
         return credential_schema(name)
     if typ is not None:
         if typ not in TEMPLATES:
-            raise RefusedError(f"unknown type {typ!r} (secret, credential or one of: {', '.join(TEMPLATES)})")
+            raise RefusedError(f"unknown type {typ!r} (secret, {', '.join(KINDS)}, credential or one of: {', '.join(TEMPLATES)})")
         return template_schema(typ)
     # A bare name that matches a multi-field template proposes it, but only
     # where credentials are on: elsewhere `request <name>` stays the plain
@@ -2730,6 +4077,8 @@ def request_schema(name, typ=None, template=None, fields_arg=None, schema_path=N
 def request(name, note, ttl, plain_http=False, schema=None, *, warn=False):
     schema = validate_schema(schema) if schema else None
     check_policy(schema)
+    if plain_http and schema_kind(schema):
+        raise RefusedError(f"a {schema_kind(schema)} request is HTTPS only: phones don't autofill a page served over --http")
     if not valid_name(name):
         raise KeydropError(NAME_RULE)
     note = clean_note(note)
@@ -2738,8 +4087,10 @@ def request(name, note, ttl, plain_http=False, schema=None, *, warn=False):
     if any(r["name"] == name and not r.get("teardown_failed") for r in read_pending()):
         raise KeydropError(f"a request for {name} is already pending (keydrop cancel {name})")
     with store_lock():
-        current = STORE.list().get(name)
+        current = STORE.entry(name)
         revision = current.get("revision") if current is not None else None
+        if current is not None and current.get("copies"):
+            raise RefusedError(copies_message(name))
         if current is not None and not revision:
             raise RefusedError(f"{name} has no write revision. Rotate it before requesting a replacement.")
     if warn and revision:
@@ -2854,7 +4205,8 @@ def put(name, value, username=None, note="", replace=False, url=None):
 
     item, schema = build(url)
     ensure_state()
-    outcome = {"replaced": False, "was": None, "kept_url": False}
+    outcome = {"replaced": False, "was": None, "kept_url": False, "notice": ""}
+    left = None   # once the write has ended: what a cancel held until then reports
     try:
         # One lock from the checks to the meta write, shared with the pages:
         # a page store can't land between the origin check and the store.
@@ -2875,19 +4227,31 @@ def put(name, value, username=None, note="", replace=False, url=None):
                         item, schema = build(site)
                         outcome["kept_url"] = True
             value = None
-            try:
-                revision = STORE.store(name, item, typed=bool(schema))
-                # A replace keeps the rotate-by date, as the page does.
-                write_item_meta(name, schema, previous.get("rotate_by", "") if exists else "",
-                                put_revision=revision)
-            except (KeydropError, OSError, subprocess.TimeoutExpired):
-                put_audit(name, "put failed")
-                raise
+            # A cancel that comes once the value is saved waits for its records.
+            with signals_held():
+                try:
+                    # A replace keeps the rotate-by date, as the page does.
+                    trouble, outcome["notice"] = save_item(
+                        name, item, schema, previous.get("rotate_by", "") if exists else "", by_put=True)
+                    with records_of(name, trouble, outcome["notice"]):
+                        if note or not exists:
+                            write_note(name, note or None)
+                        put_audit(name, "put failed" if trouble else "put " + ("replaced" if exists else "stored"))
+                except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
+                    left = str(e) if isinstance(e, KeydropError) else f"{name} may not have been saved."
+                    with contextlib.suppress(OSError):
+                        put_audit(name, f"put {e.event}" if isinstance(e, NotRecorded) else "put failed")
+                    raise
+                left = str(trouble) if trouble else f"{name} was already saved. {outcome['notice']}".strip()
+                if trouble:
+                    raise trouble
+    except Terminated as e:
+        if left is None:
+            put_audit(name, "put cancelled")
+        e.detail = e.detail or left or f"The new value for {name} wasn't saved."
+        raise
     finally:
         item = None
-    if note or not exists:
-        write_note(name, note or None)
-    put_audit(name, "put " + ("replaced" if exists else "stored"))
     return outcome
 
 
@@ -2927,7 +4291,7 @@ def put_check(name, replace):
            and (not isinstance(r.get("pid"), int) or alive(r["pid"])) for r in read_pending()):
         raise RefusedError(f"a request for {name} is pending (keydrop cancel {name} first)")
     exists = STORE.exists(name)
-    current = STORE.list().get(name)
+    current = STORE.entry(name)
     # Keep the direct lookup as a backstop if the listing omits an item.
     exists = exists or current is not None
     if exists:
@@ -3001,9 +4365,12 @@ def put_cli(rest):
             except (KeydropError, OSError, subprocess.TimeoutExpired):
                 pass   # put's own check under the lock reports it
         value = read_stdin_value(prompt)
-    outcome = put(name, value, username, note, replace, url)
+    with cancels_raised():
+        outcome = put(name, value, username, note, replace, url)
     value = None
     print(put_message(name, username, outcome))
+    if outcome["notice"]:
+        print(f"keydrop: {outcome['notice']}", file=sys.stderr)
     return 0
 
 
@@ -3086,7 +4453,7 @@ def run(name, fields, cmd):
     environment, not our output. Returns the child's exit code."""
     raw = STORE.get(name)
     if raw is None:
-        raise KeydropError(f"no key named {name}")
+        raise KeydropError(f"no key named {name}" + (f". {NO_TOKEN_READ}" if STORE.token_missing() else ""))
     payload = run_payload(name, raw, fields)   # a missing field fails before anything starts
     raw = None
     try:
@@ -3648,6 +5015,9 @@ REQUEST_USAGE = """Usage: keydrop request <name> [--note "what it's for"] [--ttl
 
 Print a one-shot link to enter a secret or credential fields.
   --type secret                              One value (the usual default)
+  --type card                                A payment card, for phone autofill
+  --type address                             A postal address and contact, for phone autofill
+  --type login                               Username and password, for phone autofill
   --type credential [--fields totp,url,notes]  Username, password and optional fields
   --template <service> (or --type <template>)  Fields for a known service
   --schema <file.json>                        Field definitions from a file
@@ -3737,7 +5107,10 @@ def config_lines():
             f"launchd_label    {LAUNCHD_LABEL}",
             f"home_port        {HOME_PORT}",
             f"tailscale        {TAILSCALE or '(not found: request, vault and home will refuse to start)'}",
-            f"tailscale_socket {TS_SOCKET or '(default)'}"]
+            f"tailscale_socket {TS_SOCKET or '(default)'}",
+            f"op_vault         {OP_VAULT or '(not set: every value stays in the keychain)'}",
+            f"op_token_item    {OP_TOKEN_ITEM}",
+            f"op               {find_op() or '(not found)'}"]
 
 
 COMMANDS = ("request", "vault", "home", "put", "run", "get", "list", "status", "cancel", "config")
@@ -3824,13 +5197,16 @@ def main(argv):
                 raise KeydropError(NAME_RULE)   # exit 1, as SPEC 12 records
             value = STORE.get(rest[0])
             if value is None:
-                print(f"keydrop: no key named {rest[0]}", file=sys.stderr)
+                print(f"keydrop: no key named {rest[0]}" + (f". {NO_TOKEN_READ}" if STORE.token_missing() else ""),
+                      file=sys.stderr)
                 return 1
             value = item_value(rest[0], value, rest[2] if len(rest) == 3 else None)
             sys.stdout.write(value + ("\n" if sys.stdout.isatty() else ""))
             return 0
         if cmd == "list" and rest in ([], ["--long"]):
             entries = STORE.list()
+            if STORE.token_missing():
+                print(f"keydrop: {NO_TOKEN_READ}", file=sys.stderr)
             if not entries:
                 print("keydrop: nothing stored", file=sys.stderr)   # stdout stays empty for scripts
             for n in sorted(entries):
@@ -3852,6 +5228,9 @@ def main(argv):
     except KeydropError as e:
         print(f"keydrop: {e}", file=sys.stderr)
         return e.exit_code
+    except Terminated as e:   # raised here only by put (cancels_raised)
+        print(f"keydrop: stopped by {e}." + (f" {e.detail}" if e.detail else ""), file=sys.stderr)
+        return 128 + signal.Signals[str(e)]
 
 
 if __name__ == "__main__":

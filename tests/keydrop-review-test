@@ -125,17 +125,19 @@ def exchange(srv, chunks, delay=0.0, wait=15):
         a.shutdown(socket.SHUT_WR)
     except OSError:
         pass
-    t.join(wait)
-    a.settimeout(2)
+    # Read while the server writes: a page bigger than the socket's buffer
+    # (8 KB) would otherwise block it until its own timeout cut the page short.
     raw = b""
     try:
         while True:
+            a.settimeout(max(0.01, start + wait - time.monotonic()))
             got = a.recv(65536)
             if not got:
                 break
             raw += got
     except OSError:
         pass
+    t.join(max(0.01, start + wait - time.monotonic()))
     a.close()
     return Reply(raw, finished.get("at", time.monotonic()) - start)
 

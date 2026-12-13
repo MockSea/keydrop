@@ -6,5 +6,8 @@
   "launchd_label": "local.keydrop.home",
   "home_port": 9443,
   "tailscale": "",
-  "tailscale_socket": ""
+  "tailscale_socket": "",
+  "op_vault": "",
+  "op_token_item": "op-service-account-token",
+  "op": ""
 }

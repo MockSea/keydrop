@@ -165,9 +165,11 @@ number of bad requests (the reference uses 5) ends a one-shot page early.
 marked secret (section 5) ever appears in:
 
 - the argv of any process, including the vault's own CLI;
-- an environment variable of a child process;
+- an environment variable of a child process (the one exception is the vault's
+  own access token, 8.2);
 - any log, audit file or state file keydrop writes;
-- an HTTP response body, header or redirect;
+- an HTTP response body, header or redirect (the one exception is a card's
+  network and last four digits, I8);
 - shell history, a chat transcript, or any output keydrop itself produces
   for the requester, except when the requester explicitly runs `get` and
   consumes stdout itself;
@@ -198,6 +200,12 @@ teardown that can't read the transport's state keeps its record and retries.
 **I8. Read-back by name only.** The requester reads items through `get <name>`,
 or passes them on through `run <name>`, on the same machine. No page, response or log ever renders a stored value.
 The vault and home pages are write-only.
+
+There is one exception. When a `card` request (5.7) is stored, the reply to
+that submit names the card's network and shows the last four digits of its
+number, so the owner can see which card went in. Nothing else of the card is
+shown, and those two appear nowhere else: not in a header, URL, page title,
+log, state file, `list`, a later page, or the vault and home pages.
 
 **I9. The route is checked on every request.** Before anything else, each
 request confirms the route still points at this listener and is not exposed
@@ -278,7 +286,7 @@ Every field has:
 | `input` | optional, `text` (the default) or `file`; see below |
 
 Fields of kind `secret` are covered by I5 and I8. They use a password input
-with the no-save attributes in 7.3. Fields of kind `text` and `url` are also
+with the no-save attributes in 7.3, except in the autofill types (5.7). Fields of kind `text` and `url` are also
 never logged, and never rendered back, but they use visible inputs so the
 owner can check what they typed.
 
@@ -376,11 +384,89 @@ The reference names the field when a field is the reason
 When `credential_fields_enabled` is absent, every optional field is allowed.
 The vault and home pages offer only enabled types.
 
+The autofill types (5.7) are each enabled by their own name.
+
 ### 5.6 Names
 
 Names match `^[a-z0-9._-]{1,64}$`. Every adapter MUST accept exactly this set,
 and MUST validate a name before it reaches any vault command, query or path.
 An adapter whose store cannot represent this set refuses to start.
+
+### 5.7 Autofill types: `card`, `address`, `login`
+
+These exist so the owner's phone or password manager can fill the form. Their
+inputs carry the `autocomplete` token below instead of the no-save attributes
+(7.3). Every field is kind `secret` except `login`'s `username`, which is
+`text`. Fields appear in this order and there are no others.
+
+| Type | id | label | required | autocomplete | type, inputmode |
+|---|---|---|---|---|---|
+| `card` | `name` | Name on card | yes | `cc-name` | text |
+| | `number` | Card number | yes | `cc-number` | text, numeric |
+| | `exp` | Expiry | yes | `cc-exp-month` and `cc-exp-year` | two pickers |
+| | `csc` | Security code | yes | `cc-csc` | text, numeric |
+| `address` | `name` | Full name | yes | `name` | text |
+| | `line1` | Address line 1 | yes | `address-line1` | text |
+| | `line2` | Address line 2 | no | `address-line2` | text |
+| | `city` | City | yes | `address-level2` | text |
+| | `state` | State or region | no | `address-level1` | text |
+| | `postal_code` | Postal code | yes | `postal-code` | text |
+| | `country` | Country | yes | `country` | picker |
+| | `tel` | Phone | no | `tel` | tel, tel |
+| | `email` | Email | no | `email` | email, email |
+| `login` | `username` | Username or email | yes | `username` | text |
+| | `password` | Password | yes | `current-password` | password |
+
+- The owner never has to know a format. The server takes any reasonable
+  spelling, with or without spaces, dashes, dots and brackets, and stores one.
+  It is the only judge; the page's script (7.1) is a convenience.
+  - `number` is stored as digits only, 12 to 19 of them, and must pass the Luhn
+    check. Its input has no `maxlength`, which would cut a spaced number short.
+  - `exp` is stored as `MM/YYYY`; a month in the past is refused. The page has a
+    month picker (`01 - January`) and a year picker that starts at this year,
+    sent as `exp_month` and `exp_year`. One `exp` (`1/29`, `01/2029`) is
+    accepted in their place, never beside them.
+  - `csc` is 4 digits for American Express, 3 for the other networks below, and
+    3 or 4 when the network is `Other`.
+  - `country` is stored as its two-letter ISO 3166-1 code (and `XK`). The picker
+    lists the United States first and starts on it. A code, the listed name or a
+    common other name is accepted; anything else is refused.
+  - When `country` is `US`, `state` is stored as its two-letter code and takes a
+    code or a full name, `postal_code` as `12345` or `12345-6789`, and `tel` as
+    `(555) 555-5555`, with ` x12` for an extension; an area code that starts with
+    0 or 1 is refused. A `tel` that starts with `+` is stored as typed.
+  - For any other country, `state`, `postal_code` and `tel` are stored as typed.
+  - Other values are trimmed, except `password`, which is stored exactly.
+- A stored `card` has one more field, `network`. The server works it out from the
+  first digits of `number` when the card is saved, and `get --field network`
+  reads it like the rest. It isn't in the type's definition and no page asks for
+  it: a form that sends one is refused (S-BAD-FORM). An unknown network is
+  `Other`, and never a reason to refuse a card.
+
+  | `network` | First digits |
+  |---|---|
+  | `Visa` | 4 |
+  | `Mastercard` | 51 to 55, 2221 to 2720 |
+  | `American Express` | 34, 37 |
+  | `Discover` | 6011, 644 to 649, 65 |
+  | `Diners` | 300 to 305, 3095, 36, 38, 39 |
+  | `JCB` | 3528 to 3589 |
+  | `UnionPay` | 62 |
+  | `Other` | anything else |
+
+- A card stored without a `network` isn't changed: asking for that field fails
+  like any absent field. Saving the card again adds it.
+- The `card` page says `Once it's stored, this page shows only the card network
+  and the last four digits.` in place of the line saying stored values never
+  appear.
+- Only a request for the type gets this markup. A custom schema can't ask for
+  an `autocomplete` token.
+- `get` and `run` need `--field`, as for a credential.
+- The transport must be HTTPS. Browsers don't offer cards on a plain page. A
+  vault page served over plain HTTP neither shows nor stores these types.
+- The `login` page says `Your phone can't tell which site this is for. Open its
+  passwords list and search for the login.` Password managers match logins to
+  the page's own website.
 
 ## 6. Command interface
 
@@ -578,7 +664,24 @@ button.del{background:#b00} button.quiet{background:#eee;color:#111;margin-top:2
 </style></head><body>{body}</body></html>
 ```
 
-The page has no script. Every response carries:
+Only the autofill types' forms (5.7) have a script; no other page does. It adds
+the spaces, dashes and brackets as the owner types, shows the US state picker,
+shows or hides a login's password, stops a submit the server would refuse, and
+turns `Store` off once it's tapped. A refused form comes back empty, so a mistake
+caught on the page saves the owner entering everything again. It is one static
+inline script:
+
+- Its bytes are the same for every request. Nothing from a request (name, note,
+  label, error) is placed in it.
+- It reads and changes only the form's own controls, stores nothing, logs
+  nothing and makes no requests.
+- The page's policy allows it by its SHA-256 hash alone: no `'unsafe-inline'` for
+  scripts, no nonce, no outside file and no `connect-src`.
+- Every form submits, and is checked in full, without it. A control that needs
+  the script is `hidden` and has no name until the script shows it.
+
+Every response carries these headers. On a page with that script the policy
+also ends with `; script-src 'sha256-{hash of the script}'`.
 
 ```
 Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'
@@ -601,9 +704,9 @@ The macOS reference uses “run keydrop home --unlock on the Mac” and
 | ID | When | HTTP | Body |
 |---|---|---|---|
 | S-FORM | owner, valid token, page open | 200 | the form for the type (7.3) |
-| S-STORED | submit stored and verified | 200 | `<h1>Stored. You can close this.</h1>` |
-| S-EMPTY | a required field was blank: no typed value and no file | 400 | the form again, with `<p class="err">Nothing was entered.</p>` (for a typed item, `Nothing was entered for {Label}.`), the field's input marked `aria-invalid` and pointing at the error; the link is not used up |
-| S-INVALID | a field failed its check, got both a typed value and a file, or got a file that isn't text (I13) | 400 | the form again, with `<p class="err">{Label} doesn't look right.</p>`, or for an upload `Paste a value or choose a file, not both.` or the file's own reason; the link is not used up |
+| S-STORED | submit stored and verified | 200 | `<h1>Stored. You can close this.</h1>`; for a `card`, `<h1>Stored. {Network} ending in {last four digits}.</h1>` and `<p>You can close this.</p>`, with `Card` in place of the network when it is `Other` (I8) |
+| S-EMPTY | a required field was blank: no typed value and no file | 400 | the form again, with `<p class="err">Nothing was entered.</p>` (for a typed item, `Nothing was entered for {Label}.`), the field's input marked `aria-invalid` and pointing at the error; the link is not used up. An autofill type's form shows its errors as in 7.3, and for a blank picker says `Choose the expiry month.`, `year` or `month and year` |
+| S-INVALID | a field failed its check, got both a typed value and a file, or got a file that isn't text (I13) | 400 | the form again, with `<p class="err">{Label} doesn't look right.</p>`, or for an upload `Paste a value or choose a file, not both.` or the file's own reason; the link is not used up. An autofill type's form shows its errors as in 7.3 |
 | S-TOO-LONG | a field or the encoded item is over its limit, after every file is read | 400 | the form again, with `<p class="err">That's too long to store in this vault.</p>`; the link is not used up |
 | S-BAD-FORM | body malformed or wrong fields: a percent-escape that isn't one or doesn't decode to UTF-8, a body shorter than its `Content-Length`, more than one `Content-Length` or any `Transfer-Encoding`, a field the form doesn't have, or a schema on a request page | 400 | `<h1>That didn't look like the form.</h1>`; counts as a bad request |
 | S-TOO-BIG | body over the fixed cap (I13), refused before it is read | 413 | `<h1>That's too long to store in this vault.</h1>`; counts as a bad request |
@@ -654,7 +757,8 @@ A POST is refused (S-STALE) without the right form token, when
 is present, not `null`, and isn't exactly one of the page's own origins:
 scheme, host and port.
 
-Every typed input for a `secret` field (not a file input) carries these attributes, which ask browsers and
+Every typed input for a `secret` field (not a file input) outside the autofill
+types (5.7) carries these attributes, which ask browsers and
 password managers not to offer to save the value:
 
 ```
@@ -662,7 +766,32 @@ type="password" autocomplete="new-password" autocapitalize="off" autocorrect="of
 spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other"
 ```
 
-Inputs for `text` and `url` fields carry `autocomplete="off" autocapitalize="off"
+An autofill type's inputs carry the `autocomplete` token, `type` and `inputmode`
+in 5.7, with `autocorrect="off" spellcheck="false"`, and none of the
+`data-*` attributes above, which turn password managers away. Its form has
+`autocomplete="on"`. After a refused submit the form comes back empty like
+any other, and reports everything wrong at once. Above the form it says
+`Nothing was saved. Enter every field again, and check: {Label}, {Label}.` Each
+error is between its field's label and control and says what to fix. It never
+quotes a value or names the card's network: the advice on `csc` is the same for
+every card. The first wrong control has `autofocus`.
+
+The page ends with the first good submit, so a second tap on `Store` would put a
+connection error in place of S-STORED. Below the button a request page for
+these types says `Saving can take a few seconds. Tap Store once.` The script
+turns the button off on submit, and on again if the browser shows the page from
+its cache.
+
+An `address` page's `state` is a text input, so it takes any country's region
+from a person or from autofill, with or without the script. The script lays a
+picker of US states over it while the country is the United States and the text
+is blank or a US state, and copies the choice into it. `postal_code` gets
+`inputmode="numeric"` from the script, only for the United States. Choosing
+another country puts a filled `tel` or `postal_code` back as it was given. A
+`login` page's `password` starts hidden, and has a `Show` button that the script
+makes work; submitting hides it again.
+
+Inputs for other types' `text` and `url` fields carry `autocomplete="off" autocapitalize="off"
 autocorrect="off" spellcheck="false"`. Every form that carries a value is
 `<form method="post" action="{link path}" enctype="multipart/form-data" autocomplete="off">`.
 
@@ -810,6 +939,23 @@ an argument (or as part of a JSON or base64 blob in an argument), or only as
 a file path, cannot be used that way. Wrap its API, pipe its
 template through stdin if it supports that, or choose a different store.
 
+A vault's access token is held to the same rule as a value, with one
+exception. A CLI that takes it only from the environment may be given it
+there, in that one process's environment and nowhere else. The token MUST NOT
+be in argv, a log, or the environment of keydrop or any other child. If
+keydrop stores the token as an item, `get` and `run` refuse that item, with or
+without `--field`. They compare the store's own key for the item, not the name
+typed, with every key the token may be under: the one in effect, the one in the
+config file and the default. A setting given for one command then can't
+disguise a token whose key is the default or comes from the config file. A key
+set only in the environment is known only while it is set there.
+
+That refusal prevents accidents. It isn't a boundary: anything running as the
+user can still reach the token by naming another program as the CLI (in the
+reference, `KEYDROP_OP` or an `op` earlier on `PATH`), by changing the config or
+which file is read (`KEYDROP_CONFIG`), or by asking the store directly
+(`security`).
+
 The CLI's own side effects count too: if it keeps a history, writes an
 undo log, or syncs a plaintext cache, the adapter's documentation says so,
 and the skill tells the owner.
@@ -826,7 +972,7 @@ it, and record what was confirmed in the adapter.
 | GNOME Keyring, KWallet (Secret Service) | `secret-tool` or D-Bus | Whether `secret-tool store` reads the secret from stdin. Use an attribute such as `keydrop-name` as the namespace. Locked collections prompt on the desktop. |
 | pass | `pass insert -m` | Reads from stdin. Each item becomes a GPG file and, if the store is a git repo, a commit: the value is encrypted, but names and times land in git history. |
 | KeePassXC | `keepassxc-cli` | How the database password is supplied without argv. Whether `add`/`edit` read the entry password from stdin. Native fields for credentials. |
-| 1Password | `op` | Whether `op item create` can take its item template on stdin. Field assignments on argv are not acceptable. Native login items. |
+| 1Password | `op` | The reference's second adapter. `op item create -` reads a JSON template on stdin; field assignments on argv are not acceptable. A service account's token reaches `op` only as `OP_SERVICE_ACCOUNT_TOKEN` (8.2), and `OP_CONNECT_*` would override it. Pass `--cache=false` so a read-back isn't `op`'s own cache. Titles aren't unique. Native login items. |
 | Bitwarden | `bw` | `bw create item` with the encoded item on stdin instead of as an argument. How the session key reaches `bw` (`BW_SESSION` holds the session key and never the value). Native login items. |
 | Windows Credential Manager | `CredWriteW` / `CredReadW` | `cmdkey /pass:` puts the value on argv, so use the API. Generic credentials have native username and password fields. |
 | HashiCorp Vault, cloud secret managers | API | Request bodies go over TLS to the API, so check the client library doesn't log request bodies at debug level. |
@@ -936,7 +1082,7 @@ the worked example for each check, listed in the last column.
 | C-01 | A submitted value never appears in any child's argv (intercept calls) | I5 | `test_store_argv_intercepted` |
 | C-02 | A process watcher running during a store (in the reference, through a fake `security`) sees the vault process and never the value | I5 | `test_watch_can_see`, `test_local_flow` |
 | C-03 | After a full run, neither value nor token appears in any log, state file or stub log | I5 | `test_local_flow`, `test_nothing_leaked` |
-| C-04 | No response body, header or redirect contains a stored value | I5, I8 | `test_nothing_leaked`, `test_vault_local` |
+| C-04 | No response body, header or redirect contains a stored value, except a card's network and last four digits in S-STORED (C-39) | I5, I8 | `test_nothing_leaked`, `test_vault_local` |
 | C-05 | A vault that reports success but stores nothing, or stores something else, produces S-STORE-FAILED and no "Stored" | I6 | `test_store_verified` |
 | C-06 | Missing, wrong, empty, suffixed, doubled and lookalike identity headers all get S-REFUSED and store nothing | I3, T2 | `test_login_units`, `test_pin_on_request`, `test_header_spoofs` |
 | C-07 | Nothing starts without a configured owner | I3 | `test_pin_on_request` |
@@ -967,6 +1113,12 @@ the worked example for each check, listed in the last column.
 | C-32 | `run` returns the child's exit status (128 + N for signal N) and passes the child's output through | 6.2 | `test_child_exit_code_and_output_pass_through` |
 | C-33 | A child that exits or closes stdin without reading, with a value larger than a pipe buffer, neither hangs `run` nor makes it fail; SIGTERM or SIGHUP sent to keydrop reaches the child | 6.2 | `test_child_that_ignores_stdin`, `test_sigterm_and_sighup_reach_the_child` |
 | C-34 | Home: the owner's strike-eligible wrong token or method gets S-BAD-LINK with the strike count, and the locking strike says it locked; strangers, requests without Fetch Metadata and auto-fetch paths still get S-REFUSED | 7.2, I10 | `test_bad_link`, `test_lockout` |
+| C-35 | Each autofill type renders exactly its fields with the tokens in 5.7 and no no-save attributes, stores and reads back each field, and is refused until policy names it; other types keep the no-save attributes | 5.7, 7.3 | `keydrop-autofill-test` |
+| C-36 | With a second vault set up, a new name goes there, a failed write there reports failure and leaves nothing in the first vault, and the access token is in no argv, log or state file, and `get` and `run` refuse its item, whatever prefix or item name the environment sets | I5, I6, 8.2 | `keydrop-autofill-test` |
+| C-37 | With a second vault set up, a create there that takes effect but times out, fails or is cancelled (a page, or `put` ended by SIGTERM, SIGHUP or SIGINT) leaves no second item, or the error says one may be there (for a cancelled page, the log does, in fixed words); a page cancelled once the value is saved, even by two different signals, still records it, its note and that it was stored; a page cancelled during a delete logs what became of the item; a save or delete that worked but whose records couldn't be written is reported and logged as that, not as a failure; clearing several items with one name never leaves only an older one; a replace never deletes a verified new item, whatever the old one's delete reports, and the item's recorded type is the new one's; an outage there neither hides nor blocks deleting the first vault's items | I6, 8.1 | `keydrop-autofill-test` |
+| C-38 | With a second vault named but its access token missing, a save that goes to the first vault instead says so, and the vault page says the second one's items are missing; a failed read in the first vault never returns the second one's value for that name; an item in the second vault with two filled-in fields of one name is an error, not a guess; no error quotes a field name from there that doesn't match the field id pattern | I6, 8.1 | `keydrop-autofill-test` |
+| C-39 | A card's `network` is right at both ends of every range in 5.7, is `Other` outside them without refusing the card, sets the length of `csc`, reads back from every vault, and is refused when a form sends it; the network and last four digits are in the reply to the submit that stored the card and in no header, title, log, state file, `list`, later page or vault page | I5, I8, 5.7 | `keydrop-autofill-test` |
+| C-40 | Each autofill form submits and stores without its script; every spelling in 5.7 is stored in its one form and other countries' values as typed; a refused submit has every error beside its field and no typed value. The script stops nothing the server would take. The script's bytes are the same for every request and match the policy's hash, every other page has no script and the plain policy, and typed, pasted, edited and autofilled input all end up formatted with the cursor in place | 5.7, 7.1, 7.3 | `keydrop-autofill-test` |
 
 ### 10.3 Manual round trip
 
@@ -989,7 +1141,9 @@ adapters with versions, the OS, every check ID with pass, fail or not
 applicable (with the reason), and the date of the last manual round trip.
 C-24 applies to the vault page. C-25 applies to any offered delete surface.
 C-26, C-27 and C-34 apply to home. C-30 through C-33 apply when `run` is
-offered.
+offered. C-36, C-37 and C-38 apply when there is a second
+vault. C-39 applies when the `card` type is offered, and C-40 when any
+autofill type is.
 
 ## 11. Extending keydrop
 
@@ -1087,8 +1241,41 @@ The reference differs from the spec in the following ways.
   in 7.3. The vault's add and rotate forms carry the schema in a hidden
   `schema` field that the server re-validates; the request page carries none
   and refuses one.
-- **Vault adapter.** The pages and commands reach the keychain only
-  through `STORE`, a `KeychainVault` with the 8.1 methods plus `fits()`;
+- **Autofill types.** They are stored with the envelope type `credential`, and
+  `list --long` shows them as `credential`. Their definition in `items.json`
+  says which type they are. The vault and home pages don't offer them in the
+  add menu, but rotating one shows its autofill form.
+- **Two vaults.** The pages and commands reach both vaults through `STORE`.
+  With `op_vault` set and its token stored, a new name goes to 1Password;
+  otherwise, and for a name already in the keychain, the keychain is used. With
+  `op_vault` set and the token missing, the page or `put` that saves a new name
+  says it went to the keychain. A
+  name in both is read from the keychain, and a failed read there is an error. `KeychainVault` and `OpVault` each
+  have the 8.1 methods plus `fits()`, and the rest of this entry describes the
+  keychain. `OpVault` verifies its own writes too. It lists only items tagged
+  `keydrop`, replaces by creating, verifying and then deleting the old item
+  (so `created` starts again), and refuses to read or replace a name that has
+  two items; the delete screen clears them all, oldest first by `created_at`,
+  and stops at a failure. Two non-empty fields with one label are an error. Each item carries a random
+  `keydrop/write-` tag, by which a create that was cut off is found and taken
+  back. `op`'s exit status can't tell a refusal from a lost answer, so unless
+  that item is found and deleted the error says a copy may still turn up. A new
+  item is never deleted once verified, so a replace whose delete
+  isn't confirmed can leave both and says so. SIGTERM, SIGHUP and SIGINT are let
+  in only while `op` looks up, creates or reads the item, and otherwise wait
+  until the value's records are written, which for a page include its note and
+  its `stored` log line. Only the first of them acts. A page's delete holds them
+  all the way through, to its log line. A cancelled page that may have left a copy logs
+  `cancelled, a copy may remain`, and the vault and home pages log it under the
+  item's name too. One whose save failed some other way logs `cancelled, the
+  save failed or couldn't be checked`. SIGKILL can't be held off, so it can
+  leave two items under one name, or a saved item with its old records. Its
+  `max_bytes` (16 KB) is keydrop's own cap, not a measured 1Password limit. A
+  page shows the smaller of the two vaults' limits. Some vault page errors say
+  "keychain" when 1Password was the one that failed. It has been tested only
+  against the fake in `tests/fakes.py`.
+- **Vault adapter.** The keychain is a `KeychainVault` with the 8.1 methods
+  plus `fits()`;
   `store` takes and `get` returns the encoded string, not `{type, fields}`,
   and `store` itself reads the item back, compares digests and checks the
   type label, where 8.1 leaves that to keydrop. `list` maps names to
@@ -1152,7 +1339,8 @@ The reference differs from the spec in the following ways.
   S-GONE. A request whose target revision changed returns 409 with
   `The item changed. Ask for a new link.`, outside the §7.2 state table.
 - **Copy.** The vault confirm text says "keychain" (`It goes from the keychain
-  for good.`, `Couldn't read the keychain.`). The spec says "vault" so the copy
+  for good.`, `Couldn't read the keychain.`). For an item in 1Password it says
+  that Recently Deleted keeps it for 30 days. The spec says "vault" so the copy
   is the same everywhere. The home stop message says "on the Mac".
 - **Uploads.** File inputs are named `file` on the `secret` request form and
   `file_<id>` for typed fields, not `{id}.file` as in 7.3. A `secret`
@@ -1169,7 +1357,8 @@ The reference differs from the spec in the following ways.
   keychain found, or `dump-keychain` failing while it looks up the item's
   type) exits 1, not 3, with one `keydrop: ` line
   (`Couldn't find the login keychain.` or `Couldn't read the keychain.`). A
-  failed read of the item itself reports `no key named <name>`. A `security`
+  failed read of the item itself reports `no key named <name>`, or with
+  1Password set up `Couldn't read <name> from the keychain.` A `security`
   call that times out after the login keychain is found ends `run` with a
   Python traceback and exit 1. An empty command string (`-- ""`) is not
   refused at parsing; it exits 126.
@@ -1180,9 +1369,10 @@ The reference differs from the spec in the following ways.
   reject, such as an invalid `--url` website or an empty username, exits 1.
   Apart from `run`, which follows 6.2 except as noted above, everything else that fails exits 1,
   including these refusals that section 6 puts at 2: an invalid or unparseable `--ttl` on `request` and `vault`, a
-  bad name on `get`, a `--note` over 200 characters, a missing name on
+  bad name on `get` (the 1Password token's name is refused with 2), a `--note` over 200 characters, a missing name on
   `request`, and an empty `put --stdin`; and vault and transport failures
-  that section 6 puts at 3. Ctrl-C at `put --stdin`'s prompt exits 130.
+  that section 6 puts at 3. Ctrl-C at `put --stdin`'s prompt exits 130, and a
+  `put` that SIGTERM, SIGHUP or SIGINT stops later exits 128 + N.
   Running with no command prints usage and exits 2 before config validation.
   Usage errors also split: an unknown command prints one line and exits 2,
   bad `get`, `list`, `status`, `cancel` or `config` arguments print the usage and exit
@@ -1195,17 +1385,25 @@ The reference differs from the spec in the following ways.
   Its store lock is shared across state directories for the same vault
   namespace. Provenance is in an unauthenticated 0600 file owned by the
   same user. Non-`put` writes clear it before changing the vault.
-- **`put` audit.** If writing the note fails after a verified store, `put`
-  ends with a Python traceback and writes no audit line. If it can't find
+- **Records that can't be written.** If the value is saved and its type, note,
+  dates or `stored` log line then can't be written, the request page says
+  `Stored, but its records weren't. Tell whoever sent you the link.`, the vault
+  page and `put` say `<name> was saved, but its records weren't.` with what to
+  do, and the log says `stored, but its records weren't`, with `, and a copy may
+  remain` if the old 1Password item may be there too. The pages answer 500 and
+  `put` exits 1. A delete says and logs `deleted, but its records weren't` in
+  the same way.
+- **`put` audit.** If it can't find
   the login keychain, the size check fails first, so `put` reports the item
-  as too long for the keychain, exits 2 and writes no audit line.
+  as too long for the keychain, exits 2 and writes no audit line. A `put` that a
+  signal stops before the value is saved writes `put cancelled`.
 - **`list`.** The default is names only, one per line. `list --long` adds
   the type and timestamps.
 - **`--ttl`.** The reference also accepts bare seconds, with a range of
   1 through 3,600 seconds.
 - **`config`.** It prints the config keys in effect, not the policy or the
-  adapters section 6 asks for. The adapters are fixed (login keychain,
-  `tailscale serve`); the policy is `policy.json` in the state directory.
+  adapters section 6 asks for. `op_vault` shows whether 1Password is named, not
+  whether its token is stored; the policy is `policy.json` in the state directory.
 - **Tests.** The suites mix imports of reference code, subprocess CLI
   calls and loopback HTTP. The imports tie them to this implementation
   (10, intro).
