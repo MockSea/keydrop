@@ -140,7 +140,8 @@ JSON in `~/.config/keydrop/config.json`.
     }
 
 The other keys (`account`, `service_prefix`, `state_dir`, `launchd_label`,
-`home_port`, `tailscale`, `tailscale_socket`) have working defaults and are
+`home_port`, `tailscale`, `tailscale_socket`, `op_vault`, `op_token_item`,
+`op`) have working defaults and are
 listed in `config.example.json`. Each one also has an environment variable,
 such as `KEYDROP_OWNER_LOGIN`; the docstring at the top of `keydrop` lists
 them. For launchd, set `state_dir` to a single-line absolute path or a
@@ -173,6 +174,7 @@ full path.
     keydrop request <name> [--note "what it's for"] [--ttl 15m] [--http] [<fields>]
         <fields> is at most one of:
           --type secret
+          --type card | address | login
           [--type credential] --fields totp,url,notes
           --type credential
           --type <template>    (or --template <template>)
@@ -291,9 +293,10 @@ refusals are only the error message: bad arguments (except a `--note` over
 for the keychain, piped input over 8192 bytes, a pending request, and a name
 `put` made that exists without `--replace` exit 2. A value the form would
 reject (an empty value or username, a username or website over its field's
-limit, an invalid `--url` website) exits 1. If writing the note fails after
-a verified store, `put` exits with a Python traceback and writes no log
-line.
+limit, an invalid `--url` website) exits 1. If the value is saved but its note,
+type or log line can't be written, `put` says so and exits 1, and the log says
+`put stored, but its records weren't`. If a signal stops it before the value is
+saved, it logs `put cancelled` and exits with 128 plus the signal number.
 
 ### Credentials and other typed items
 
@@ -368,6 +371,147 @@ and run `keydrop request push-key --schema push-key.json`.
 
 The file's name is never kept, and only UTF-8 text is accepted.
 
+### Cards, addresses and logins a phone can fill
+
+These three types use the standard autocomplete names, so iOS or 1Password can
+fill the page:
+
+| `--type` | Fields for `get --field` |
+|---|---|
+| `card` | `name`, `number`, `exp`, `csc`, and `network`, which keydrop fills in |
+| `address` | `name`, `line1`, `line2`, `city`, `state`, `postal_code`, `country`, `tel`, `email` |
+| `login` | `username`, `password` |
+
+Each is off until `policy.json` lists it by name:
+
+    {"types_enabled": ["secret", "credential", "card", "address", "login"]}
+
+    keydrop request travel-card --type card --note "to book the train"
+    keydrop get travel-card --field exp
+
+The page does the formatting. You never need to type a space, slash, dash or
+bracket, and any you do type are fine:
+
+| Field | On the page | Stored as |
+|---|---|---|
+| `number` | spaces itself | digits only; must pass its check digit |
+| `exp` | month and year pickers | `MM/YYYY`; can't be in the past |
+| `country` | a picker, United States first | its two-letter code, such as `US` |
+| `state` | a picker for the US, text for anywhere else | `CA` for the US, otherwise as typed |
+| `postal_code` | number pad for the US | `12345` or `12345-6789` for the US, otherwise as typed |
+| `tel` | formats itself for the US, unless it starts with `+` | `(555) 555-5555` for the US, otherwise as typed |
+| `password` | hidden, with a Show button | exactly as typed |
+
+Full names work too: `California` is stored as `CA`, and `United Kingdom` as
+`GB`. `line2`, `state`, `tel` and `email` are optional, and a blank one isn't
+stored.
+
+The page catches most mistakes before anything is sent. If the server still
+refuses something, nothing is saved: the page comes back empty, with the reason
+beside every field that was wrong. Saving can take a few seconds, so `Store`
+turns off after the first tap.
+
+A small script on these three forms does this. It is the only script
+keydrop serves. It is the same for every request, works only on the form, and
+can't store or send anything. The page's security policy allows that exact
+script by its hash and no other. With scripts off, the forms still work: the
+server checks and tidies every value itself.
+
+keydrop works out `network` from the number when the card is saved: `Visa`,
+`Mastercard`, `American Express`, `Discover`, `Diners`, `JCB`, `UnionPay`,
+or `Other` if it doesn't know. The page never asks for it, and an unknown network
+never stops a card being saved. The security code must be 4 digits for American
+Express, 3 for the other named networks, and either for `Other`.
+
+- Once the card is saved, the request page says which one it was, such as
+  `Stored. Visa ending in 4242.` (`Card ending in ...` for `Other`). This is the
+  only time a page shows any part of a value. The network and those four digits
+  aren't in a log, link, page title or `keydrop list`, and the vault page doesn't
+  show them.
+- A card saved before keydrop did this has no `network`, and `get --field network`
+  says the field is absent. Rotate the card on the vault page to add it.
+- Changing the number in the 1Password app doesn't update `network`.
+
+A phone matches a saved login to the page's own website, which is keydrop's,
+so it can't suggest the right one. The login page says to open the passwords
+list and search. Use `--type credential` when you need a website, notes or a
+one-time code secret.
+
+These types need HTTPS, so `--http` is refused with them, and a vault page
+opened with `--http` won't rotate or add one.
+
+### Saving in 1Password
+
+New items can go to a 1Password vault instead of the keychain. You need the
+1Password CLI (`op`), a vault used only for this, and a service account with
+read and write access to that vault alone.
+
+1. Store the service account's token: `keydrop request op-service-account-token`.
+   It always stays in the keychain. `get` and `run` refuse that name with exit
+   2, whether or not `op_vault` is set. They go by the keychain item the name
+   leads to, and refuse the default token item, the one in the config file and
+   the one in effect. If you rename the token item or the service prefix, do it
+   in the config file. A name set only in `KEYDROP_OP_TOKEN_ITEM` or
+   `KEYDROP_SERVICE_PREFIX` is refused only while that variable is set.
+   To change the token, run the same `request` again.
+2. Set `"op_vault"` in the config to the vault's name.
+3. If the home page is running, restart it.
+
+What changes:
+
+- A new name is saved in 1Password. `get`, `run`, `list` and the pages find it
+  there.
+- A name already in the keychain is read and replaced in the keychain. Nothing
+  is moved.
+- If 1Password can't be reached or the item doesn't read back as sent, the save
+  fails: the page says so and `put` exits 1. The value isn't put in the
+  keychain instead.
+- If 1Password stops answering partway through a save, it can be left with two
+  items under one name. keydrop then won't read or replace that name. Delete it
+  on the vault page to clear them all, or keep one by deleting the others in
+  1Password. The page deletes the oldest first and stops if a delete fails, so
+  if one copy is left it is the newest. The error says some may be gone.
+- If an item has two filled-in fields with the same name, `get` and `run` fail.
+  Rename or remove one in 1Password.
+- While 1Password can't be reached, the vault page still lists and deletes what
+  is in the keychain, and says the rest is missing.
+- After most failed saves keydrop can't be sure 1Password kept nothing, so the
+  error says a copy may still turn up. Check the vault page before trying again.
+- If `put` is stopped by SIGTERM, SIGHUP or Ctrl-C, it first takes back an item
+  it hadn't finished checking, says what was left, and exits with 128 plus the
+  signal number. This can take a few seconds, or longer if 1Password is slow.
+  SIGKILL can't be caught: it can leave two items under one name.
+- If a page is cancelled during a save, it can't show what was left, so
+  `keydrop.log` does. `cancelled, a copy may remain` means 1Password may have an
+  unchecked copy, or the old one beside the new: look at the vault page.
+  `cancelled, the save failed or couldn't be checked` means the value may or may
+  not be there. If the value was already saved, its note is too, and the log
+  says `stored`.
+- A page cancelled during a delete finishes the delete first, and the log says
+  `deleted` or `delete failed`.
+- If the value is saved but its type, note or dates can't be written (a full
+  disk, say), the page says it was saved and its records weren't, and the log
+  says `stored, but its records weren't`. Rotate the item on the vault page once
+  the cause is fixed.
+- If both vaults have a name, the keychain's is used, and if it can't be read,
+  `get` and `run` fail. Deleting it leaves the 1Password one, and the page says
+  so.
+- If the vault name is set but the token is missing, new names are saved in the
+  keychain. The page and `put` say so each time, and the vault page, `list` and
+  a failed `get` or `run` say 1Password wasn't checked. Such a name stays in the
+  keychain afterwards, even if 1Password has an item with the same name.
+- Until the vault name is set, everything stays in the keychain.
+
+keydrop touches only items tagged `keydrop` in that vault. Each item also gets
+a random `keydrop/write-` tag, which is how keydrop finds an item again when a
+save was cut off. A login is saved as
+a Login, and everything else as a Secure Note with one hidden field per value.
+A replaced or deleted item stays in 1Password's Recently Deleted for 30 days.
+1Password syncs the vault to every device and person with access to it.
+
+This has been tested only against a stand-in for `op`. Do one request with a
+throwaway name before relying on it.
+
 ### Handing a value to a command without printing it
 
 `get` prints the value, so whatever called it has the value in its output. An
@@ -401,7 +545,8 @@ starting it:
 - a plain secret given a `--field` other than `value`: `Unknown field.`,
   exit 1;
 - a field the typed item doesn't have: exit 1, naming the fields it does
-  have. An optional field left blank on the page, such as a Website, isn't
+  have. A field someone named in 1Password is quoted only if its name could be
+  one of keydrop's (a-z, 0-9 and _, up to 32 characters). An optional field left blank on the page, such as a Website, isn't
   stored, so it is missing here.
 
 A command that can't be found exits 127, and one that can't be started for
@@ -814,18 +959,29 @@ What it doesn't defend against:
   link ends with its TTL; the home link has none and works until
   `keydrop home --new-link` replaces it.
 - **A compromised tailscaled or tailnet admin.**
+- **The 1Password token while `op` runs.** `op` takes a service account's token
+  only from its environment, so for those seconds another process running as
+  you can read it there. It is never on a command line or in a log, and no
+  other program keydrop starts gets it.
+- **The 1Password token, from anything running as you.** `get` and `run` refuse
+  to print it, which stops an accident, not an attacker. Anything running as you
+  can still read it with `security`, or set `KEYDROP_OP` or put another `op`
+  first on `PATH`, and keydrop will hand the token to that program. If you
+  renamed the token's item or the prefix in the config, changing the config or
+  pointing `KEYDROP_CONFIG` at another file also gets past the refusal.
 - **Untested setups.** The port analysis was worked out against tailscaled
   with userspace networking. A kernel-TUN tailscaled, such as the macOS app,
   hasn't been analysed.
 
 ## Tests
 
-The four core suites, for any change to `keydrop`:
+The five core suites, for any change to `keydrop`:
 
     tests/keydrop-test
     tests/keydrop-home-test
     tests/keydrop-management-test
     tests/keydrop-review-test
+    tests/keydrop-autofill-test
 
 and the filler's suite, for any change to `contrib/fill-login.mjs` or to a
 doc that shows its command:
@@ -836,10 +992,14 @@ To check the README install block against a local Git bundle:
 
     tests/keydrop-install-test
 
-The core suites use a fake keychain and a stub Tailscale configuration.
+The core suites use a fake keychain, a fake `op` and a stub Tailscale
+configuration.
 The request and home suites need loopback ports and background processes.
 The management suite needs a PTY. The home suite also needs `plutil`, `git`,
 and `/usr/sbin/lsof`.
+
+The autofill suite runs the form script in Node against `tests/fake-page.js`,
+and skips those tests without Node. A real browser still has to be checked by hand.
 
 The filler suite always checks example paths. It needs Node for the rest
 of its checks and runs browser cases when Playwright resolves. Those

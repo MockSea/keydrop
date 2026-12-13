@@ -267,6 +267,14 @@ When a task needs a secret you don't have:
 
        keydrop request staging-admin --type credential --fields url --note "staging dashboard"
 
+   or, for something their phone can autofill (where policy allows the type):
+
+       keydrop request travel-card --type card --note "to book the train"
+
+   `--type address` and `--type login` work the same way. Read one field at a
+   time, such as `keydrop get travel-card --field exp`. A card also has
+   `--field network` (`Visa`, `Mastercard` and so on), which keydrop fills in.
+
    Send the user the printed link with one line saying what it's for. Don't
    say anything that suggests they could paste the value to you instead. For
    a login you will sign in with, ask them to fill in Website (the page shows

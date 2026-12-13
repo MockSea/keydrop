@@ -37,9 +37,10 @@ before writing anything public.
      affected deviation in section 12;
    - the side effects of the vault or transport tool you found (history,
      sync, caches, prompts);
-   - for changes to the reference implementation, all four core test suites
+   - for changes to the reference implementation, all five core test suites
      passing: `tests/keydrop-test`, `tests/keydrop-home-test`,
-     `tests/keydrop-management-test` and `tests/keydrop-review-test`; for
+     `tests/keydrop-management-test`, `tests/keydrop-review-test` and
+     `tests/keydrop-autofill-test`; for
      changes to `contrib/fill-login.mjs` or a doc that shows its command,
      `tests/fill-login-test` as well. For a doc change its browser cases may
      be skipped; for a change to the filler's code, run it with Playwright
@@ -76,7 +77,7 @@ leaves them alone. Identify each deviation the change affects.
 - **The code.** Readable, small, with tests for the new behaviour. The
   reference implementation stays one file with no third-party Python
   packages: the standard library only. At run time it calls the `security`
-  and `tailscale` command-line tools.
+  and `tailscale` command-line tools, and `op` when 1Password is set up.
 
 What gets declined:
 

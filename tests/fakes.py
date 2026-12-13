@@ -25,7 +25,7 @@ commands, as the real one does (measured on macOS 26).
 The label is printed by attribute number (0x00000007), the way the real
 dump-keychain prints it, and `-U` rewrites the label it's given.
 """
-import os
+import json, os, sys
 
 FAKE_SECURITY_SRC = r'''#!/usr/bin/env python3
 import fcntl, json, os, shlex, sys, time
@@ -263,3 +263,146 @@ def fake_security(base):
         f.write(FAKE_SECURITY_SRC % os.path.join(base, "fake-keychain.json"))
     os.chmod(path, 0o700)
     return path
+
+
+FAKE_OP_SRC = r'''#!%s
+"""op item list|create|get|delete for one vault, with the flags keydrop sends.
+The shapes follow `op item <command> --help` for op 2.42 and 1Password's JSON
+template docs. They have not been compared with a real account's output."""
+import json, os, signal, sys, time
+DB = %r
+TOKEN = "ops_fake-token"
+
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def fail(message):
+    # The real one may quote its input, so this one does too.
+    print("[ERROR] " + message + " " + piped, file=sys.stderr)
+    sys.exit(1)
+
+
+args = sys.argv[1:]
+flags = dict(a[2:].partition("=")[::2] for a in args if a.startswith("--"))
+words = [a for a in args if not a.startswith("--")]
+piped = sys.stdin.read() if words[2:] == ["-"] else ""
+with open(DB + ".calls", "a") as f:
+    f.write(json.dumps({"argv": args, "env": sorted(os.environ)}) + "\n")
+mode = load(DB + ".mode", {})
+if os.environ.get("OP_SERVICE_ACCOUNT_TOKEN") != TOKEN:
+    fail("authorization failed")
+if flags.get("vault") != "fixture-vault" or flags.get("format") != "json" or flags.get("cache") != "false":
+    fail("unexpected flags")
+if words[0] != "item" or words[1] in mode.get("fail", []):
+    fail("failed")
+items = load(DB, [])
+cmd, rest = words[1], words[2:]
+
+
+def save():
+    with open(DB, "w") as f:
+        json.dump(items, f)
+
+
+def summary(it):
+    return {k: v for k, v in it.items() if k != "fields"}
+
+
+def cancel():
+    hit = cmd in ([mode["cancel"]] if isinstance(mode.get("cancel"), str) else mode.get("cancel", []))
+    if hit:
+        os.kill(os.getppid(), getattr(signal, mode.get("signal", "SIGTERM")))
+    return hit
+
+
+if cmd == "list":
+    tag = flags["tags"]
+    out = [summary(i) for i in items if any(t == tag or t.startswith(tag + "/") for t in i.get("tags", []))]
+elif cmd == "create":
+    it = json.loads(piped)
+    now = time.strftime("%%Y-%%m-%%dT%%H:%%M:%%SZ", time.gmtime())
+    it.update(id="fakeid%%020d" %% (len(items) + int(time.time() * 1000)), version=1, created_at=now, updated_at=now)
+    it["fields"].append({"id": "notesPlain", "type": "STRING", "purpose": "NOTES", "label": "notesPlain"})
+    if mode.get("lie"):
+        it["fields"][0]["value"] = "something else"
+    items.append(it)
+    save()
+    with open(DB + ".made", "a") as f:
+        f.write(it["id"] + "\n")
+    if cancel():
+        time.sleep(20)
+    if mode.get("hang"):
+        time.sleep(90)
+    if mode.get("lost"):
+        fail("created, but the answer was lost")
+    out = it
+else:
+    found = [i for i in items if i["id"] == rest[0]]
+    if not found:
+        fail("not an item")
+    if cmd == "get":
+        out = found[0]
+    elif cmd == "delete":
+        if mode.get("queue"):
+            with open(DB + ".queue", "a") as f:
+                f.write(rest[0] + "\n")
+            cancel()
+            fail("timed out")
+        if len(items) <= mode.get("keep", 0):
+            fail("failed")
+        items.remove(found[0])
+        save()
+        cancel()
+        if mode.get("late"):
+            fail("deleted, but the answer was lost")
+        sys.exit(0)
+    else:
+        fail("unsupported")
+print(json.dumps(out))
+'''
+
+
+def fake_op(base):
+    """Writes a fake `op` under base and returns its path. Its items are in
+    fake-op.json, one line per call (argv and environment names) in
+    fake-op.json.calls, the ID of every item it ever created in
+    fake-op.json.made, and fake-op.json.mode makes it misbehave:
+
+    {"fail": ["create"]}  the command fails before doing anything
+    {"lie": true}         create saves a different value
+    {"lost": true}        create saves the item, then fails without its ID
+    {"hang": true}        create saves the item, then never answers
+    {"cancel": "create"}  create saves the item, signals its caller and never
+                          answers; "signal" names the signal (SIGTERM if absent)
+    {"cancel": "delete"}  delete works, signals its caller and answers; with
+                          "queue" it signals and fails. A list names several
+    {"keep": 1}           delete fails once only that many items are left
+    {"late": true}        delete works but reports failure
+    {"queue": true}       delete fails and lists go on showing the item; its ID
+                          goes in fake-op.json.queue (fake_op_land applies it)"""
+    path = os.path.join(base, "op")
+    with open(path, "w") as f:
+        # This interpreter, not `env python3`: under the few environment variables
+        # keydrop gives op, Apple's python3 launcher can stall for a minute.
+        f.write(FAKE_OP_SRC % (sys.executable, os.path.join(base, "fake-op.json")))
+    os.chmod(path, 0o700)
+    return path
+
+
+def fake_op_land(base):
+    """The deletes held back by {"queue": true} take effect. Returns their IDs."""
+    db = os.path.join(base, "fake-op.json")
+    with open(db + ".queue") as f:
+        ids = f.read().split()
+    with open(db) as f:
+        items = json.load(f)
+    with open(db, "w") as f:
+        json.dump([i for i in items if i["id"] not in ids], f)
+    os.unlink(db + ".queue")
+    return ids

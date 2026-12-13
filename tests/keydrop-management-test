@@ -103,7 +103,7 @@ class Management(unittest.TestCase):
 
     def test_request_read_failure_stops_before_launch(self):
         with patch.object(KD, "reap"), patch.object(KD, "tailnet_host") as transport, \
-                patch.object(KD.STORE, "list", side_effect=KD.KeydropError("fixture store unavailable")):
+                patch.object(KD.STORE.keychain, "list", side_effect=KD.KeydropError("fixture store unavailable")):
             with self.assertRaises(KD.KeydropError):
                 KD.request("request-unavailable", "", 60)
             transport.assert_not_called()
@@ -536,7 +536,7 @@ class Put(unittest.TestCase):
         cases = (("vault verify", "keychain_entries", entries_fail, lambda n, v, rev: self.page_store("replace", n, v, 500)),
                  ("vault meta", "write_item_meta", OSError, lambda n, v, rev: self.page_store("replace", n, v, 500)),
                  ("one-shot verify", "keychain_entries", entries_fail, lambda n, v, rev: self.assertEqual(self.oneshot_store(n, v, rev), "store-failed")),
-                 ("one-shot meta", "write_item_meta", OSError, lambda n, v, rev: self.assertEqual(self.oneshot_store(n, v, rev), "store-failed")))
+                 ("one-shot meta", "write_item_meta", OSError, lambda n, v, rev: self.assertEqual(self.oneshot_store(n, v, rev), "stored, but its records weren't")))
         for i, (label, target, effect, store) in enumerate(cases):
             with self.subTest(label):
                 name = f"put-half-{i}"
@@ -1013,7 +1013,7 @@ class DeleteConfirm(unittest.TestCase):
         before = KD.keychain_entries()["ux-del"]
         KD.keychain_store("ux-del", "DUMMY-KD16-rotated")
         after = KD.keychain_entries()["ux-del"]
-        with patch.object(KD.STORE, "list", return_value={"ux-del": dict(after, updated=before["updated"])}):
+        with patch.object(KD.STORE, "entry", return_value=dict(after, updated=before["updated"])):
             self.assertEqual(self.confirm("ux-del", offer), 409)
         self.assertIn("out of date", self.responses[-1][1])
         self.assertEqual(KD.keychain_get("ux-del"), "DUMMY-KD16-rotated")
