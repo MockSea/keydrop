@@ -745,8 +745,10 @@ How the states fit together:
   `<time id="ends" datetime="{UTC, ISO 8601}">`. On a page with the script (7.1),
   the script replaces it with the phone's own zone and time style, and says
   `tomorrow` or the date when that isn't today on the phone
-  (`Link ends tomorrow at 12:05 AM.`). A page without the script keeps the
-  host's time.
+  (`Link ends tomorrow at 12:05 AM.`), and names the zone when the phone's
+  clocks change between now and the end. A page without the script keeps the
+  host's time. The host's zone is the one it is set to; a requester's `TZ` MUST
+  NOT change it.
 - **Bad requests.** S-REFUSED (except a wrong Host, and a route that is no
   longer ours, which ends the page instead), S-BAD-LINK, S-BAD-FORM, S-TOO-BIG and a
   refused form token count toward I4's limit, under I10's rules on a

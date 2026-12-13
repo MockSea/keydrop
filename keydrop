@@ -2523,7 +2523,9 @@ def hidden(name, value):
 #   for autofill to fill, with a name or a code from any country. The picker
 #   shows while the country is the US and that text is blank or a US state.
 # - The end time is put in the phone's own zone and style, and looked at again
-#   while the page is open, since "tomorrow" becomes today at midnight.
+#   while the page is open, since "tomorrow" becomes today at midnight. Its
+#   zone is named only when the clocks change between now and then, when the
+#   same time can come twice.
 PAGE_SCRIPT = r"""
 (function () {
   'use strict';
@@ -2688,7 +2690,9 @@ PAGE_SCRIPT = r"""
     else if (end.toDateString() !== now.toDateString()) {
       day = end.toLocaleDateString([], {month: 'short', day: 'numeric'}) + ' ';
     }
-    var text = day + 'at ' + end.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+    var style = {hour: 'numeric', minute: '2-digit'};
+    if (end.getTimezoneOffset() !== now.getTimezoneOffset()) style.timeZoneName = 'short';
+    var text = day + 'at ' + end.toLocaleTimeString([], style);
     if (ends.textContent !== text) ends.textContent = text;
   }
 
@@ -2897,7 +2901,7 @@ def link_ends(expires):
     end = time.localtime(expires)
     day = "" if end[:3] == time.localtime()[:3] else time.strftime("%b %-d ", end)
     return (f'Link ends <time id="ends" datetime="{iso(expires)}">'
-            f'{day}at {time.strftime("%-I:%M %p %Z", end)}</time>.')
+            f'{day}at {html.escape(time.strftime("%-I:%M %p %Z", end))}</time>.')
 
 
 def render_form(name, note, action, error="", schema=None, expires=None, csrf="", problems=None):
@@ -4558,6 +4562,9 @@ def launch(srv, token, rec_fields, ttl, host, plain_http, expires=None):
         os.close(rfd)
         os.setsid()
         detach_stdio({srv.fileno(), wfd})
+        # The page gives times in this Mac's zone, never one the requester set.
+        os.environ.pop("TZ", None)
+        time.tzset()
         rec["pid"] = os.getpid()
         try:
             serve_child(srv, rec, wfd)

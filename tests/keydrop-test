@@ -891,6 +891,23 @@ def test_teardown_failure(before):
     check(serve_ports() == before, "serve config back to exactly what it was after teardown-failure tests")
 
 
+def test_requester_cannot_set_the_pages_zone():
+    """The end time is in this Mac's zone: a TZ the requester set would make a
+    15-minute link read as hours long."""
+    name = test_name("zone")
+    r = run("request", name, "--ttl", "5m", env=dict(os.environ, TZ="FAKE-9:17"))
+    check(r.returncode == 0, "request with a TZ of its own")
+    body = http("GET", loopback(r.stdout.strip()), headers=LOGIN)[1]
+    m = re.search(r'<time id="ends" datetime="([^"]+)">([^<]+)</time>', body)
+    real = dict(os.environ)
+    real.pop("TZ", None)
+    end = KD.calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%SZ"))
+    said = subprocess.run(["/bin/date", "-r", str(end), "+%-I:%M %p %Z"], env=real, capture_output=True, text=True)
+    check(m.group(2).endswith("at " + said.stdout.strip()), "the page gives the end in this Mac's zone, not the requester's")
+    run("cancel", name)
+    check(wait_gone(name), "the zone request cleans up after itself")
+
+
 def test_sweep_spares_other_state_dirs(before):
     """The regression that mattered: a keydrop running with a different state
     dir (a real install, while this test uses a temp dir) has no record here,
@@ -959,6 +976,7 @@ def test_serve_routes():
     check(port not in serve_ports() and log_outcomes(name)[-1] == "reaped", "status reaps the orphaned serve route")
 
     test_teardown_failure(before)
+    test_requester_cannot_set_the_pages_zone()
     test_sweep_spares_other_state_dirs(before)
     test_orphan_sweep(before)
 

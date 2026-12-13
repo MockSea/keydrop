@@ -752,6 +752,16 @@ class FormScript(KindTest):
         self.assertEqual(self.ends("login", "Europe/Berlin", at(2026, 12, 12, 20, 0), at(2026, 12, 12, 20, 41),
                                    lang="de_DE"), ["at 21:41"])
 
+    def test_the_end_time_names_its_zone_when_the_clocks_change(self):
+        at = lambda *t: KD.calendar.timegm((*t, 0))
+        # 1:40 AM comes twice that night. The page opens and the link ends in
+        # the first; the phone then reaches the second.
+        self.assertEqual(self.ends("card", "America/Los_Angeles", at(2026, 11, 1, 8, 25), at(2026, 11, 1, 8, 40),
+                                   ["clock", "ends", at(2026, 11, 1, 9, 20) * 1000]),
+                         ["at 1:40 AM", "at 1:40 AM PDT"])
+        self.assertEqual(self.ends("card", "America/Los_Angeles", at(2026, 11, 1, 8, 50), at(2026, 11, 1, 9, 5)),
+                         ["at 1:05 AM PST"])
+
     def test_tomorrow_becomes_today_at_midnight(self):
         at = lambda *t: KD.calendar.timegm((*t, 0))
         self.assertEqual(self.ends("card", "America/Los_Angeles", at(2026, 12, 13, 7, 50), at(2026, 12, 13, 8, 5),
