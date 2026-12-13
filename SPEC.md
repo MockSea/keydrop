@@ -666,15 +666,16 @@ button.del{background:#b00} button.quiet{background:#eee;color:#111;margin-top:2
 
 Only the autofill types' forms (5.7) have a script; no other page does. It adds
 the spaces, dashes and brackets as the owner types, shows the US state picker,
-shows or hides a login's password, stops a submit the server would refuse, and
-turns `Store` off once it's tapped. A refused form comes back empty, so a mistake
+shows or hides a login's password, stops a submit the server would refuse,
+turns `Store` off once it's tapped, and puts the link's end time in the phone's
+own time. A refused form comes back empty, so a mistake
 caught on the page saves the owner entering everything again. It is one static
 inline script:
 
 - Its bytes are the same for every request. Nothing from a request (name, note,
   label, error) is placed in it.
-- It reads and changes only the form's own controls, stores nothing, logs
-  nothing and makes no requests.
+- It reads and changes only the form's own controls and the end time, stores
+  nothing, logs nothing and makes no requests.
 - The page's policy allows it by its SHA-256 hash alone: no `'unsafe-inline'` for
   scripts, no nonce, no outside file and no `connect-src`.
 - Every form submits, and is checked in full, without it. A control that needs
@@ -738,8 +739,14 @@ How the states fit together:
   home), and only to the owner holding the right token. An implementation
   MUST NOT keep a listener up longer just to show them.
 - **The form tells the owner the deadline.** On a surface with a deadline,
-  S-FORM states when the link ends. A one-shot request includes the date
-  and time in UTC (`Link ends YYYY-MM-DD HH:MM UTC.`).
+  S-FORM states when the link ends, in the host's local time with its
+  zone (`Link ends at 10:41 PM PST.`), and with the date when that isn't today
+  (`Link ends Dec 13 at 12:05 AM PST.`). The time is in a
+  `<time id="ends" datetime="{UTC, ISO 8601}">`. On a page with the script (7.1),
+  the script replaces it with the phone's own zone and time style, and says
+  `tomorrow` or the date when that isn't today on the phone
+  (`Link ends tomorrow at 12:05 AM.`). A page without the script keeps the
+  host's time.
 - **Bad requests.** S-REFUSED (except a wrong Host, and a route that is no
   longer ours, which ends the page instead), S-BAD-LINK, S-BAD-FORM, S-TOO-BIG and a
   refused form token count toward I4's limit, under I10's rules on a
@@ -812,7 +819,7 @@ have no reliable type, and the server checks the bytes.
 ```html
 <h1>{name}</h1>
 <p>{note}</p>                                  <!-- only if a note was given -->
-<p class="meta">Link ends {YYYY-MM-DD HH:MM} UTC.</p>
+<p class="meta">Link ends <time id="ends" datetime="{UTC}">{end time}</time>.</p>
 <p class="err">{error}</p>                     <!-- only on S-EMPTY / S-INVALID -->
 <form method="post" action="{path}" enctype="multipart/form-data" autocomplete="off">
 <input type="hidden" name="csrf" value="{form token}">
@@ -827,7 +834,7 @@ have no reliable type, and the server checks the bytes.
 ```html
 <h1>{name}</h1>
 <p>{note}</p>
-<p class="meta">Link ends {YYYY-MM-DD HH:MM} UTC.</p>
+<p class="meta">Link ends <time id="ends" datetime="{UTC}">{end time}</time>.</p>
 <form method="post" action="{path}" enctype="multipart/form-data" autocomplete="off">
 <input type="hidden" name="csrf" value="{form token}">
 <label for="username">Username</label>
@@ -855,7 +862,7 @@ These are OPTIONAL. When present, they use this copy.
 |---|---|
 | title (vault) | `keydrop vault` |
 | title (home) | `keydrop` |
-| lifetime (vault) | `Link ends HH:MM. Values are write-only here.` |
+| lifetime (vault) | `Link ends {end time}. Values are write-only here.`, with the end time as in 7.2 |
 | lifetime (home) | `This page stays up until you stop it. Values are write-only here.` |
 | empty list | `Nothing stored yet.` |
 | item meta | `added {Mon D HH:MM} · updated {Mon D HH:MM}`, plus the type when it isn't `secret` |
@@ -1118,7 +1125,7 @@ the worked example for each check, listed in the last column.
 | C-37 | With a second vault set up, a create there that takes effect but times out, fails or is cancelled (a page, or `put` ended by SIGTERM, SIGHUP or SIGINT) leaves no second item, or the error says one may be there (for a cancelled page, the log does, in fixed words); a page cancelled once the value is saved, even by two different signals, still records it, its note and that it was stored; a page cancelled during a delete logs what became of the item; a save or delete that worked but whose records couldn't be written is reported and logged as that, not as a failure; clearing several items with one name never leaves only an older one; a replace never deletes a verified new item, whatever the old one's delete reports, and the item's recorded type is the new one's; an outage there neither hides nor blocks deleting the first vault's items | I6, 8.1 | `keydrop-autofill-test` |
 | C-38 | With a second vault named but its access token missing, a save that goes to the first vault instead says so, and the vault page says the second one's items are missing; a failed read in the first vault never returns the second one's value for that name; an item in the second vault with two filled-in fields of one name is an error, not a guess; no error quotes a field name from there that doesn't match the field id pattern | I6, 8.1 | `keydrop-autofill-test` |
 | C-39 | A card's `network` is right at both ends of every range in 5.7, is `Other` outside them without refusing the card, sets the length of `csc`, reads back from every vault, and is refused when a form sends it; the network and last four digits are in the reply to the submit that stored the card and in no header, title, log, state file, `list`, later page or vault page | I5, I8, 5.7 | `keydrop-autofill-test` |
-| C-40 | Each autofill form submits and stores without its script; every spelling in 5.7 is stored in its one form and other countries' values as typed; a refused submit has every error beside its field and no typed value. The script stops nothing the server would take. The script's bytes are the same for every request and match the policy's hash, every other page has no script and the plain policy, and typed, pasted, edited and autofilled input all end up formatted with the cursor in place | 5.7, 7.1, 7.3 | `keydrop-autofill-test` |
+| C-40 | Each autofill form submits and stores without its script; every spelling in 5.7 is stored in its one form and other countries' values as typed; a refused submit has every error beside its field and no typed value. The script stops nothing the server would take. The script's bytes are the same for every request and match the policy's hash, every other page has no script and the plain policy, and typed, pasted, edited and autofilled input all end up formatted with the cursor in place. The script gives the end time in the phone's own zone, also where the UTC date is already the next day; without it, every page gives the time with its zone | 5.7, 7.1, 7.3 | `keydrop-autofill-test` |
 
 ### 10.3 Manual round trip
 
@@ -1284,7 +1291,7 @@ The reference differs from the spec in the following ways.
   included, uses the reference's own shell, and bare responses are
   `text/plain`. The request form labels a plain secret `Secret value`, adds
   a `SECRET REQUEST` heading for a plain secret or `CREDENTIAL REQUEST`
-  for typed fields, and puts the UTC deadline after the form.
+  for typed fields, and puts the deadline after the form.
   Per-field size errors read `{Label} is too long.` or `Value is too long.`
   The vault and home pages are a key-management view (search, rotation
   dates, activity), and their copy doesn't match the 7.4 table: the

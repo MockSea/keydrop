@@ -1,5 +1,5 @@
 // A stand-in for an autofill form, for tests/keydrop-autofill-test. Reads
-// {script, controls, steps} as JSON on stdin, runs the page's script against
+// {script, controls, steps, now} as JSON on stdin, runs the page's script against
 // controls built from the real page, plays the steps, and prints what each
 // "see" step saw. The script gets `document` and `window` with only what is
 // below, so anything else it reached for would throw.
@@ -7,10 +7,18 @@
 // Steps: type (a key at a time), paste, fill (autofill: the whole value at
 // once, without focus), choose (a picker), caret, key (Backspace or Delete),
 // click, submit (which a browser stops if a control has a problem), back (the
-// page shown again from the browser's cache), see.
+// page shown again from the browser's cache), clock (move the time to this one
+// and run the page's timers), see. now is the time to start at, in
+// milliseconds; without it the clock is the real one.
 'use strict';
 const vm = require('node:vm');
-const { script, controls, steps } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const { script, controls, steps, now } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+
+let clock = now;
+const timers = [];
+class FakeDate extends Date {
+  constructor(...a) { super(...(a.length || clock === undefined ? a : [clock])); }
+}
 
 const listeners = {};
 const on = (who) => (type, fn) => { (listeners[who + type] ??= []).push(fn); };
@@ -27,6 +35,7 @@ class Control {
     this.tabIndex = 0;
     this.form = form;
     this.htmlFor = a.for;
+    this.dateTime = a.datetime;
     this.problem = '';
     this.textContent = a.text || '';
     this.disabled = false;
@@ -57,7 +66,10 @@ class Control {
 
 const page = Object.fromEntries(Object.entries(controls).map(([id, a]) => [id, new Control(id, a)]));
 doc.getElementById = (id) => page[id] || null;
-vm.runInNewContext(script, { document: doc, window: { addEventListener: on('window') } });
+vm.runInNewContext(script, {
+  document: doc, Date: FakeDate,
+  window: { addEventListener: on('window'), setInterval: (fn) => { timers.push(fn); } },
+});
 send('window', 'pageshow', {});   // a browser sends this after the first run too
 
 const seen = [];
@@ -83,6 +95,7 @@ const play = {
   submit() {
     if (!Object.values(page).some((el) => el.problem)) send('form', 'submit', { target: form });
   },
+  clock(_, to) { clock = to; timers.forEach((fn) => fn()); },
   back() { send('window', 'pageshow', {}); },
   see(el) {
     seen.push({ id: el.id, value: el.value, caret: el.selectionStart, hidden: el.hidden, type: el.type,

@@ -2509,9 +2509,10 @@ def hidden(name, value):
 # The only script on any page: it types the spaces, dashes and brackets in the
 # autofill kinds' forms. The same bytes on every page that has it, allowed by
 # their hash in that page's policy (SPEC 7.1), so nothing from a request may
-# ever be put in it. It works only on the form's own controls, keeps nothing
-# past the page and sends nothing. Every form works without it: the server
-# puts each value in form itself (kind_value) and is the only judge.
+# ever be put in it. It works only on the form's own controls and the link's
+# end time, keeps nothing past the page and sends nothing. Every form works
+# without it: the server puts each value in form itself (kind_value) and is
+# the only judge.
 #
 # - A mistake is reported before anything is sent, since a refused form comes
 #   back empty.
@@ -2521,6 +2522,8 @@ def hidden(name, value):
 # - The state picker lies over the state's text input, which stays in the page
 #   for autofill to fill, with a name or a code from any country. The picker
 #   shows while the country is the US and that text is blank or a US state.
+# - The end time is put in the phone's own zone and style, and looked at again
+#   while the page is open, since "tomorrow" becomes today at midnight.
 PAGE_SCRIPT = r"""
 (function () {
   'use strict';
@@ -2528,7 +2531,7 @@ PAGE_SCRIPT = r"""
   var number = at('f_number'), csc = at('f_csc'), country = at('f_country'), state = at('f_state'),
       states = at('pick_state'), zip = at('f_postal_code'), tel = at('f_tel'), password = at('f_password'),
       reveal = at('reveal_password'), month = at('f_exp_month'), year = at('f_exp_year'),
-      store = at('store'), saving = at('saving'), hint = saving && saving.textContent;
+      ends = at('ends'), store = at('store'), saving = at('saving'), hint = saving && saving.textContent;
   var ALSO = new Map([['washingtondc', 'DC'], ['virginislands', 'VI'], ['cnmi', 'MP']]);
   var AMEX = /^3[47]/;
   var THREE = /^(4|5[1-5]|222[1-9]|22[3-9]|2[3-6]|27[01]|2720|6011|64[4-9]|65|62|30[0-5]|3095|36|38|39|352[89]|35[3-8])/;
@@ -2677,6 +2680,18 @@ PAGE_SCRIPT = r"""
     check();
   }
 
+  function showEnd() {
+    if (!ends) return;
+    var end = new Date(ends.dateTime), now = new Date(), day = '';
+    var tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    if (end.toDateString() === tomorrow.toDateString()) day = 'tomorrow ';
+    else if (end.toDateString() !== now.toDateString()) {
+      day = end.toLocaleDateString([], {month: 'short', day: 'numeric'}) + ' ';
+    }
+    var text = day + 'at ' + end.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+    if (ends.textContent !== text) ends.textContent = text;
+  }
+
   // The page ends with the first submit, so a second tap would replace
   // "Stored" with a connection error.
   function busy(on) {
@@ -2694,6 +2709,7 @@ PAGE_SCRIPT = r"""
     }
     if (password) { reveal.hidden = false; mask(true); }
     check();
+    showEnd();
     busy(false);
   }
   var form = (number || country || password).form;
@@ -2707,6 +2723,7 @@ PAGE_SCRIPT = r"""
     busy(true);
   });
   window.addEventListener('pageshow', start);
+  window.setInterval(showEnd, 30000);
   start();
 })();
 """
@@ -2873,6 +2890,16 @@ def credential_inputs(schema, focus=False, carry_schema=True, problems=None):
 SAVING_HINT = "Saving can take a few seconds. Tap Store once."
 
 
+def link_ends(expires):
+    """When the link ends, in this Mac's time with its zone, and the date
+    unless that's today. On a page with the script, the script changes it to
+    the phone's own time."""
+    end = time.localtime(expires)
+    day = "" if end[:3] == time.localtime()[:3] else time.strftime("%b %-d ", end)
+    return (f'Link ends <time id="ends" datetime="{iso(expires)}">'
+            f'{day}at {time.strftime("%-I:%M %p %Z", end)}</time>.')
+
+
 def render_form(name, note, action, error="", schema=None, expires=None, csrf="", problems=None):
     """The request page: exactly the requester's fields. There is no field
     editor here: what the requester asked for is what gets stored."""
@@ -2891,8 +2918,7 @@ def render_form(name, note, action, error="", schema=None, expires=None, csrf=""
             + (f'<button type="submit" id="store">Store</button><p class="meta" id="saving" role="status">{SAVING_HINT}</p>'
                if kind else '<button type="submit">Store</button>') + '</form>')
     if expires:
-        end = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(expires))
-        body += f'<p class="meta">Link ends {end}.</p>'
+        body += f'<p class="meta">{link_ends(expires)}</p>'
     return PAGE.format(body=body + '</div>' + (SCRIPT_TAG if kind else ""))
 
 
@@ -3051,7 +3077,7 @@ def render_vault(action, csrf, entries, notes, expires, flash="", error="",
             + '<td><span class="badge' + (' overdue' if overdue(name) else '') + '">' + ('Overdue · ' if overdue(name) else 'Rotate by · ' if date else '') + html.escape(date or 'No schedule') + '</span></td>'
             + '<td><div class="row-actions">' + vault_form(action, csrf, "rotate-form", hidden("name", name), "Rotate", "quiet")
             + vault_form(action, csrf, "delete", hidden("name", name), "Delete…", "quiet") + '</div></td></tr>')
-    lifetime = f'Link ends {time.strftime("%H:%M", time.localtime(expires))}.' if expires else "This page stays up until you stop it."
+    lifetime = link_ends(expires) if expires else "This page stays up until you stop it."
     toolbar = '<label>Search names, notes or services<input name="query" value="' + html.escape(query) + '" placeholder="Search credentials"></label><label>Schedule<select name="status"><option value="all">All keys</option><option value="overdue"' + (' selected' if status == 'overdue' else '') + '>Overdue</option></select></label>'
     body = '<p class="meta">' + html.escape(title) + ' / VAULT</p><h1>Credentials</h1><p>Manage access. Keep secrets out of sight.</p>'
     body += '<div class="metrics"><span><strong>' + str(len(entries)) + '</strong>' + ('key' if len(entries) == 1 else 'keys') + '</span><span><strong>' + str(sum(overdue(n) for n in entries)) + '</strong>overdue</span></div>'
