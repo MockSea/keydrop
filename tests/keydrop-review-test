@@ -46,6 +46,38 @@ def route(port=PORT, local=None):
             "Web": {f"{HOST}:{port}": {"Handlers": {"/": {"Proxy": f"http://127.0.0.1:{local or port}"}}}}}
 
 
+class NoRoom(io.TextIOWrapper):
+    def write(self, text):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+
+@contextlib.contextmanager
+def full_disk(when, only=""):
+    """No file under the state directory can be written (or none whose path
+    starts with `only`). when="open": they can't be opened for writing.
+    when="write": they open, which empties one opened with O_TRUNC, and then
+    the write fails. Lock files are there already and take no bytes."""
+    real_open, real_fdopen, opened = KD.os.open, KD.os.fdopen, set()
+
+    def no_open(path, flags, *args, **kw):
+        ours = (str(path).startswith(only or KD.STATE_DIR) and not str(path).endswith(".lock")
+                and flags & os.O_WRONLY)
+        if ours and when == "open":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        fd = real_open(path, flags, *args, **kw)
+        if ours:
+            opened.add(fd)
+        return fd
+
+    def no_write(fd, *args, **kw):
+        if fd not in opened:
+            return real_fdopen(fd, *args, **kw)
+        opened.discard(fd)
+        return NoRoom(io.FileIO(fd, "w"))
+    with patch.object(KD.os, "open", no_open), patch.object(KD.os, "fdopen", no_write):
+        yield
+
+
 def unbound(self):
     self.server_address = ("127.0.0.1", PORT)
 
@@ -407,6 +439,216 @@ class TeardownOwnership(PageTest):
         os.close(r)
         self.assertFalse([c for c in calls if "off" in c], calls)
         self.assertNotIn("expiring", [x["name"] for x in KD.read_pending()])
+
+    def test_a_log_that_cannot_be_written_does_not_keep_the_route(self):
+        port = 47104
+        for off_works in (True, False):
+            for when in ("open", "write"):
+                for target in (KD.LOG_FILE, ""):
+                    with self.subTest(off_works=off_works, when=when, target=target or "every file"):
+                        state, calls = {"st": route(port)}, []
+
+                        def ts(*args, **kw):
+                            calls.append(args)
+                            if "off" in args and off_works:
+                                state["st"] = {}
+                            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                        full = full_disk(when, target)
+                        filled = []
+
+                        def done(srv, deadline):
+                            full.__enter__()   # the disk fills while the page is up
+                            filled.append(1)
+                            return "stored"
+                        srv = types.SimpleNamespace(refusal=lambda: None, listen=lambda: None, server_close=lambda: None,
+                                                    deadline=time.monotonic() + 60)
+                        rec = {"id": "cafef00e", "name": "no-room", "pid": os.getpid(), "tailnet_port": port,
+                               "local_port": port, "plain_http": False, "created": time.time(),
+                               "expires": time.time() + 60}
+                        r, w = os.pipe()
+                        KD.ledger_set(port, {"local": port, "plain_http": False, "created": time.time()})
+                        try:
+                            with patch.object(KD, "serve_on"), patch.object(KD, "run_until_done", done), \
+                                    patch.object(KD, "ts", side_effect=ts), patch.object(KD.signal, "signal"), \
+                                    patch.object(KD, "serve_status", side_effect=lambda: state["st"]):
+                                self.assertEqual(KD.serve_child(srv, rec, w), "stored")
+                        finally:
+                            if filled:
+                                full.__exit__(None, None, None)
+                            os.close(r)
+                        self.assertTrue([c for c in calls if "off" in c], "the route is taken down")
+                        names = [x["name"] for x in KD.read_pending()]
+                        if off_works:
+                            self.assertNotIn("no-room", names)
+                        else:
+                            self.assertIn("no-room", names, "a record that can't be rewritten keeps its old contents")
+                            self.assertIn(str(port), KD.read_ledger(), "a later command still knows to try again")
+                        KD.drop_pending(rec)
+                        KD.ledger_drop(port)
+
+    def test_a_record_that_cannot_be_rewritten_keeps_its_contents(self):
+        rec = self.record(47105)
+        for when in ("open", "write"):
+            with self.subTest(when):
+                with full_disk(when), self.assertRaises(OSError):
+                    KD.write_pending(dict(rec, teardown_failed=True))
+                self.assertEqual([r for r in KD.read_pending() if r["id"] == rec["id"]], [rec])
+                self.assertEqual([f for f in os.listdir(KD.PENDING_DIR) if f.endswith(".tmp")], [])
+        KD.write_pending(dict(rec, teardown_failed=True))
+        self.assertTrue([r for r in KD.read_pending() if r["id"] == rec["id"]][0]["teardown_failed"])
+
+    def test_one_failed_write_does_not_stop_the_cleanup_of_other_pages(self):
+        """Three dead pages and a route with no record, on a full disk. The
+        first page's route won't come off; the rest still go in one reap."""
+        stuck, dead, orphan = 47110, (47111, 47112), 47113
+        for when in ("open", "write"):
+            with self.subTest(when):
+                state = {"TCP": {}, "Web": {}}
+                recs = []
+                for n, port in enumerate((stuck, *dead)):
+                    recs.append({"id": f"0000000{n}", "name": f"dead-{port}", "pid": self.dead_pid(),
+                                 "tailnet_port": port, "local_port": port, "plain_http": False,
+                                 "created": time.time(), "expires": time.time() + 60})
+                    KD.write_pending(recs[-1])
+                for port in (stuck, *dead, orphan):
+                    state["TCP"].update(route(port)["TCP"])
+                    state["Web"].update(route(port)["Web"])
+                    KD.ledger_set(port, {"local": port, "plain_http": False, "created": time.time()})
+
+                def ts(*args, **kw):
+                    port = args[1].split("=")[1]
+                    if port != str(stuck):
+                        state["TCP"].pop(port)
+                        state["Web"].pop(f"{HOST}:{port}")
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                with full_disk(when), patch.object(KD, "ts", side_effect=ts), \
+                        patch.object(KD, "keydrop_listening", return_value=False), \
+                        patch.object(KD, "serve_status", side_effect=lambda: json.loads(json.dumps(state))):
+                    KD.reap()
+                self.assertEqual(list(state["TCP"]), [str(stuck)])
+                self.assertEqual([r["name"] for r in KD.read_pending()], [f"dead-{stuck}"])
+                KD.drop_pending(recs[0])
+                for port in list(KD.read_ledger()):
+                    KD.ledger_drop(port)
+
+
+class StopOnAFullDisk(PageTest):
+    """The kill switch, when the flag that keeps the page down can't be written."""
+    CASES = [(when, only) for when in ("open", "write") for only in ("", KD.HOME_FILE, KD.LOG_FILE)]
+
+    def setUp(self):
+        super().setUp()
+        self.state = {}
+
+        def ts(*args, **kw):
+            if "off" in args:
+                self.state.clear()
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        for p in (patch.object(KD, "ts", side_effect=ts),
+                  patch.object(KD, "serve_status", side_effect=lambda: json.loads(json.dumps(self.state)))):
+            p.start()
+            self.addCleanup(p.stop)
+        self.reset()
+        self.addCleanup(self.reset)
+
+    def reset(self):
+        for rec in KD.read_pending():
+            KD.drop_pending(rec)
+        KD.ledger_drop(KD.HOME_PORT)
+        KD.update_home(lambda st: {"token_sha256": KD.hashlib.sha256(TOKEN.encode()).hexdigest()})
+
+    def test_stop_still_stops_the_process_and_the_route(self):
+        pid = 999999
+        for when, only in self.CASES:
+            with self.subTest(when=when, only=only or "every file"):
+                self.reset()
+                self.state.update(route(KD.HOME_PORT))
+                KD.ledger_set(KD.HOME_PORT, {"local": KD.HOME_PORT, "plain_http": False, "created": time.time()})
+                KD.write_pending({"id": "0000000a", "name": KD.HOME, "kind": "home", "pid": pid,
+                                  "tailnet_port": KD.HOME_PORT, "local_port": KD.HOME_PORT, "plain_http": False,
+                                  "created": time.time(), "expires": None})
+                killed, out, err = [], io.StringIO(), io.StringIO()
+                with full_disk(when, only), patch.object(KD, "alive", lambda p: p == pid and not killed), \
+                        patch.object(KD.os, "kill", lambda p, s: killed.append((p, s))), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = KD.main(["home", "--stop", "--force"])
+                self.assertEqual(killed, [(pid, KD.signal.SIGTERM)])
+                self.assertEqual(self.state, {}, "the route is taken down")
+                saved = only == KD.LOG_FILE   # only the log line is lost then, not the flag
+                self.assertEqual(bool(KD.read_home().get("stopped")), saved)
+                self.assertTrue(KD.read_home().get("token_sha256"), "home.json keeps what it had")
+                if saved:
+                    self.assertEqual((code, err.getvalue()), (0, ""))
+                else:
+                    self.assertEqual((code, out.getvalue()), (1, ""))
+                    self.assertIn("the home page is stopped, but the stop wasn't saved", err.getvalue())
+                    self.assertNotIn("flag set", err.getvalue())
+
+    def test_stop_with_neither_the_flag_nor_the_route_confirmed(self):
+        err = io.StringIO()
+        with full_disk("write"), patch.object(KD, "serve_status", return_value=None), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(KD.main(["home", "--stop", "--force"]), 1)
+        self.assertIn("couldn't confirm the serve route is gone", err.getvalue())
+        self.assertIn("the stop wasn't saved", err.getvalue())
+        self.assertNotIn("flag set", err.getvalue())
+        self.assertNotIn("is stopped", err.getvalue())
+
+    def stop_button(self, when=None, only=""):
+        """keydrop home from start to exit, with the owner pressing Stop, on a
+        disk that filled up while the page was up. Returns (reply, whether the
+        flag was set when the reply went out, home()'s exit code, stderr)."""
+        got, flag, err = [], [], io.StringIO()
+        srv = make_page("home")
+        send = KD.HomeHandler._send
+
+        def press(srv, deadline):
+            self.state.update(route(KD.HOME_PORT))
+            same, host = ("Sec-Fetch-Site", "same-origin"), f"{HOST}:{KD.HOME_PORT}"
+            with patch.object(srv, "route_intact", return_value=True):
+                page = exchange(srv, build("GET", headers=[same], length=False, host=host)).text
+                body = form_body({"action": "done", "csrf": csrf_of(page)})
+
+                def sent(*args, **kw):
+                    flag.append(bool(KD.read_home().get("stopped")))
+                    return send(*args, **kw)
+                with patch.object(KD.HomeHandler, "_send", sent):
+                    if when:
+                        full = full_disk(when, only)
+                        full.__enter__()
+                        filled.append(full)
+                    got.append(exchange(srv, build("POST", body=body, headers=[FORM, same], host=host)))
+            return srv.outcome
+        filled = []
+        try:
+            with patch.object(KD, "Home", lambda pin: srv), \
+                    patch.object(KD, "tailnet_host", lambda **kw: HOST), patch.object(KD, "serve_on"), \
+                    patch.object(srv, "listen"), patch.object(KD, "run_until_done", press), \
+                    patch.object(KD.signal, "signal"), contextlib.redirect_stderr(err):
+                code = KD.home()
+        finally:
+            if filled:
+                filled[0].__exit__(None, None, None)
+        return got[0], flag[0], code, err.getvalue()
+
+    def test_the_button_saves_the_stop_before_it_says_stopped(self):
+        reply, flagged, code, err = self.stop_button()
+        self.assertEqual((reply.status, flagged, code), (200, True, 0))
+        self.assertIn("Stopped. To bring it back", reply.text)
+        self.assertIn("stopped (the page's Stop button)", err)
+        self.assertEqual(self.state, {})
+
+    def test_the_button_says_when_the_stop_was_not_saved(self):
+        for when, only in self.CASES:
+            with self.subTest(when=when, only=only or "every file"):
+                self.reset()
+                reply, flagged, code, err = self.stop_button(when, only)
+                saved = only == KD.LOG_FILE
+                self.assertEqual((reply.status, flagged, code), (200 if saved else 500, saved, 0))
+                said = KD.html.unescape(reply.text)
+                self.assertEqual("the stop couldn't be saved" in said, not saved)
+                self.assertEqual("the stop couldn't be saved" in err, not saved)
+                self.assertEqual(self.state, {}, "the route is taken down")
 
 
 # ---------- 4. High: operations not pinned to the login keychain ----------

@@ -592,6 +592,7 @@ CARD_NETWORKS = (
     ("UnionPay", (("62", "62"),)),
 )
 OTHER_NETWORK = "Other"
+NETWORK_NAMES = frozenset([network for network, _ in CARD_NETWORKS] + [OTHER_NETWORK])
 
 
 def card_network(digits):
@@ -1286,6 +1287,16 @@ def envelope_field(raw, selected, name):
         value = fields[selected]
         if not isinstance(value, str):
             raise ValueError()
+        if selected == "network" and value not in NETWORK_NAMES:
+            # keydrop only writes names from the table. With no recorded type
+            # any item may be a card, and its other fields prove nothing: they
+            # can be changed there too. What it says isn't quoted.
+            schema = read_items().get(name, {}).get("schema")
+            if not schema or schema_kind(schema) == "card":
+                raise KeydropError(f"The network stored for {name} isn't one keydrop uses. " + (
+                    "Rotate the card on the vault page to set it again." if schema else
+                    "keydrop has no record of its type here. If it's a card, save it again: "
+                    f"keydrop request {name} --type card"))
         return value
     except (ValueError, KeyError, TypeError, AttributeError):
         raise KeydropError("Field is absent or the item is invalid.")
@@ -1493,7 +1504,7 @@ def keychain_delete(name):
         raise KeydropError("bad name")
     subprocess.run([SECURITY, "delete-generic-password", "-a", ACCOUNT, "-s", service(name),
                     vault_keychain()], capture_output=True, text=True, timeout=30)
-    if keychain_exists(name):
+    if keychain_has(name):   # not keychain_exists: a lookup that failed isn't proof it's gone
         raise KeydropError("security didn't delete it")
 
 
@@ -1525,15 +1536,26 @@ class KeychainVault:
     def delete(self, name):
         keychain_delete(name)
 
+    def gone(self, name):
+        """After a delete that failed: whether name is gone. Raises if that can't be told."""
+        return not keychain_has(name)
+
 
 class OpNotRun(KeydropError):
     """op never started, so it did nothing. After any other failure, what it
     did isn't known: op's exit status can't tell a refusal from a lost answer."""
 
 
-class OldCopyLeft(VaultTrouble):
+class StoredBut(VaultTrouble):
+    """The value is saved, and something after that went wrong. event is the
+    fixed words the logs say for it, and heading is the request page's title."""
+
+
+class OldCopyLeft(StoredBut):
     """A replace whose new item is saved and verified (revision is its), but
     whose old item may still be there."""
+    event = "stored, but the old copy may remain"
+    heading = "Stored, but the old copy may still be there."
 
     def __init__(self, message, revision):
         super().__init__(message)
@@ -1559,15 +1581,21 @@ CANCELLED_COPY = "cancelled, a copy may remain"
 CANCELLED_FAILED = "cancelled, the save failed or couldn't be checked"
 NOT_RECORDED = "stored, but its records weren't"
 DELETE_NOT_RECORDED = "deleted, but its records weren't"
+DELETE_UNCONFIRMED = "delete not confirmed"
 
 
-class NotRecorded(VaultTrouble):
+class DeleteUnconfirmed(VaultTrouble):
+    """A delete that failed, where the vault then couldn't say whether the
+    item is still there."""
+
+
+class NotRecorded(StoredBut):
     """The value is saved, but its type, dates, note or log line isn't. copy:
     an old copy may be there too."""
+    heading = "Stored, but its records weren't."
 
     def __init__(self, message, copy):
         super().__init__(message)
-        self.copy = copy
         self.event = NOT_RECORDED + (", and a copy may remain" if copy else "")
 
 
@@ -1607,16 +1635,16 @@ def signals_let_in():
 
 @contextlib.contextmanager
 def page_save():
-    """A page's save and the records of it. A cancel that comes once the save
-    is past stopping waits for the block to end, and then carries what the
-    save left behind (event), since the page can't show it any more."""
+    """Hold a cancel until a page's save and its records are finished. If the
+    save failed, the cancel then carries the words for the log (event), as the
+    page can't show them any more. A save that worked, StoredBut included, logs
+    its own."""
     event = None
     try:
         with signals_held():
             try:
                 yield
-            except NotRecorded as e:
-                event = CANCELLED_COPY if e.copy else None
+            except StoredBut:
                 raise
             except VaultTrouble:
                 event = CANCELLED_COPY
@@ -1728,11 +1756,16 @@ class OpVault:
             raise KeydropError("couldn't read op's answer")
         return data
 
-    def _items(self):
-        """{name: [op's item summaries]} for this vault's keydrop items."""
+    def _items(self, proof=False):
+        """{name: [op's item summaries]} for this vault's keydrop items. With
+        proof, for a caller about to take a missing item as gone, an empty
+        answer or an entry without an ID, title and tags raises: only a list
+        that can be read in full shows that something isn't in it."""
         out = {}
-        for item in self._parse(self._op("list", f"--tags={self.OP_TAG}").strip() or "[]", list):
-            if not isinstance(item, dict):
+        for item in self._parse(self._op("list", f"--tags={self.OP_TAG}").strip() or ("" if proof else "[]"), list):
+            if not isinstance(item, dict) or proof and not (
+                    isinstance(item.get("id"), str) and re.fullmatch(r"[a-z0-9]{10,64}", item["id"])
+                    and isinstance(item.get("title"), str) and isinstance(item.get("tags"), list)):
                 raise KeydropError("couldn't read op's answer")
             # --tags also matches nested tags (keydrop/x), which aren't ours.
             if (self.OP_TAG in (item.get("tags") or []) and valid_name(item.get("title"))
@@ -1879,7 +1912,8 @@ class OpVault:
         for wait in self.SETTLE:
             time.sleep(wait)
             try:
-                found = {i["id"] for items in self._items().values() for i in items if mark in i["tags"]}
+                found = {i["id"] for items in self._items(proof=True).values()
+                         for i in items if mark in i["tags"]}
             except (KeydropError, OSError, subprocess.TimeoutExpired):
                 found = None
             if found == set() and seen:
@@ -1905,10 +1939,11 @@ class OpVault:
                 self._op("delete", old)
                 return None
             with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
-                if old not in [i["id"] for i in self._items().get(name, [])]:
+                if old not in [i["id"] for i in self._items(proof=True).get(name, [])]:
                     return None
-        return (f"1Password saved the new {name} but didn't confirm deleting the old one, so both may be "
-                f"there. If {name} can't be read, delete the older one in 1Password.")
+        return (f"{name} was stored, but 1Password didn't confirm deleting the old one, so both may be "
+                f"there. Delete the older one in 1Password only if reading {name} says 1Password has more than one "
+                "item with that name.")
 
     def get(self, name):
         item = self._one(name) if valid_name(name) else None
@@ -1924,7 +1959,7 @@ class OpVault:
             raise KeydropError("bad name")
         # Oldest first, stopping at a failure: if one copy is left, get returns
         # it, so it has to be the newest. An undated one counts as oldest.
-        items = sorted(self._items().get(name, []), key=lambda i: self._epoch(i.get("created_at")) or 0)
+        items = sorted(self._items(proof=True).get(name, []), key=lambda i: self._epoch(i.get("created_at")) or 0)
         try:
             for item in items:
                 self._op("delete", item["id"])
@@ -1935,6 +1970,16 @@ class OpVault:
                 raise
             raise VaultTrouble(f"Some copies of {name} may be gone and others left. The newest is deleted last. "
                                "Check the list, then choose Delete again.") from None
+
+    def gone(self, name):
+        """After a delete that failed: whether every copy of name is gone.
+        Looks more than once, because a delete op gave up on can land late.
+        Raises if that can't be told."""
+        for wait in self.SETTLE:
+            time.sleep(wait)
+            if name not in self._items(proof=True):
+                return True
+        return False
 
 
 class Vaults:
@@ -2024,8 +2069,24 @@ class Vaults:
 
     def delete(self, name):
         """From the one vault that name is read from. 1Password may hold the
-        same name behind a keychain item, so callers check exists() after."""
-        self._home(name).delete(name)
+        same name behind a keychain item, so callers check exists() after.
+        A delete that reports failure may have worked, so that vault is asked:
+        this returns if the item is gone, raises DeleteUnconfirmed if the vault
+        can't say, and raises the failure itself if the item is still there."""
+        vault = self._home(name)
+        try:
+            vault.delete(name)
+        except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
+            try:
+                gone = vault.gone(name)
+            except (KeydropError, OSError, subprocess.TimeoutExpired):
+                where = "1Password" if vault is self.op else "The keychain"
+                raise DeleteUnconfirmed(
+                    f"{where} didn't confirm deleting {name}, so it may or may not be there. "
+                    + (str(e) if isinstance(e, VaultTrouble) else "Check the list before choosing Delete again.")
+                    + f" If it's gone, a new {name} may start with the old note or rotate-by date.") from None
+            if not gone:
+                raise
 
 
 STORE = Vaults(KeychainVault())
@@ -2225,7 +2286,8 @@ def serve_off(port, plain_http, local):
         st = serve_status()
         if st is None or ledger_route(st, port, mine):
             return False
-    ledger_drop(port)
+    with contextlib.suppress(OSError):   # a full disk: a later reap tries again
+        ledger_drop(port)
     return True
 
 
@@ -2356,10 +2418,19 @@ def drop_pending(rec):
 
 
 def write_pending(rec):
+    """Replaces the file whole: if it can't be written, the old record still
+    says which route to take down."""
     path = os.path.join(PENDING_DIR, rec["id"] + ".json")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(rec, f)
+    tmp = path + ".tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(rec, f)
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     return path
 
 
@@ -2406,7 +2477,11 @@ def keydrop_listening(local_port):
 def reap():
     """Clean up after a server that died without running its own teardown,
     retry teardowns that failed, and sweep routes the ledger says keydrop made
-    that no record owns."""
+    that no record owns. A log line or record that can't be written (a full
+    disk) doesn't stop the rest: each is tried on its own."""
+    def attempt(step, *args):
+        with contextlib.suppress(OSError):
+            step(*args)
     with serve_lock():
         for rec in read_pending():
             if not rec.get("teardown_failed") and alive(rec["pid"]):
@@ -2414,11 +2489,11 @@ def reap():
             if rec.get("tailnet_port") and not serve_off(rec["tailnet_port"], rec.get("plain_http", False),
                                                          rec.get("local_port", rec["tailnet_port"])):
                 if not rec.get("teardown_failed"):
-                    write_pending(dict(rec, teardown_failed=True))
-                    log(rec["name"], "teardown-failed")
+                    attempt(write_pending, dict(rec, teardown_failed=True))
+                    attempt(log, rec["name"], "teardown-failed")
                 continue
-            log(rec["name"], "reaped")
-            drop_pending(rec)
+            attempt(log, rec["name"], "reaped")
+            attempt(drop_pending, rec)
         # Status before records: a route is only ever created after its record
         # is written, so any route in this snapshot has a record by now.
         st = serve_status()
@@ -2427,11 +2502,12 @@ def reap():
         owned = {str(r["tailnet_port"]) for r in read_pending() if r.get("tailnet_port")}
         sweep, stale = orphan_routes(st, owned, read_ledger())
         for port in stale:
-            ledger_drop(port)   # gone, or someone else's now: never ours to remove
+            attempt(ledger_drop, port)   # gone, or someone else's now: never ours to remove
         for port, plain_http, local in sweep:
             if keydrop_listening(local):
                 continue
-            log("-", f"swept orphan :{port} " + ("ok" if serve_off(port, plain_http, local) else "failed"))
+            done = serve_off(port, plain_http, local)
+            attempt(log, "-", f"swept orphan :{port} " + ("ok" if done else "failed"))
 
 
 # ---------- pages ----------
@@ -3439,18 +3515,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         with records_of(self.server.name, trouble, notice):
                             if self.server.note:
                                 write_note(self.server.name, self.server.note)
-                    except NotRecorded as e:
+                        if trouble:
+                            raise trouble
+                    except StoredBut as e:
                         self.server.outcome = e.event
                         raise
-                    if trouble:
-                        raise trouble
                     self.server.outcome = "stored"
         except Expired:
             self._expired()
             return
         except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
-            said = "Stored, but its records weren't."
-            if not isinstance(e, NotRecorded):
+            if isinstance(e, StoredBut):
+                said = e.heading
+            else:
                 self.server.outcome, said = "store-failed", "Couldn't store it."
             self._send(500, render_message(f"{said} Tell whoever sent you the link.",
                                            str(e) if isinstance(e, VaultTrouble) else "").encode())
@@ -3548,7 +3625,8 @@ class VaultHandler(Handler):
         name = field(fields, "name").strip()
         if act == "done":
             self.server.outcome = self.server.done_outcome
-            self._send(200, render_message(self.server.done_message).encode())
+            code, said = self.server.finish()
+            self._send(code, render_message(said).encode())
             return
         if act == "back":
             self._done(path, "")
@@ -3673,6 +3751,9 @@ class VaultHandler(Handler):
         (code, message) to show."""
         try:
             STORE.delete(name)
+        except DeleteUnconfirmed as e:
+            self._audit_anyway(name, DELETE_UNCONFIRMED)
+            return 500, str(e)
         except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
             self._audit_anyway(name, "delete failed")
             return 500, f"Couldn't delete {name}." + (f" {e}" if isinstance(e, VaultTrouble) else "")
@@ -3740,14 +3821,13 @@ class VaultHandler(Handler):
             with records_of(name, trouble, notice):
                 if note or act == "add":
                     write_note(name, note or None)
-                if not trouble:
-                    self.server.audit(name, f"{act} stored")
-            if trouble:
-                raise trouble
-            return notice
+                self.server.audit(name, f"{act} {trouble.event if trouble else 'stored'}")
         except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
-            self._audit_anyway(name, f"{act} {e.event if isinstance(e, NotRecorded) else 'failed'}")
+            self._audit_anyway(name, f"{act} {e.event if isinstance(e, StoredBut) else 'failed'}")
             raise
+        if trouble:
+            raise trouble
+        return notice
 
     def _store(self, path, act, name, fields):
         try:
@@ -3789,7 +3869,7 @@ class VaultHandler(Handler):
                             try:
                                 with page_save():
                                     notice = self._save_recorded(act, name, value, schema, rotate_by, note)
-                            except NotRecorded as e:
+                            except StoredBut as e:
                                 refusal = 500, str(e)
                             except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
                                 refusal = 500, (f"Couldn't store {name}."
@@ -3926,6 +4006,10 @@ class Vault(Server):
         self.flash = ""
         self.delete_offers = {}   # VaultHandler._offer_delete
 
+    def finish(self):
+        """The end button: (status, what the page says)."""
+        return 200, self.done_message
+
     def write_allowed(self):
         return True
 
@@ -4005,17 +4089,21 @@ def serve_child(srv, rec, report_fd):
         for s in CANCELS:
             signal.signal(s, signal.SIG_IGN)
         srv.server_close()
-        log(rec["name"], outcome)
+        with contextlib.suppress(OSError):   # a log that can't be written mustn't leave the route up
+            log(rec["name"], outcome)
         with serve_lock():
             # serve_off leaves a route that is gone or someone else's now
             # (route-gone, say) alone, and counts that as done.
             if serving and not serve_off(rec["tailnet_port"], rec["plain_http"], rec["local_port"]):
                 # Keep the record so reap retries; the route may still be live
                 # or come back from tailscaled's persisted config.
-                write_pending(dict(rec, teardown_failed=True))
-                log(rec["name"], "teardown-failed")
+                with contextlib.suppress(OSError):   # the old record stays, and the ledger has the route
+                    write_pending(dict(rec, teardown_failed=True))
+                with contextlib.suppress(OSError):
+                    log(rec["name"], "teardown-failed")
             else:
-                drop_pending(rec)
+                with contextlib.suppress(OSError):   # reap drops it once this process is gone
+                    drop_pending(rec)
         if report_fd is not None:
             try:
                 os.close(report_fd)
@@ -4266,11 +4354,11 @@ def put(name, value, username=None, note="", replace=False, url=None):
                     with records_of(name, trouble, outcome["notice"]):
                         if note or not exists:
                             write_note(name, note or None)
-                        put_audit(name, "put failed" if trouble else "put " + ("replaced" if exists else "stored"))
+                        put_audit(name, "put " + (trouble.event if trouble else "replaced" if exists else "stored"))
                 except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
                     left = str(e) if isinstance(e, KeydropError) else f"{name} may not have been saved."
                     with contextlib.suppress(OSError):
-                        put_audit(name, f"put {e.event}" if isinstance(e, NotRecorded) else "put failed")
+                        put_audit(name, f"put {e.event}" if isinstance(e, StoredBut) else "put failed")
                     raise
                 left = str(trouble) if trouble else f"{name} was already saved. {outcome['notice']}".strip()
                 if trouble:
@@ -4734,6 +4822,8 @@ class Home(Vault):
     title, done_label = "keydrop", "Stop this page"
     done_outcome = "stopped"
     done_message = f"Stopped. To bring it back, run {HOME_BACK}."
+    unsaved_message = ("Stopped, but the stop couldn't be saved, so the page may start again by itself. Free up disk "
+                       "space on the Mac, then run keydrop home --stop there.")
     label = "home"
 
     def __init__(self, pin=True, port=None):
@@ -4743,6 +4833,13 @@ class Home(Vault):
         self._minute, self._refusals = [], []
         self._next_watch = 0.0
         super().__init__(None, None, pin, HOME, HOME_PORT if port is None else port)
+
+    def finish(self):
+        """The stop flag is written before the page says anything. If it can't
+        be, the page still ends."""
+        if mark_stopped("the page's Stop button"):
+            return 200, self.done_message
+        return 500, self.unsaved_message
 
     def watch(self, now=None, status=None):
         """Every watch_interval() seconds, read `serve status`; if the route
@@ -4956,11 +5053,11 @@ def home():
     except BlockingIOError:
         report = ""
     os.close(rfd)
-    if outcome == "stopped":
-        mark_stopped("the page's Stop button")
     if outcome in ("stopped", "locked-out") or outcome.startswith(("cancelled", "refused")):
         # Exit 0 leaves launchd's job down; say why in its log.
         down = home_down_line(read_home())
+        if not down and outcome == "stopped":
+            down = "keydrop home: " + srv.unsaved_message
         if down:
             print(down, file=sys.stderr)
         return 0
@@ -4977,15 +5074,23 @@ def home():
 
 
 def mark_stopped(why):
-    update_home(lambda st: dict(st, stopped={"at": time.time(), "why": why}))
-    log(HOME, f"stopped ({why})")
+    """Sets the stop flag. False if it couldn't be written, which callers must
+    say: the page then ends now, but nothing keeps it down."""
+    saved = False
+    with contextlib.suppress(OSError):
+        update_home(lambda st: dict(st, stopped={"at": time.time(), "why": why}))
+        saved = True
+    with contextlib.suppress(OSError):
+        log(HOME, f"stopped ({why})" + ("" if saved else ", but the stop wasn't saved"))
+    return saved
 
 
 def home_stop():
     """The kill switch. Flag first, so a launchd respawn stays down; then end
     the process (its own teardown removes the route) and remove the route
-    directly in case the process was already dead. True only once serve
-    status confirms no route on the port still proxies to home's backend.
+    directly in case the process was already dead. Returns (saved, gone):
+    whether the flag was written (the rest happens either way), and whether
+    serve status confirms the home port has no route at all.
     The flag and the process lookup both live in this config's state dir: a
     page started with another one is only reached through its route."""
     ensure_state()
@@ -4994,7 +5099,7 @@ def home_stop():
         # the flag, then read records. Either it sees the flag and refuses,
         # or we see its record and SIGTERM it. That ordering is what makes a
         # stop during start-up safe; the lock only narrows the window further.
-        mark_stopped("home --stop")
+        saved = mark_stopped("home --stop")
     pids = [r["pid"] for r in read_pending()
             if r.get("kind") == "home" and not r.get("teardown_failed") and alive(r["pid"])]
     for pid in pids:
@@ -5011,17 +5116,17 @@ def home_stop():
     with serve_lock():
         status = serve_status()
         if status is None:
-            return False
+            return saved, False
         backend = home_route(status, port) if str(port) in (status.get("TCP") or {}) else None
         if str(port) in (status.get("TCP") or {}) and not home_backend(backend, port):
             # someone else's route on our port: say what's there, leave it
             print(f"keydrop: :{port} is routed to {backend or 'something else'}, not "
                   f"keydrop home; leaving it", file=sys.stderr)
-            return False
+            return saved, False
         if backend is not None:
             serve_off(port, st.get("plain_http", False), port)
             status = serve_status()
-    return status is not None and str(port) not in (status.get("TCP") or {})
+    return saved, status is not None and str(port) not in (status.get("TCP") or {})
 
 
 def home_unlock():
@@ -5117,9 +5222,15 @@ def home_cli(rest):
                   f"launchctl kickstart gui/$(id -u)/{LAUNCHD_LABEL}", file=sys.stderr)
         return 0
     if "--stop" in flags:
-        if not home_stop():
-            print("keydrop: stop flag set, but couldn't confirm the serve route is gone "
-                  "(is tailscaled up?); run --stop again", file=sys.stderr)
+        saved, gone = home_stop()
+        if not gone:
+            print(("keydrop: stop flag set, but couldn't" if saved else "keydrop: couldn't")
+                  + " confirm the serve route is gone (is tailscaled up?); run --stop again", file=sys.stderr)
+        if not saved:
+            print(("keydrop: the home page is stopped, but the" if gone else "keydrop: the")
+                  + f" stop wasn't saved in {STATE_DIR} (is the disk full?), so the page may start again by "
+                  "itself. Free up space, then run --stop again", file=sys.stderr)
+        if not (saved and gone):
             return 1
         print(f"home page stopped; bring it back with {HOME_BACK}")
         return 0

@@ -286,7 +286,12 @@ When a task needs a secret you don't have:
    also ends on expiry, cancel or bad requests. A name shown as `teardown
    failed` has also ended; stop polling and treat it the same way. Before using a value just
    submitted, ask the user whether the page said "Stored", and carry on only
-   when they say yes. `keydrop list` can't confirm it: an entry stored
+   when they say yes. "Stored, but the old copy may still be there" counts: the
+   new value is saved. Ask them to delete the older copy in 1Password only if
+   step 5 fails with `1Password has more than one item named`. Don't run `get`
+   just to check: it prints the value. Tell them that if 1Password
+   shows only one item with that name, they should delete nothing: it's the new
+   value. `keydrop list` can't confirm it: an entry stored
    earlier under the same name still shows there, and nothing says which
    submission it holds. If they didn't see "Stored", send a new request.
 5. Consume the value without printing it. If the implementation has `run`

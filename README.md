@@ -295,7 +295,9 @@ for the keychain, piped input over 8192 bytes, a pending request, and a name
 reject (an empty value or username, a username or website over its field's
 limit, an invalid `--url` website) exits 1. If the value is saved but its note,
 type or log line can't be written, `put` says so and exits 1, and the log says
-`put stored, but its records weren't`. If a signal stops it before the value is
+`put stored, but its records weren't`. If the value is saved but 1Password
+doesn't confirm deleting the old copy, `put` says it was stored, exits 1 and logs
+`put stored, but the old copy may remain`. If a signal stops it before the value is
 saved, it logs `put cancelled` and exits with 128 plus the signal number.
 
 ### Credentials and other typed items
@@ -435,7 +437,12 @@ Express, 3 for the other named networks, and either for `Other`.
   show them.
 - A card saved before keydrop did this has no `network`, and `get --field network`
   says the field is absent. Rotate the card on the vault page to add it.
-- Changing the number in the 1Password app doesn't update `network`.
+- Changing the number in the 1Password app doesn't update `network`. If someone
+  changes `network` there to anything but the names above, `get` and `run` refuse
+  that field without showing what it says. Rotate the card to set it again.
+  The same goes for a field named `network` on any item whose type isn't
+  recorded on this Mac, since it may be a card. If it is one, save it again with
+  `keydrop request <name> --type card`.
 
 A phone matches a saved login to the page's own website, which is keydrop's,
 so it can't suggest the right one. The login page says to open the passwords
@@ -480,6 +487,12 @@ What changes:
   Rename or remove one in 1Password.
 - While 1Password can't be reached, the vault page still lists and deletes what
   is in the keychain, and says the rest is missing.
+- If a replace saves the new value but 1Password doesn't confirm deleting the old
+  copy, the page and `put` say the new value was stored, and the log says
+  `stored, but the old copy may remain`. The new value is the one to use. Delete
+  the older copy in 1Password only if `keydrop get <name>` or `keydrop run <name>`
+  fails with `1Password has more than one item named <name>`. If 1Password shows
+  only one item with that name, delete nothing: it's the new one.
 - After most failed saves keydrop can't be sure 1Password kept nothing, so the
   error says a copy may still turn up. Check the vault page before trying again.
 - If `put` is stopped by SIGTERM, SIGHUP or Ctrl-C, it first takes back an item
@@ -487,17 +500,27 @@ What changes:
   signal number. This can take a few seconds, or longer if 1Password is slow.
   SIGKILL can't be caught: it can leave two items under one name.
 - If a page is cancelled during a save, it can't show what was left, so
-  `keydrop.log` does. `cancelled, a copy may remain` means 1Password may have an
-  unchecked copy, or the old one beside the new: look at the vault page.
+  `keydrop.log` does. `cancelled, a copy may remain` means the save didn't finish
+  and 1Password may have an unchecked copy: look at the vault page.
   `cancelled, the save failed or couldn't be checked` means the value may or may
-  not be there. If the value was already saved, its note is too, and the log
-  says `stored`.
-- A page cancelled during a delete finishes the delete first, and the log says
-  `deleted` or `delete failed`.
+  not be there. If the value was already saved, the log says `stored`,
+  `stored, but the old copy may remain`, or `stored, but its records weren't`.
+- If a delete fails or times out, keydrop checks whether the item is still there.
+  If it's gone, its note and rotate-by date are cleared and the log says
+  `deleted`. For 1Password, only a list that can be read in full, without the
+  item, counts as gone; a blank or unreadable answer doesn't. If it's still there,
+  the log says `delete failed`; 1Password can still finish a slow delete after
+  that. If keydrop can't tell, the page says so, the log says `delete not
+  confirmed`, and the note and date are kept.
+- A page cancelled during a delete finishes the delete first. The log then says
+  `deleted`, `delete failed`, `delete not confirmed`, or `deleted, but its
+  records weren't`.
 - If the value is saved but its type, note or dates can't be written (a full
   disk, say), the page says it was saved and its records weren't, and the log
   says `stored, but its records weren't`. Rotate the item on the vault page once
-  the cause is fixed.
+  the cause is fixed. A full disk can also stop the log line being written, so a
+  missing line doesn't mean nothing happened. When the page ends, it still tries
+  to take down its Tailscale route.
 - If both vaults have a name, the keychain's is used, and if it can't be read,
   `get` and `run` fail. Deleting it leaves the 1Password one, and the page says
   so.
@@ -840,7 +863,13 @@ button sends its "Stopped" page before teardown starts, and
 the `keydrop home` process exits 0 after a Stop even if removing the route
 failed. The pending record stays marked `teardown_failed` and a later
 reap retries. Run `keydrop home --stop` to confirm.
-The flag lives in the state directory. Keep `KEYDROP_*` overrides unset in
+The flag lives in the state directory. If it can't be written (a full disk,
+say), keydrop still stops the page and tries to remove its route, but the page may
+start again by itself, at the next login for example. The Stop button's page
+then says the stop couldn't be saved, and `--stop` says so and exits 1. Free up
+space and run `keydrop home --stop` again.
+
+Keep `KEYDROP_*` overrides unset in
 both the job and your shell so both processes use the same configuration.
 When the shell has an override, `--new-link` and `--unlock` refuse while any is set (add
 `--force` if you mean it), and `--stop` warns. A broken `owner_login` or
@@ -850,7 +879,7 @@ it the same way, and a restart doesn't clear the lock.
 
 When the page is stopped or locked, the `keydrop home` process that launchd
 runs exits 0, so launchd leaves the job stopped. `keydrop home --stop` itself
-exits 0 once it has confirmed the route is gone. If it reports
+exits 0 once it has saved the flag and confirmed the route is gone. If it reports
 `stop flag set, but couldn't confirm the serve route is gone`, run it again
 to confirm. A configuration error can stop the command before it writes
 the flag.
@@ -938,7 +967,8 @@ What it defends against:
   the same commands reap the route later. keydrop keeps a ledger of every
   serve route it creates (`routes.json` in the state dir), and the reap
   only sweeps ledger entries no live record owns, and only while the route
-  still points where keydrop pointed it. A page's own teardown checks the
+  still points where keydrop pointed it. A record or log line that can't be
+  written doesn't stop the rest of a reap. A page's own teardown checks the
   live route's shape and mode without consulting the ledger.
   `keydrop home --stop` also removes a route whose one handler proxies to the
   home page's local address (`127.0.0.1:<home port>`), whether or not the

@@ -440,8 +440,11 @@ inputs carry the `autocomplete` token below instead of the no-save attributes
 - A stored `card` has one more field, `network`. The server works it out from the
   first digits of `number` when the card is saved, and `get --field network`
   reads it like the rest. It isn't in the type's definition and no page asks for
-  it: a form that sends one is refused (S-BAD-FORM). An unknown network is
-  `Other`, and never a reason to refuse a card.
+  it: a form that sends one is refused (S-BAD-FORM). A number no row matches is
+  `Other`, and never a reason to refuse a card. Someone with the vault could type
+  any `network` there, so a read refuses one that isn't a name in this table, and
+  the error doesn't quote it. The same check covers an item whose type isn't
+  recorded, as that item may be a card.
 
   | `network` | First digits |
   |---|---|
@@ -878,6 +881,7 @@ These are OPTIONAL. When present, they use this copy.
 | end button (home) | `Stop this page` |
 | after end (vault) | `Closed. The link is dead now.` |
 | after stop (home) | `Stopped. To bring it back, {unlock}, then {restart}.` |
+| after stop, flag not saved (home) | `Stopped, but the stop couldn't be saved, so the page may start again by itself. Free up disk space on the Mac, then run {stop} there.` |
 | exists | `{name} already exists. Use Replace on it instead.` (the reference says `Rotate`) |
 | missing | `There's no {name}.` |
 | rate limited | `Too many changes in the last hour. Try again later.` |
@@ -1124,9 +1128,9 @@ the worked example for each check, listed in the last column.
 | C-34 | Home: the owner's strike-eligible wrong token or method gets S-BAD-LINK with the strike count, and the locking strike says it locked; strangers, requests without Fetch Metadata and auto-fetch paths still get S-REFUSED | 7.2, I10 | `test_bad_link`, `test_lockout` |
 | C-35 | Each autofill type renders exactly its fields with the tokens in 5.7 and no no-save attributes, stores and reads back each field, and is refused until policy names it; other types keep the no-save attributes | 5.7, 7.3 | `keydrop-autofill-test` |
 | C-36 | With a second vault set up, a new name goes there, a failed write there reports failure and leaves nothing in the first vault, and the access token is in no argv, log or state file, and `get` and `run` refuse its item, whatever prefix or item name the environment sets | I5, I6, 8.2 | `keydrop-autofill-test` |
-| C-37 | With a second vault set up, a create there that takes effect but times out, fails or is cancelled (a page, or `put` ended by SIGTERM, SIGHUP or SIGINT) leaves no second item, or the error says one may be there (for a cancelled page, the log does, in fixed words); a page cancelled once the value is saved, even by two different signals, still records it, its note and that it was stored; a page cancelled during a delete logs what became of the item; a save or delete that worked but whose records couldn't be written is reported and logged as that, not as a failure; clearing several items with one name never leaves only an older one; a replace never deletes a verified new item, whatever the old one's delete reports, and the item's recorded type is the new one's; an outage there neither hides nor blocks deleting the first vault's items | I6, 8.1 | `keydrop-autofill-test` |
+| C-37 | With a second vault set up, a create there that takes effect but times out, fails or is cancelled (a page, or `put` ended by SIGTERM, SIGHUP or SIGINT) leaves no second item, or the error says one may be there (for a cancelled page, the log does, in fixed words); a page cancelled once the value is saved, even by two different signals, still records it, its note and that it was stored; a replace whose old item may be left is reported and logged as stored, not as a failure; a page cancelled during a delete logs what became of the item; a delete that failed is checked, and is logged as deleted, with its records cleared, if the item is gone, and as not confirmed if that can't be told, which includes an empty or unreadable answer; a save or delete that worked but whose records couldn't be written is reported and logged as that, not as a failure; clearing several items with one name never leaves only an older one; a replace never deletes a verified new item, whatever the old one's delete reports, and the item's recorded type is the new one's; an outage there neither hides nor blocks deleting the first vault's items | I6, 8.1 | `keydrop-autofill-test` |
 | C-38 | With a second vault named but its access token missing, a save that goes to the first vault instead says so, and the vault page says the second one's items are missing; a failed read in the first vault never returns the second one's value for that name; an item in the second vault with two filled-in fields of one name is an error, not a guess; no error quotes a field name from there that doesn't match the field id pattern | I6, 8.1 | `keydrop-autofill-test` |
-| C-39 | A card's `network` is right at both ends of every range in 5.7, is `Other` outside them without refusing the card, sets the length of `csc`, reads back from every vault, and is refused when a form sends it; the network and last four digits are in the reply to the submit that stored the card and in no header, title, log, state file, `list`, later page or vault page | I5, I8, 5.7 | `keydrop-autofill-test` |
+| C-39 | A card's `network` is right at both ends of every range in 5.7, is `Other` outside them without refusing the card, sets the length of `csc`, reads back from every vault, is refused when a form sends it, and a stored one that isn't a name in 5.7 is refused without being quoted, also when the item's type record is missing; the network and last four digits are in the reply to the submit that stored the card and in no header, title, log, state file, `list`, later page or vault page | I5, I8, 5.7 | `keydrop-autofill-test` |
 | C-40 | Each autofill form submits and stores without its script; every spelling in 5.7 is stored in its one form and other countries' values as typed; a refused submit has every error beside its field and no typed value. The script stops nothing the server would take. The script's bytes are the same for every request and match the policy's hash, every other page has no script and the plain policy, and typed, pasted, edited and autofilled input all end up formatted with the cursor in place. The script gives the end time in the phone's own zone, also where the UTC date is already the next day; without it, every page gives the time with its zone | 5.7, 7.1, 7.3 | `keydrop-autofill-test` |
 
 ### 10.3 Manual round trip
@@ -1270,11 +1274,15 @@ The reference differs from the spec in the following ways.
   back. `op`'s exit status can't tell a refusal from a lost answer, so unless
   that item is found and deleted the error says a copy may still turn up. A new
   item is never deleted once verified, so a replace whose delete
-  isn't confirmed can leave both and says so. SIGTERM, SIGHUP and SIGINT are let
+  isn't confirmed can leave both. The request page then says `Stored, but the old
+  copy may still be there. Tell whoever sent you the link.`, the vault page and
+  `put` say `<name> was stored, but 1Password didn't confirm deleting the old
+  one`, and the log says `stored, but the old copy may remain`. The pages answer
+  500 and `put` exits 1. SIGTERM, SIGHUP and SIGINT are let
   in only while `op` looks up, creates or reads the item, and otherwise wait
   until the value's records are written, which for a page include its note and
   its `stored` log line. Only the first of them acts. A page's delete holds them
-  all the way through, to its log line. A cancelled page that may have left a copy logs
+  all the way through, to its log line. A cancelled page that may have left an unchecked copy logs
   `cancelled, a copy may remain`, and the vault and home pages log it under the
   item's name too. One whose save failed some other way logs `cancelled, the
   save failed or couldn't be checked`. SIGKILL can't be held off, so it can
@@ -1328,7 +1336,10 @@ The reference differs from the spec in the following ways.
   once they hold the lock. A teardown that isn't confirmed keeps its record
   and is retried on reap. A page's own teardown matches the route's shape
   and HTTP or HTTPS mode without consulting the ledger.
-- **Home stop.** The Stop button answers before teardown. The serving
+- **Home stop.** The Stop button writes the stop flag, then answers, before
+  teardown. If the flag can't be written, the page answers 500, says so and still
+  ends; `home --stop` still ends the process and tries to remove the route, then
+  says the stop wasn't saved and exits 1. The serving
   process checks route removal but exits 0 even when it cannot confirm it.
   `home --stop` also checks the route directly. It removes a route to the
   home backend on the same port in the mode recorded in `home.json`
@@ -1394,6 +1405,16 @@ The reference differs from the spec in the following ways.
   Its store lock is shared across state directories for the same vault
   namespace. Provenance is in an unauthenticated 0600 file owned by the
   same user. Non-`put` writes clear it before changing the vault.
+- **Deletes that fail.** When a delete fails or times out, the reference asks the
+  same vault whether the item is still there: 1Password up to three times over
+  three seconds, as a delete can land late, plus however long `op` takes to
+  answer. From 1Password, only a JSON list in which every entry can be read, and
+  the item isn't one, means gone; `[]` is such a list and a blank answer isn't.
+  Gone counts as deleted, and the item's records are cleared. Still there says `Couldn't delete <name>.` and logs `delete failed`.
+  If the vault can't say, the page says `<vault> didn't confirm deleting <name>,
+  so it may or may not be there.`, the log says `delete not confirmed`, and the
+  records are kept. The page answers 500 to a delete that failed or wasn't
+  confirmed.
 - **Records that can't be written.** If the value is saved and its type, note,
   dates or `stored` log line then can't be written, the request page says
   `Stored, but its records weren't. Tell whoever sent you the link.`, the vault
@@ -1401,7 +1422,10 @@ The reference differs from the spec in the following ways.
   do, and the log says `stored, but its records weren't`, with `, and a copy may
   remain` if the old 1Password item may be there too. The pages answer 500 and
   `put` exits 1. A delete says and logs `deleted, but its records weren't` in
-  the same way.
+  the same way. A full disk can lose the log line as well; a page that can't
+  write its last line still tries to remove its route. A page's record in `pending/` is
+  replaced whole, so one that can't be rewritten keeps its old contents, and a
+  reap goes on to the next page after a write that fails.
 - **`put` audit.** If it can't find
   the login keychain, the size check fails first, so `put` reports the item
   as too long for the keychain, exits 2 and writes no audit line. A `put` that a
