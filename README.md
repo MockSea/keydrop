@@ -239,11 +239,12 @@ button, after five bad requests or 400 requests (counted as for `request`),
 or when its serve route disappears. `keydrop cancel vault` ends all pending
 vault sessions in the configured state directory.
 
-`keydrop cancel` waits up to three seconds for the page to close. A page that has
-started a change finishes it first. If it is still doing that, `cancel` says so on
-stderr and that the route is still up, and still exits 0. `keydrop status` lists
-the page until it has closed. If a page died without closing, `cancel` takes down
-the route it left.
+Run `keydrop cancel <name>` to stop a pending page. It waits up to three
+seconds for the page to close. A page that has started a change finishes it
+first. If the page is still finishing, or its route isn't confirmed gone,
+`cancel` says which on stderr. It exits 0 whenever it found a page with that
+name. If the page had already died, `cancel` tries to take down the route it
+left. Run `keydrop status` to check again.
 
 ### Storing a value from this machine
 
@@ -448,9 +449,10 @@ Express, 3 for the other named networks, and either for `Other`.
   that field without showing what it says. Rotate the card to set it again.
   The same goes for a field named `network` on any item whose type isn't
   recorded on this Mac, since it may be a card. If it is one, save it again with
-  `keydrop request <name> --type card`. If it isn't, save it again with its own
-  fields, `keydrop request <name> --schema <file.json>`, and `network` can then be
-  read.
+  `keydrop request <name> --type card`. If it isn't, write its fields, `network`
+  among them, to a JSON file in the form `--schema` takes (see `push-key.json`
+  above). Run `keydrop request <name> --schema <that file>` and enter the values
+  again. `keydrop get <name> --field network` then works.
 
 A phone matches a saved login to the page's own website, which is keydrop's,
 so it can't suggest the right one. The login page says to open the passwords
@@ -522,23 +524,25 @@ What changes:
   that. If keydrop can't tell, the page says so, the log says `delete not
   confirmed`, and the note and date are kept.
 - If keydrop can't read one entry in 1Password's list, such as an item with no
-  title, you can still delete the others. That entry may be another item with the
-  same name, so the page says `Deleted the <name> keydrop could read` and to check
-  in 1Password. The log says `deleted, but 1Password has an entry keydrop can't
-  read`, and the note and rotate-by date are kept. An item whose name shows but
-  that can't be read otherwise has to be fixed or deleted in 1Password.
+  title, you can still delete items that it can read. The unreadable entry may be
+  another item with the same name. If it was there before the delete and hasn't
+  changed, the page says `Deleted the <name> keydrop could read` and to check in
+  1Password. The log says `deleted, but 1Password has an entry keydrop can't
+  read`, and the note and rotate-by date are kept. If the unreadable entry shows
+  the name you're deleting, fix or delete that entry in 1Password.
 - If a delete stops before 1Password is asked to delete anything, the page says
   nothing was deleted.
 - If 1Password gives a blank answer when keydrop checks whether a name is taken,
   keydrop saves the item and then checks the list again. If the name turns out to
-  be taken, it keeps the old item, deletes the new one, and says the save failed.
+  be taken, or the new item never shows in the list, the save fails. An item that
+  already had the name is kept. Keydrop tries to delete the new one, and warns you
+  if it can't confirm that it's gone.
 - When keydrop deletes an item during a save (the old one of a replace, or a new
   one it takes back), it lists again to see that the item is gone. If the list
   doesn't show that, it says a copy may still be there.
-- If `op` prints something keydrop can't read, that counts as a failure. The page
-  says so, the log has a line for it, and keychain items are still listed.
-  `1Password couldn't be listed` in the log means a page opened without
-  1Password's items.
+- If keydrop can't list 1Password, the vault page says so and still shows the
+  keychain items. The log says `1Password couldn't be listed`, once until a list
+  works again.
 - Adding an item never replaces one that is already there, in either vault, even
   if keydrop couldn't look the name up first.
 - A page cancelled during a delete finishes the delete first. The log then says
@@ -892,9 +896,10 @@ button sends its "Stopped" page before teardown starts, and
 the `keydrop home` process exits 0 after a Stop even if removing the route
 failed. The pending record stays marked `teardown_failed` and a later
 reap retries. Run `keydrop home --stop` to confirm.
-The flag lives in the state directory. If it can't be written (a full disk, or
-a folder or lock file that can't be changed or opened), keydrop still stops the page and tries to remove its route, but the page may
-start again by itself, at the next login for example. The Stop button's page
+The flag lives in the state directory. A full disk, or a `home.lock` that can't
+be opened, can keep keydrop from saving it. Keydrop still stops the page and
+tries to remove its route, but without the flag the page may start again by
+itself, at the next login for example. The Stop button's page
 then says the stop couldn't be saved, and `--stop` says so and exits 1. Fix the
 cause and run `keydrop home --stop` again.
 

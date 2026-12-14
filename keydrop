@@ -1804,10 +1804,10 @@ class OpVault:
 
     def _look(self):
         """One `op item list`: ({name: [op's item summaries]} for this vault's
-        keydrop items, the entries without a readable ID, title and tags,
-        whether op printed nothing). Finding an item needs only its own entry.
-        That one isn't there is shown only by an answer that isn't blank and
-        has no odd entry."""
+        keydrop items, the odd entries, whether op printed nothing). An entry
+        is odd if its ID, title or tags can't be read. A readable entry shows
+        that its item is there, whatever the others look like. Only a list
+        that isn't blank and has no odd entry shows that an item isn't."""
         entries, blank = self._entries()
         items, odd = {}, []
         for item in entries:
@@ -1823,7 +1823,7 @@ class OpVault:
 
     @staticmethod
     def _unseen(odd, seen):
-        """The odd entries that weren't there, just as they are, in seen."""
+        """odd without the entries also in seen, matched one for one."""
         new = list(odd)
         for item in seen:
             if item in new:
@@ -1831,10 +1831,12 @@ class OpVault:
         return new
 
     def has(self, name, seen=()):
-        """Whether this vault still has name. Raises unless the list shows it
-        either way. seen: odd entries listed before a delete of name's own
-        items. One that is still there, unchanged, isn't one of those, but it
-        may be another item with that name: DeletedButUnreadable."""
+        """True if the list has name, also as the title of an odd entry. False
+        if it isn't blank and has neither name nor an odd entry. seen: the odd
+        entries listed before a delete of name's items. Raises
+        DeletedButUnreadable if every odd entry is in seen, as one may be
+        another item with that name, and KeydropError if the list is blank or
+        has a new odd entry."""
         items, odd, blank = self._look()
         if name in items or self._odd_named(odd, name):
             return True
@@ -1847,9 +1849,10 @@ class OpVault:
         return False
 
     def _shows_gone(self, idents, seen):
-        """Whether a list shows that none of these IDs is in this vault. seen:
-        odd entries listed while those IDs could be read, or before they were
-        made, so one among them with no readable ID is something else."""
+        """Whether one list shows that none of these IDs is in this vault: it
+        isn't blank, has none of them, and every entry without a readable ID
+        is in seen, the odd entries listed while these IDs could be read or
+        before they were made."""
         entries, blank = self._entries()
         unknown = self._unseen([i for i in entries if self._ident(i) is None], seen)
         return not blank and not unknown and not idents & {self._ident(i) for i in entries}
@@ -4198,7 +4201,7 @@ class Vault(Server):
         super().__init__(self.handler, token, name, "", pin, port)
         self.expires = expires
         self.flash = ""
-        self.unlisted = False   # the last list had no 1Password items, and the log says so
+        self.unlisted = False   # the log says 1Password couldn't be listed, and no list has worked since
         self.delete_offers = {}   # VaultHandler._offer_delete
 
     def finish(self):
@@ -4875,10 +4878,11 @@ CANCEL_WAIT = 3   # seconds cancel waits for the page to close before it says so
 
 
 def cancel(name):
-    """SIGTERM the pages for name. Returns None if there are none; otherwise
-    what to tell the caller about any whose route isn't down yet, or "". A
-    record whose page died without closing has nothing to signal: reap clears
-    it and its route."""
+    """SIGTERM the pages for name. Returns None if no pending record has that
+    name, "" if all its records clear, or else what to tell the caller about
+    those that don't. A record whose page can't be signalled, such as one that
+    died without closing, is left to reap, which tries to clear it and its
+    route."""
     recs = [rec for rec in read_pending() if (
         rec.get("kind") == "vault" if name == "vault" else rec["name"] == name and rec.get("kind") != "vault")]
     if not recs:

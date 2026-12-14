@@ -784,7 +784,8 @@ class OtherUsersProcess(PageTest):
         self.assertTrue(KD.alive(self.PID))
 
     def test_cancel_goes_on_to_the_next_page(self):
-        # The second command is keydrop too, but not ours to signal.
+        # In the second case the process at PID is keydrop too, but another
+        # user's, so it can't be signalled.
         for self.command in ("/usr/libexec/otherd", "python3 keydrop vault"):
             with self.subTest(self.command):
                 self.killed.clear()

@@ -1959,8 +1959,9 @@ class VaultPages(KindTest):
 
     @contextlib.contextmanager
     def op_lists(self, change, after=0):
-        """Every `op item list` from the after-th on prints change(its real
-        output, the number of creates and deletes op has run since)."""
+        """After the first `after` calls, every `op item list` prints
+        change(its real output, the number of creates and deletes op has run
+        since)."""
         real, lists, done = KD.subprocess.run, [], []
 
         def run(cmd, *args, **kw):
@@ -2056,7 +2057,8 @@ class VaultPages(KindTest):
         self.assertEqual(sorted(self.op_items()), [("rt", "new-fixture"), ("rt", "old-fixture")])
 
     def test_an_unreadable_entry_does_not_trouble_a_rotate(self):
-        """It was listed before, and the old item could be read beside it."""
+        """An entry that was already unreadable while the old item was listed
+        doesn't keep a rotate from confirming that the old item is gone."""
         self.use_op()
         for odd in self.ODD:
             with self.subTest(odd=odd):
