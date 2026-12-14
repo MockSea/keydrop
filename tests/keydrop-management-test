@@ -119,7 +119,7 @@ class Management(unittest.TestCase):
         for call in spy.call_args_list:
             self.assertNotIn('private-secret-value',repr(call.args))
             self.assertNotIn('private-secret-value'.encode().hex(),repr(call.args))
-        self.assertIn(raw.encode().hex(),spy.call_args_list[0].kwargs['input'])
+        self.assertIn(raw.encode().hex(),next(c for c in spy.call_args_list if c.args[0][1]=='-i').kwargs['input'])
 
     def test_metadata_failure_does_not_report_success(self):
         with patch.object(KD, 'write_item_meta', side_effect=OSError('disk full')):
@@ -531,8 +531,13 @@ class Put(unittest.TestCase):
         """The store writes the value before its verification can fail, so a
         page write that fails partway may still have replaced put's value with
         the human's. The origin must already be gone by then."""
+        real = KD.keychain_entries
+
         def entries_fail():
-            raise KD.KeydropError("Couldn't read the keychain.")
+            """From the write on."""
+            if KD.keychain_get(name) == "human-value":
+                raise KD.KeydropError("Couldn't read the keychain.")
+            return real()
         cases = (("vault verify", "keychain_entries", entries_fail, lambda n, v, rev: self.page_store("replace", n, v, 500)),
                  ("vault meta", "write_item_meta", OSError, lambda n, v, rev: self.page_store("replace", n, v, 500)),
                  ("one-shot verify", "keychain_entries", entries_fail, lambda n, v, rev: self.assertEqual(self.oneshot_store(n, v, rev), "store-failed")),
@@ -543,9 +548,6 @@ class Put(unittest.TestCase):
                 self.assertEqual(self.run_put(name, "--stdin", stdin="agent-value")[0], 0)
                 revision = KD.keychain_entries()[name]["revision"]
                 KD.write_item_meta(name, None, "2099-01-01", put_revision=revision)
-                if label == "one-shot verify":
-                    before = KD.keychain_entries()
-                    effect = [before, KD.KeydropError("Couldn't verify the write.")]
                 with patch.object(KD, target, side_effect=effect):
                     store(name, "human-value", revision)
                 self.assertEqual(KD.keychain_get(name), "human-value")   # it did land

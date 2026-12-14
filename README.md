@@ -509,7 +509,9 @@ What changes:
   another item, or the old one in a replace. If it can't find the new item, or
   can't confirm that it's gone, the error says `1Password may still have saved an
   unchecked copy of <name>`. Look in 1Password for an item with that name before
-  trying again.
+  trying again. `op` saying it deleted the new item isn't enough: a list that had
+  it must stop showing it or, if no list ever had it, `op` must also fail to get
+  it by ID.
 - If `put` is stopped by SIGTERM, SIGHUP or Ctrl-C, it first takes back an item
   it hadn't finished checking, says what was left, and exits with 128 plus the
   signal number. This can take a few seconds, or longer if 1Password is slow.
@@ -534,6 +536,15 @@ What changes:
 - Rotate, `request` and `put --replace` save to the vault they found the item in. If that
   was 1Password and the keychain then has the name too, nothing is replaced and
   the save fails.
+- In either vault, if the list keydrop reads just before saving leaves out the
+  item it found, the save stops with `Nothing was replaced. Try again.`
+- `request` and `put --replace` replace only the version of the item they checked, in
+  either vault. If it has changed, the save stops with `<name> changed while
+  keydrop was saving it. Nothing was replaced.`
+- In 1Password, keydrop checks the old item again just before deleting it, for a rotate
+  too. If someone changed it during the save, keydrop keeps it, takes the new item
+  back and gives the same error. If it can't check the old item, it doesn't
+  delete it, and says the new value was stored and both may be there.
 - If keydrop can't read one entry in 1Password's list, you can still delete items
   that it can read. An entry is unreadable if its ID, title or tags are missing
   or of the wrong type, its title is blank, it has neither the `keydrop` tag nor
@@ -593,10 +604,18 @@ The keychain can also give an answer that can't be decoded, with or without
 `Couldn't read the keychain.`, and the log says `the keychain couldn't be listed`,
 once until a list works. An add, rotate or delete says it failed and logs
 `failed`, with one exception: if the answer to the delete itself can't be
-decoded, keydrop looks again, and an item that is gone counts as deleted. A save
-whose own answer can't be decoded may have worked: check the item before relying
-on the old value. `get` and `run` print `keydrop: Couldn't read the keychain.`
-and exit 1.
+decoded, keydrop looks again, and an item that is gone counts as deleted. `get`
+and `run` print `keydrop: Couldn't read the keychain.` and exit 1.
+
+The keychain has no copy of a value once it is replaced, so keydrop lists the
+keychain before it saves there. If that fails, the error says `The keychain
+couldn't be listed, so nothing was changed.` If something fails after the write
+has started, the error says one of two things:
+
+- `The old value of <name> is still there.` keydrop read it back.
+- `The new value of <name> may have been saved. Check <name> before trying again.`
+  keydrop couldn't tell, or it was a new name. Don't rely on the old value until
+  you have checked.
 
 This has been tested only against a stand-in for `op`. Do one request with a
 throwaway name before relying on it.

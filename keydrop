@@ -402,6 +402,12 @@ class VaultTrouble(KeydropError):
     what to do, never a value, so a page may show it."""
 
 
+class SaveFailed(VaultTrouble):
+    """A failed save that left no unchecked copy in 1Password: it stopped
+    before it wrote, its new item was taken back, or it went to the keychain,
+    which holds one item per name."""
+
+
 class BadForm(KeydropError):
     """S-BAD-FORM: a body that isn't the page's own form. Counts as a bad request."""
 
@@ -1394,32 +1400,78 @@ def keychain_fits(name, value, typed=False):
 DUPLICATE_ITEM = 45   # the low 8 bits of errSecDuplicateItem, -25299
 
 
-def keychain_store(name, value, typed=False, new=False):
+def changed_message(name):
+    return f"{name} changed while keydrop was saving it. Nothing was replaced."
+
+
+def check_unchanged(name, now, where, found, expected):
+    """Before a save writes: raises SaveFailed if the item isn't the one the
+    caller looked up. now is its entry in the vault's list, or None. found: the
+    caller found it in this vault. expected: the revision the caller checked,
+    if it did."""
+    if (found or expected) and now is None:
+        raise SaveFailed(f"{name} was found in {where}, but its list doesn't show it now. Nothing was replaced. "
+                         "Try again.")
+    if expected and now.get("revision") != expected:
+        raise SaveFailed(changed_message(name))
+
+
+def keychain_store(name, value, typed=False, new=False, found=False, expected=None):
     """`security -i` does exit with the inner command's status, but only its
     low 8 bits (errSecDuplicateItem, -25299, exits 45), so an OSStatus that is
     a multiple of 256 would exit 0. The exit code alone can't be trusted to
     mean stored: read the item back and compare digests. new: the caller found
-    no such item, so one that is there after all isn't replaced."""
+    no such item, so one that is there after all isn't replaced. found and
+    expected: see check_unchanged.
+
+    -U replaces the old value for good, so the list, which the read-back needs,
+    has to work before the write. If a write can't be confirmed, the error says
+    the value may be saved, unless the old one is seen to be still there."""
     if not valid_name(name):
         raise KeydropError("bad name")
+    try:
+        before = keychain_entries().get(name)
+    except (KeydropError, OSError, subprocess.TimeoutExpired):
+        raise SaveFailed("The keychain couldn't be listed, so nothing was changed.") from None
+    check_unchanged(name, before, "the keychain", found, expected)
     revision = secrets.token_hex(16)
-    r = security("-i", stdin=store_command(name, value, typed, revision, new))
-    if new and r.returncode == DUPLICATE_ITEM:
-        raise VaultTrouble(f"The keychain already has an item named {name}. Nothing was replaced.")
-    if r.returncode != 0:
-        # security echoes the failing command name and a code, never the input line.
-        raise KeydropError(f"security exited {r.returncode}")
-    back = keychain_get(name)
-    if back is None or not hmac.compare_digest(
-            hashlib.sha256(back.encode("utf-8")).digest(),
-            hashlib.sha256(value.encode("utf-8")).digest()):
-        raise KeydropError("security exited 0 but the item doesn't read back as stored")
-    # The label is the type marker. Check it both ways, so a credential
-    # replaced by a single secret can't keep reading back as a credential.
-    entry = keychain_entries().get(name, {})
-    if entry.get("type") != ("credential" if typed else "secret") or entry.get("revision") != revision:
-        raise KeydropError("the type marker didn't read back as stored")
-    return revision
+    command = store_command(name, value, typed, revision, new)
+    try:
+        r = security("-i", stdin=command)
+        if new and r.returncode == DUPLICATE_ITEM:
+            raise SaveFailed(f"The keychain already has an item named {name}. Nothing was replaced.")
+        if r.returncode != 0:
+            # security echoes the failing command name and a code, never the input line.
+            raise KeydropError(f"security exited {r.returncode}")
+        back = keychain_get(name)
+        if back is None or not hmac.compare_digest(
+                hashlib.sha256(back.encode("utf-8")).digest(),
+                hashlib.sha256(value.encode("utf-8")).digest()):
+            raise KeydropError("security exited 0 but the item doesn't read back as stored")
+        # The label is the type marker. Check it both ways, so a credential
+        # replaced by a single secret can't keep reading back as a credential.
+        entry = keychain_entries().get(name, {})
+        if entry.get("type") != ("credential" if typed else "secret") or entry.get("revision") != revision:
+            raise KeydropError("the type marker didn't read back as stored")
+        return revision
+    except SaveFailed:
+        raise
+    except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
+        why = str(e).rstrip(".") if isinstance(e, KeydropError) else "The keychain didn't answer"
+        left = (f"The old value of {name} is still there." if keychain_kept(name, value, before) else
+                f"The new value of {name} may have been saved. Check {name} before trying again.")
+        raise SaveFailed(f"{why}. {left}") from None
+
+
+def keychain_kept(name, value, before):
+    """After a write of value that failed: whether the keychain shows the item
+    still as it was in before, its earlier list entry. False if that can't be
+    told."""
+    try:
+        return (before is not None and keychain_entries().get(name) == before
+                and keychain_get(name) not in (None, value))
+    except (KeydropError, OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def keychain_get(name):
@@ -1525,8 +1577,8 @@ class KeychainVault:
     def fits(self, name, value, typed=False):
         return keychain_fits(name, value, typed)
 
-    def store(self, name, value, typed=False, new=False):
-        return keychain_store(name, value, typed, new)
+    def store(self, name, value, typed=False, new=False, found=False, expected=None):
+        return keychain_store(name, value, typed, new, found, expected)
 
     def get(self, name):
         return keychain_get(name)
@@ -1556,6 +1608,11 @@ class KeychainVault:
 class OpNotRun(KeydropError):
     """op never started, so it did nothing. After any other failure, what it
     did isn't known: op's exit status can't tell a refusal from a lost answer."""
+
+
+class OpRefused(KeydropError):
+    """op ran and exited with an error. From a get by ID, that can mean there
+    is no such item. A timeout or an unreadable answer can't."""
 
 
 class StoredBut(VaultTrouble):
@@ -1676,6 +1733,9 @@ def page_save():
                 yield
             except StoredBut:
                 raise
+            except SaveFailed:
+                event = CANCELLED_FAILED
+                raise
             except VaultTrouble:
                 event = CANCELLED_COPY
                 raise
@@ -1724,12 +1784,14 @@ class OpVault:
       vault is listed, read or deleted.
     - op's stderr may quote its input, so no message carries it.
     - A replace creates the new item, reads it back, then deletes the old one
-      by ID, so a failed write leaves the old value. 1Password keeps a deleted
-      item in Recently Deleted for 30 days.
+      by ID, so a failed write leaves the old value. The old one is deleted
+      only if a get just before shows the version listed before the create.
+      1Password keeps a deleted item in Recently Deleted for 30 days.
     - Any call can take effect and still fail here: op times out, or a signal
       ends the wait. So each write carries its own random tag, by which its
       item is found and taken back (_withdraw), whatever ID op gave, and a
-      new item that has been verified is never deleted (_retire). store lets a
+      verified new item is never deleted once op has been asked to delete the
+      old one (_retire). store lets a
       signal in only while op looks up, creates or reads. SIGKILL can't be held
       off, and leaves whatever op had done."""
     name = "1password"
@@ -1778,7 +1840,7 @@ class OpVault:
         finally:
             token = env = None
         if r.returncode != 0:
-            raise KeydropError(f"op item {args[0]} exited {r.returncode}")
+            raise OpRefused(f"op item {args[0]} exited {r.returncode}")
         return r.stdout
 
     @classmethod
@@ -1976,12 +2038,25 @@ class OpVault:
             out[label] = f["value"]
         return item, out
 
+    def _peek(self, ident):
+        """What `op item get` says about an ID, or None if op exits with an
+        error, as it does if there is no such item. Raises if op gives no
+        answer that can be read, or one about another ID."""
+        try:
+            item = self._parse(self._op("get", ident), dict)
+        except OpRefused:
+            return None
+        if self._ident(item) != ident:
+            raise KeydropError("couldn't read op's answer")
+        return item
+
     @staticmethod
     def _decode(value, typed):
         return json.loads(value)["fields"] if typed else {"value": value}
 
-    def store(self, name, value, typed=False, new=False):
-        """new: the caller found no such item, so one found here isn't replaced."""
+    def store(self, name, value, typed=False, new=False, found=False, expected=None):
+        """new: the caller found no such item, so one found here isn't
+        replaced. found and expected: see check_unchanged."""
         if not valid_name(name):
             raise KeydropError("bad name")
         if not self.fits(name, value, typed):
@@ -1998,16 +2073,25 @@ class OpVault:
             with signals_let_in():
                 old, odd, blank = self._one(name)
             if new and old:
-                raise VaultTrouble(f"1Password already has an item named {name}. Nothing was replaced.")
-            revision = self._create(name, template, fields, mark, odd, blank, old["id"] if old else None)
-            trouble = self._retire(name, old["id"], odd) if old else None
+                raise SaveFailed(f"1Password already has an item named {name}. Nothing was replaced.")
+            check_unchanged(name, old and {"revision": self._revision(old)}, "1Password", found, expected)
+            if old and not self._revision(old):
+                raise SaveFailed(f"1Password's list gives {name} no version, so keydrop can't tell whether it changes "
+                                 "during the save. Nothing was replaced.")
+            ident, revision = self._create(name, template, fields, mark, odd, blank, old["id"] if old else None)
+            try:
+                trouble = self._retire(name, old, odd) if old else None
+            except SaveFailed as e:
+                if self._withdraw(mark, ident, odd, old["id"]):
+                    raise
+                raise VaultTrouble(f"{e} {self._left(name)}") from None
         if trouble:
             raise OldCopyLeft(trouble, revision)
         return revision
 
     def _create(self, name, template, fields, mark, seen=(), unsure=False, old=None):
-        """Make the item and check it; returns its revision. After a failure
-        or a cancel the item is taken back, or the error says it may be there.
+        """Make the item and check it; returns (its ID, its revision). After a
+        failure or a cancel it is taken back, or the error says it may be there.
         seen: the odd entries op listed before this (_shows_gone).
         unsure: op's list was blank, which may or may not mean an empty vault,
         so the new item has to turn out to be the only one with its name.
@@ -2031,19 +2115,23 @@ class OpVault:
             if unsure:
                 with signals_let_in():
                     self._check_alone(name, new)
-            return revision
+            return new, revision
         except BaseException as e:   # a cancel (Terminated) isn't an Exception
             with signals_held():
                 clear = (new is None and isinstance(e, OpNotRun)) or self._withdraw(mark, new, seen, old)
             if clear:
                 raise
-            left = (f"1Password may still have saved an unchecked copy of {name}. Look in 1Password for an item "
-                    f"named {name} before trying again.")
+            left = self._left(name)
             if isinstance(e, KeydropError):
                 raise VaultTrouble(f"{str(e).rstrip('.')}. {left}") from None
             if isinstance(e, Terminated):
                 e.detail = left
             raise
+
+    @staticmethod
+    def _left(name):
+        return (f"1Password may still have saved an unchecked copy of {name}. Look in 1Password for an item "
+                f"named {name} before trying again.")
 
     def _check_alone(self, name, ident):
         """Raises unless a list that shows the item just made (ident) shows no
@@ -2066,48 +2154,65 @@ class OpVault:
         """Take back the item a failed write made. Only an item that a list or
         a get shows with mark, the write's own tag, is deleted. ident, the ID op
         gave, only says where else to look, as it may be another item's. old is
-        the item being replaced, which is never deleted here. True only if
-        there was one and a list shows it gone: op's exit status isn't evidence.
-        Looks more than once, because a create that op gave up on can land
-        late; for the same reason, never seeing one proves nothing."""
-        ours, there = set(), False
+        the ID of the item being replaced, which is never deleted here. True
+        only if there was one and a list shows it gone: op's exit status isn't
+        evidence. If no list ever had it, a list without it isn't either, so a
+        get of its ID has to fail too. Looks more than once, because a create
+        that op gave up on can land late; for the same reason, never seeing one
+        proves nothing."""
+        ours, listed, deleted = set(), set(), False
         for wait in self.SETTLE:
             time.sleep(wait)
             with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
-                found = {self._ident(i) for i in self._entries()[0] if mark in (self._tags(i) or ())} - {None, old}
-                ours, there = ours | found, there or bool(found)
+                listed |= {self._ident(i) for i in self._entries()[0] if mark in (self._tags(i) or ())} - {None, old}
+                ours |= listed
             if ident and ident != old and not ours:
                 with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
-                    item = self._parse(self._op("get", ident), dict)
-                    if self._ident(item) == ident and mark in (self._tags(item) or ()):
+                    if mark in (self._tags(self._peek(ident)) or ()):
                         ours = {ident}
             if not ours:
                 continue
             with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
                 for i in sorted(ours):
                     self._op("delete", i)
-                there = True
-            # Until the item was listed, or op said it deleted it, a list
-            # without it may only be slow to show it.
+                deleted = True
             with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
+                there = all(i in listed or (deleted and self._peek(i) is None) for i in ours)
                 if there and self._shows_gone(ours, seen):
                     return True
         return False
 
     def _retire(self, name, old, seen=()):
-        """Delete the item a verified new one replaces. A delete that reports
-        failure may have worked, and one that reports success may not have, so
-        only a list without the old item counts. Until there is one the delete
-        is asked for again, which is safe by ID, and the new item is kept
-        whatever happens. Returns None, or what to tell the owner if the old
-        one may be left."""
+        """Delete old, the list entry of the item that a verified new one
+        replaces, but only while a get shows the version listed. If it changed
+        before op was asked to delete it, this raises SaveFailed, and the new
+        item can still be taken back; after that the new item is kept whatever
+        happens. A delete that reports failure may have worked, and one that
+        reports success may not have, so only a list without the old item
+        counts. Until there is one the delete is asked for again, which is safe
+        by ID. Returns None, or what to tell the owner if the old one may be
+        left."""
+        asked = False
         for wait in self.SETTLE[:2]:
             time.sleep(wait)
+            now, missing = None, False
             with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
-                self._op("delete", old)
-            with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
-                if self._shows_gone({old}, seen):
-                    return None
+                now = self._peek(old["id"])
+                missing = now is None
+            if now is not None:
+                if self._revision(now) != self._revision(old):
+                    if not asked:
+                        raise SaveFailed(changed_message(name))
+                    return (f"{name} was stored, but the old one changed in 1Password before it was deleted, so it "
+                            "was kept. Compare the two in 1Password and delete the one you don't want.")
+                asked = True
+                with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
+                    self._op("delete", old["id"])
+            # Not asked, it counts as gone only if op had no such ID either.
+            if asked or missing:
+                with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
+                    if self._shows_gone({old["id"]}, seen):
+                        return None
         return (f"{name} was stored, but 1Password didn't confirm deleting the old one, so both may be "
                 f"there. Delete the older one in 1Password only if reading {name} says 1Password has more than one "
                 "item with that name.")
@@ -2229,15 +2334,16 @@ class Vaults:
             raise VaultTrouble("Couldn't read the keychain.") from None
         return home.fits(name, value, typed)
 
-    def store(self, name, value, typed=False, new=False, vault=None):
+    def store(self, name, value, typed=False, new=False, vault=None, expected=None):
         """new: the caller found no such item, so one that does turn up isn't
         replaced. vault: the name of the vault the caller found it in, which is
-        the one written to."""
+        the one written to. expected: the revision the caller checked, if it
+        did. The item has to be there still, with that revision."""
         home = self._found(name, vault) if vault else self._home(name)
         if home is None:
-            raise VaultTrouble(f"{name} was found in 1Password, but the keychain has an item with that name too. "
-                               "Nothing was replaced. Try again.")
-        return home.store(name, value, typed, new)
+            raise SaveFailed(f"{name} was found in 1Password, but the keychain has an item with that name too. "
+                             "Nothing was replaced. Try again.")
+        return home.store(name, value, typed, new, bool(vault), expected)
 
     def get(self, name):
         """What get and run hand out, so never the 1Password token: only op may
@@ -2343,18 +2449,19 @@ def as_shown(entry):
 NO_TOKEN_READ = "The 1Password token is missing, so only the keychain was checked."
 
 
-def save_item(name, value, schema, rotate_by, by_put=False, new=False, vault=None):
+def save_item(name, value, schema, rotate_by, by_put=False, new=False, vault=None, expected=None):
     """Store a value and record its schema and rotate-by date. Callers hold
     store_lock. Returns (trouble, notice). trouble is None, or an OldCopyLeft
     for the caller to raise once its own records are written: the new value is
     saved, so they must describe it. notice is for the owner, or "". new: there
     was no such item, so one that turns up isn't replaced. vault: where there
-    was one (both: Vaults.store). Raises NotRecorded if the value is saved and
-    recording it fails."""
+    was one. expected: its revision, if checked (all three: Vaults.store).
+    Raises NotRecorded if the value is saved and recording it fails."""
     notice, trouble = "" if vault else STORE.keychain_instead(name), None
     with signals_held():
         try:
-            revision = STORE.store(name, value, typed=bool(schema), new=new, vault=vault)
+            revision = STORE.store(name, value, typed=bool(schema), new=new, vault=vault,
+                                   expected=expected)
         except OldCopyLeft as e:
             trouble, revision = e, e.revision
         with records_of(name, trouble, notice):
@@ -3794,7 +3901,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         trouble, notice = save_item(self.server.name, value, schema,
                                                     read_items().get(self.server.name, {}).get("rotate_by", ""),
                                                     new=current is None,
-                                                    vault=vault_of(current) if current else None)
+                                                    vault=vault_of(current) if current else None,
+                                                    expected=expected)
                         with records_of(self.server.name, trouble, notice):
                             if self.server.note:
                                 write_note(self.server.name, self.server.note)
@@ -4666,7 +4774,7 @@ def put(name, value, username=None, note="", replace=False, url=None):
         # a page store can't land between the origin check and the store.
         with store_lock():
             try:
-                vault = put_check(name, replace)
+                vault, revision = put_check(name, replace)
             except RefusedError:
                 raise
             except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
@@ -4690,7 +4798,7 @@ def put(name, value, username=None, note="", replace=False, url=None):
                     # A replace keeps the rotate-by date, as the page does.
                     trouble, outcome["notice"] = save_item(
                         name, item, schema, previous.get("rotate_by", "") if exists else "", by_put=True,
-                        new=not exists, vault=vault)
+                        new=not exists, vault=vault, expected=revision)
                     with records_of(name, trouble, outcome["notice"]):
                         if note or not exists:
                             write_note(name, note or None)
@@ -4742,8 +4850,9 @@ def put_message(name, username, outcome):
 
 
 def put_check(name, replace):
-    """Raises if put may not write name. Returns the name of the vault it is in,
-    or None for a new name. Called under store_lock."""
+    """Raises if put may not write name. Returns the name of the vault it is in
+    and the revision checked, or two Nones for a new name. Called under
+    store_lock."""
     # A live request page for this name would race the write. A record with no
     # pid yet counts as live; put never reaps, so it never touches the transport.
     if any(r.get("name") == name and not r.get("teardown_failed")
@@ -4762,7 +4871,7 @@ def put_check(name, replace):
                                "so put can't replace it (change it from the page)")
     if exists and not replace:
         raise RefusedError(f"{name} already exists (--replace to overwrite it)")
-    return vault_of(current) if exists else None
+    return (vault_of(current), revision) if exists else (None, None)
 
 
 def put_audit(name, event):

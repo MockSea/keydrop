@@ -2856,6 +2856,347 @@ class VaultPages(KindTest):
         self.assertIn("Recently Deleted for 30 days", screen)
         self.assertNotIn("for good", screen)
 
+    @contextlib.contextmanager
+    def tools(self, hook):
+        """Every call to `security` and `op` goes to hook(cmd, call), where
+        call() is the real answer, and hook returns the one keydrop gets."""
+        real = KD.subprocess.run
+
+        def run(cmd, *args, **kw):
+            return hook(cmd, lambda: real(cmd, *args, **kw))
+        with patch.object(KD.subprocess, "run", run), patch.object(KD.time, "sleep"):
+            yield
+
+    @staticmethod
+    def fails(how, cmd):
+        if how == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 30)
+        if how == "undecodable":
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        return R.types.SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    def save(self, how, name, hook=None, between=None):
+        """Save new-fixture as a rotate or add on the vault page, a request
+        link or put, replacing name if it is there. hook: see tools, from the
+        post on. between runs after the caller's checks, just before the save.
+        Returns (whether it says it was saved, what it said)."""
+        entry = KD.STORE.entry(name)
+        srv = R.make_page("oneshot" if how == "request" else "vault", name=name)
+        srv.expected_revision = entry["revision"] if entry else None
+        fields = {"value": "new-fixture", "csrf": R.csrf_of(self.form_page(srv))}
+        if how == "page":
+            fields.update(action="rotate" if entry else "add", name=name)
+        if how == "put" and entry:
+            KD.write_item_meta(name, None, "", put_revision=entry["revision"])
+        real = KD.save_item
+
+        def save_item(*args, **kw):
+            if between:
+                between()
+            return real(*args, **kw)
+        with patch.object(KD, "save_item", save_item), \
+                self.tools(hook) if hook else contextlib.nullcontext():
+            if how == "put":
+                with patch.object(KD.sys, "stdin", io.StringIO("new-fixture")):
+                    code, _, err = cli("put", name, "--stdin", *(["--replace"] if entry else []))
+                return code == 0, err
+            r = R.exchange(srv, R.build("POST", body=R.form_body(fields), headers=[R.FORM]), wait=90)
+        if r.status not in (200, 303):
+            self.assertEqual(r.status, 500, r.text)
+        return r.status != 500, KD.html.unescape(r.text)
+
+    def assertFailed(self, how, name, saved):
+        self.assertFalse(saved)
+        if how != "request":   # its line is written when the page closes
+            event = "put failed" if how == "put" else "vault (rotate|add) failed"
+            self.assertEqual(self.log_events()[-1][0], name)
+            self.assertRegex(self.log_events()[-1][1], f"^{event}$")
+
+    def in_keychain(self, name):
+        KD.STORE.keychain.store(name, "old-fixture")
+        self.addCleanup(KD.STORE.keychain.delete, name)
+
+    MAYBE = "The new value of {0} may have been saved. Check {0} before trying again."
+
+    def test_a_keychain_list_that_fails_first_stops_the_save(self):
+        self.in_keychain("local")
+        for fails in ("exit", "timeout", "undecodable"):
+            for name, left in (("local", "old-fixture"), ("fresh", None)):
+                writes = []
+
+                def hook(cmd, call):
+                    if cmd[1] == "dump-keychain":
+                        return self.fails(fails, cmd)
+                    if cmd[1] == "-i":
+                        writes.append(cmd)
+                    return call()
+                with self.subTest(fails=fails, name=name):
+                    saved, said = self.save("page", name, hook)
+                    self.assertFailed("page", name, saved)
+                    self.assertIn("The keychain couldn't be listed, so nothing was changed.", said)
+                    self.assertNotIn("may have been saved", said)
+                    self.assertEqual(writes, [])
+                    self.assertEqual(KD.keychain_get(name), left)
+
+    def test_a_keychain_list_that_fails_after_the_write_says_it_may_be_saved(self):
+        for fails in ("exit", "timeout", "undecodable"):
+            for how, name in (("page", "local"), ("page", "fresh"), ("put", "local"), ("request", "local")):
+                writes = []
+
+                def hook(cmd, call):
+                    if cmd[1] == "-i":
+                        writes.append(cmd)
+                    return self.fails(fails, cmd) if cmd[1] == "dump-keychain" and writes else call()
+                with self.subTest(fails=fails, how=how, name=name):
+                    if name == "local":
+                        KD.STORE.keychain.store("local", "old-fixture")
+                    saved, said = self.save(how, name, hook)
+                    self.assertFailed(how, name, saved)
+                    self.assertIn(self.MAYBE.format(name), said)
+                    self.assertNotIn("new-fixture", said)
+                    self.assertEqual(KD.keychain_get(name), "new-fixture")
+                KD.STORE.keychain.delete(name)
+
+    def test_a_keychain_write_whose_answer_cannot_be_read_says_it_may_be_saved(self):
+        """The write works, and its answer can't be decoded or never comes.
+        The rest of the keychain is fine."""
+        for fails in ("undecodable", "timeout", "exit"):
+            for name in ("local", "fresh"):
+                def hook(cmd, call):
+                    r = call()
+                    return self.fails(fails, cmd) if cmd[1] == "-i" else r
+                with self.subTest(fails=fails, name=name):
+                    if name == "local":
+                        KD.STORE.keychain.store("local", "old-fixture")
+                    saved, said = self.save("page", name, hook)
+                    self.assertFailed("page", name, saved)
+                    self.assertIn(self.MAYBE.format(name), said)
+                    self.assertEqual(KD.keychain_get(name), "new-fixture")
+                KD.STORE.keychain.delete(name)
+
+    def test_a_keychain_write_that_did_nothing_says_the_old_value_is_there(self):
+        self.in_keychain("local")
+        for fails in ("exit", "timeout", "undecodable", "claims"):
+            for read in (True, False):
+                writes = []
+
+                def hook(cmd, call):
+                    if cmd[1] == "-i":
+                        writes.append(cmd)
+                        return R.types.SimpleNamespace(returncode=0, stdout="", stderr="") if fails == "claims" \
+                            else self.fails(fails, cmd)
+                    if writes and not read and "-g" in cmd:
+                        return self.fails("exit", cmd)
+                    return call()
+                with self.subTest(fails=fails, read=read):
+                    saved, said = self.save("page", "local", hook)
+                    self.assertFailed("page", "local", saved)
+                    self.assertEqual("The old value of local is still there." in said, read)
+                    self.assertEqual(self.MAYBE.format("local") in said, not read)
+                    self.assertEqual(KD.keychain_get("local"), "old-fixture")
+        # Nothing was there before an add, so there is no old value to find.
+        saved, said = self.save("page", "fresh", lambda cmd, call: self.fails("exit", cmd) if cmd[1] == "-i" else call())
+        self.assertFailed("page", "fresh", saved)
+        self.assertIn(self.MAYBE.format("fresh"), said)
+        self.assertIsNone(KD.keychain_get("fresh"))
+
+    def test_a_cancelled_keychain_save_that_failed_is_not_logged_as_a_copy(self):
+        """The log keeps its words about a copy for 1Password."""
+        sent = []
+
+        def fails():
+            if not sent:
+                sent.append(os.kill(os.getpid(), signal.SIGTERM))
+            raise KD.KeydropError("fixture")
+        with patch.object(KD, "keychain_entries", fails):
+            events = self.cancelled_page(R.make_page("vault"), {"action": "add", "name": "unsure-l", "value": "v"})
+        self.assertEqual(events[-2:], [("unsure-l", "vault add failed"),
+                                       (KD.VAULT, "cancelled, the save failed or couldn't be checked (SIGTERM)")])
+
+    def test_a_replace_stops_if_the_item_changed_since_its_check(self):
+        """In either vault, between the caller's check and the save."""
+        self.in_keychain("held")
+        for how in ("request", "put"):
+            with self.subTest(how=how, vault="keychain"):
+                KD.STORE.keychain.store("held", "old-fixture")
+                saved, said = self.save(how, "held", between=lambda: KD.keychain_store("held", "edited"))
+                self.assertFailed(how, "held", saved)
+                self.assertIn("held changed while keydrop was saving it. Nothing was replaced.", said)
+                self.assertEqual(KD.keychain_get("held"), "edited")
+        self.use_op()
+        KD.STORE.op.store("api", "old-fixture")
+        for how in ("request", "put"):
+            with self.subTest(how=how, vault="1password"):
+                saved, said = self.save(how, "api", between=lambda: self.edit_op(self.edited))
+                self.assertFailed(how, "api", saved)
+                self.assertIn("api changed while keydrop was saving it. Nothing was replaced.", said)
+                self.assertNotIn("unchecked copy", said)
+                self.assertEqual(self.op_items(), [("api", "edited")])
+
+    @staticmethod
+    def edited(items):
+        """Someone edits the first item in the 1Password app."""
+        items[0]["version"] += 1
+        items[0]["fields"][0]["value"] = "edited"
+
+    def test_a_replace_keeps_an_old_item_that_changed_before_its_delete(self):
+        """Edited once the new item is made, so every check before that passed."""
+        self.use_op()
+        for how in ("page", "request", "put"):
+            for stuck in (False, True):   # op can't take the new item back
+                KD.STORE.op.store("api", "old-fixture")
+                old, asked = self.op_id("api"), []
+
+                def hook(cmd, call):
+                    if cmd[1:3] == ["item", "delete"]:
+                        asked.append(cmd[3])
+                        if stuck:
+                            return self.fails("exit", cmd)
+                    r = call()
+                    if cmd[1:3] == ["item", "create"]:
+                        self.edit_op(self.edited)
+                    return r
+                with self.subTest(how=how, stuck=stuck):
+                    saved, said = self.save(how, "api", hook)
+                    self.assertFailed(how, "api", saved)
+                    self.assertIn("api changed while keydrop was saving it. Nothing was replaced.", said)
+                    self.assertEqual("may still have saved an unchecked copy of api" in said, stuck)
+                    self.assertNotIn(old, asked)
+                    self.assertEqual(self.op_items(), [("api", "edited")] + [("api", "new-fixture")] * stuck)
+                self.edit_op(lambda items: items.clear())
+
+    def test_an_old_item_that_changed_after_a_failed_delete_is_kept_too(self):
+        """op may still carry out the first delete, so the new item stays."""
+        self.use_op()
+        KD.STORE.op.store("api", "old-fixture")
+        asked = []
+
+        def hook(cmd, call):
+            if cmd[1:3] == ["item", "delete"]:
+                asked.append(cmd[3])
+                self.edit_op(self.edited)
+                return self.fails("timeout", cmd)
+            return call()
+        saved, said = self.save("page", "api", hook)
+        self.assertFalse(saved)
+        self.assertIn("api was stored, but the old one changed in 1Password before it was deleted, so it was kept.", said)
+        self.assertEqual(self.log_events()[-1], ("api", "vault rotate " + OLD_COPY))
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(self.op_items(), [("api", "edited"), ("api", "new-fixture")])
+
+    def test_an_old_item_that_cannot_be_checked_is_not_deleted(self):
+        self.use_op()
+        for fails in ("exit", "timeout", "undecodable"):
+            KD.STORE.op.store("api", "old-fixture")
+            old, asked = self.op_id("api"), []
+
+            def hook(cmd, call):
+                if cmd[1:3] == ["item", "delete"]:
+                    asked.append(cmd[3])
+                return self.fails(fails, cmd) if cmd[1:4] == ["item", "get", old] else call()
+            with self.subTest(fails=fails):
+                saved, said = self.save("page", "api", hook)
+                self.assertFalse(saved)
+                self.assertIn("api was stored, but 1Password didn't confirm deleting the old one", said)
+                self.assertEqual(asked, [])
+                self.assertEqual(self.op_items(), [("api", "old-fixture"), ("api", "new-fixture")])
+
+                # The list leaves it out as well. Only op saying no counts as gone.
+                self.edit_op(lambda items: items.pop())
+
+                def unlisted(cmd, call):
+                    r = hook(cmd, call)
+                    if cmd[1:3] == ["item", "list"] and len(self.op_items()) > 1:
+                        r.stdout = json.dumps([i for i in json.loads(r.stdout) if i["id"] != old])
+                    return r
+                saved, said = self.save("page", "api", unlisted)
+                self.assertEqual(saved, fails == "exit", said)
+                self.assertEqual(asked, [])
+            self.edit_op(lambda items: items.clear())
+
+    def test_an_old_item_someone_deleted_during_the_save_is_no_trouble(self):
+        self.use_op()
+        KD.STORE.op.store("api", "old-fixture")
+
+        def hook(cmd, call):
+            r = call()
+            if cmd[1:3] == ["item", "create"]:
+                self.edit_op(lambda items: items.pop(0))
+            return r
+        self.assertTrue(self.save("page", "api", hook)[0])
+        self.assertEqual(self.op_items(), [("api", "new-fixture")])
+
+    def test_an_old_item_without_a_version_is_not_replaced(self):
+        self.use_op()
+        KD.STORE.op.store("api", "old-fixture")
+        with self.op_lists(lambda out, _: json.dumps(
+                [{k: v for k, v in i.items() if k != "version"} for i in json.loads(out)])) as writes:
+            r = self.act(R.make_page("vault"), "rotate", name="api", value="new-fixture")
+        self.assertEqual((r.status, writes), (500, []))
+        self.assertIn("gives api no version", KD.html.unescape(r.text))
+        self.assertEqual(self.op_items(), [("api", "old-fixture")])
+
+    def test_a_replace_stops_if_the_next_list_leaves_the_item_out(self):
+        """The first list of the save, after the one the item was found in."""
+        self.use_op()
+        KD.STORE.op.store("api", "old-fixture")
+        KD.STORE.op.store("other", "o-fixture")
+        for how in ("page", "request", "put"):
+            for blank in (False, True):
+                saving, writes = [], []
+
+                def hook(cmd, call):
+                    r = call()
+                    if cmd[1:3] == ["item", "list"] and saving:
+                        saving.clear()
+                        r.stdout = "" if blank else json.dumps([i for i in json.loads(r.stdout) if i["title"] != "api"])
+                    if cmd[1:3] in (["item", "create"], ["item", "delete"]):
+                        writes.append(cmd[2])
+                    return r
+                with self.subTest(how=how, blank=blank):
+                    saved, said = self.save(how, "api", hook, between=lambda: saving.append(1))
+                    self.assertFailed(how, "api", saved)
+                    self.assertIn("api was found in 1Password, but its list doesn't show it now. Nothing was replaced.",
+                                  said)
+                    self.assertEqual((saving, writes), ([], []))
+                    self.assertEqual(self.op_items(), [("api", "old-fixture"), ("other", "o-fixture")])
+
+    def test_a_keychain_rotate_stops_if_the_list_leaves_the_item_out(self):
+        self.in_keychain("local")
+        with self.keychain_hides("local"):
+            r = self.act(R.make_page("vault"), "rotate", name="local", value="new-fixture")
+        self.assertEqual(r.status, 500)
+        self.assertIn("local was found in the keychain, but its list doesn't show it now. Nothing was replaced.",
+                      KD.html.unescape(r.text))
+        self.assertEqual(KD.keychain_get("local"), "old-fixture")
+
+    def test_a_new_item_never_listed_needs_more_than_ops_word_to_be_gone(self):
+        """No list shows the new item. op exits 0 for its delete without doing
+        it, or does it and then can't be asked about the ID."""
+        self.use_op()
+        for claims in (True, False):
+            deletes = []
+
+            def hook(cmd, call):
+                if cmd[1:3] == ["item", "delete"]:
+                    deletes.append(cmd[3])
+                if cmd[1:3] == ["item", "get"] and deletes and not claims:
+                    return self.fails("timeout", cmd)
+                r = call()
+                if cmd[1:3] == ["item", "list"]:
+                    r.stdout = "[]"
+                return r
+            with self.subTest(claims=claims):
+                self.op_mode(lie=True, claim=claims)
+                saved, said = self.save("page", "fresh", hook)
+                self.op_mode()
+                self.assertFailed("page", "fresh", saved)
+                self.assertTrue(deletes)
+                self.assertIn("1Password may still have saved an unchecked copy of fresh. Look in 1Password for an item "
+                              "named fresh before trying again.", said)
+                self.assertEqual(self.op_items(), [("fresh", "something else")] if claims else [])
+            self.edit_op(lambda items: items.clear())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -904,7 +904,8 @@ confirm without one, with one for another name, used twice, or for an item
 written since or now read from another vault is refused with 409 and deletes
 nothing. The page says that nothing was deleted and what to do next. The
 delete itself goes to that vault, and takes that revision or nothing. A
-rotate writes to the vault the item was found in. An item without a
+rotate writes to the vault the item was found in, and replaces nothing if
+that vault's next list leaves the item out. An item without a
 revision must be rotated before it can be deleted.
 
 ## 8. Vault adapters
@@ -1132,10 +1133,11 @@ the worked example for each check, listed in the last column.
 | C-34 | Home: the owner's strike-eligible wrong token or method gets S-BAD-LINK with the strike count, and the locking strike says it locked; strangers, requests without Fetch Metadata and auto-fetch paths still get S-REFUSED | 7.2, I10 | `test_bad_link`, `test_lockout` |
 | C-35 | Each autofill type renders exactly its fields with the tokens in 5.7 and no no-save attributes, stores and reads back each field, and is refused until policy names it; other types keep the no-save attributes | 5.7, 7.3 | `keydrop-autofill-test` |
 | C-36 | With a second vault set up, a new name goes there, a failed write there reports failure and leaves nothing in the first vault, and the access token is in no argv, log or state file, and `get` and `run` refuse its item, whatever prefix or item name the environment sets | I5, I6, 8.2 | `keydrop-autofill-test` |
-| C-37 | With a second vault set up:<br>- A create there that takes effect but times out, fails or is cancelled (a page, or `put` ended by SIGTERM, SIGHUP or SIGINT) leaves no second item, or the error says one may be there. For a cancelled page the log says it, in fixed words.<br>- A page cancelled once the value is saved, even by two different signals, still records the item, its note and that it was stored.<br>- A replace whose old item may be left is reported and logged as stored, not as a failure. It never deletes a verified new item, whatever the old one's delete reports, and the item's recorded type is the new one's.<br>- A page cancelled during a delete logs what became of the item.<br>- A delete is checked, whether it failed or reported success. If the item is gone, it is logged as deleted and its records are cleared. If that can't be told, as with an empty or unreadable answer, it is logged as not confirmed.<br>- One list entry that can't be read doesn't stop the delete of another item. The page and log then say that entry is there, and the records are kept.<br>- An entry with a blank title, with neither keydrop's tag nor one nested under it, or with a write tag but not keydrop's counts as one that can't be read.<br>- A delete that was never sent says nothing was deleted.<br>- A confirmed delete takes only the items, and from the vault, that its screen showed. If either changed, it says nothing was deleted.<br>- A replace writes to the vault the item was found in, even if a later lookup doesn't find it there.<br>- A failed save deletes only an item that shows that save's own tag, even if `op` gave another item's ID. If no answer shows the tag, the error says a copy may be there, and gives its name.<br>- An item deleted during a save counts as gone only if a later list lacks it, whatever `op` reported.<br>- An answer that can't be decoded, nests too deeply, or has an ID, tags, label or value of the wrong type is a failure with a page and a log line, and the first vault's items still show. So is an answer from the first vault's tool that can't be decoded, and the vault page still opens.<br>- An add replaces no item in either vault when a lookup fails.<br>- An empty answer before a save leads to no second item with that name and replaces nothing. The first save into an empty vault works whether its list is `[]` or empty.<br>- A save or delete that worked but whose records couldn't be written is reported and logged as that, not as a failure.<br>- Clearing several items with one name never leaves only an older one.<br>- An outage there neither hides nor blocks deleting the first vault's items. | I6, 8.1 | `keydrop-autofill-test` |
+| C-37 | With a second vault set up:<br>- A create there that takes effect but times out, fails or is cancelled (a page, or `put` ended by SIGTERM, SIGHUP or SIGINT) leaves no second item, or the error says one may be there. For a cancelled page the log says it, in fixed words.<br>- A page cancelled once the value is saved, even by two different signals, still records the item, its note and that it was stored.<br>- A replace whose old item may be left is reported and logged as stored, not as a failure. Once the old one's delete has been asked for, it never deletes a verified new item, whatever that delete reports, and the item's recorded type is the new one's.<br>- A page cancelled during a delete logs what became of the item.<br>- A delete is checked, whether it failed or reported success. If the item is gone, it is logged as deleted and its records are cleared. If that can't be told, as with an empty or unreadable answer, it is logged as not confirmed.<br>- One list entry that can't be read doesn't stop the delete of another item. The page and log then say that entry is there, and the records are kept.<br>- An entry with a blank title, with neither keydrop's tag nor one nested under it, or with a write tag but not keydrop's counts as one that can't be read.<br>- A delete that was never sent says nothing was deleted.<br>- A confirmed delete takes only the items, and from the vault, that its screen showed. If either changed, it says nothing was deleted.<br>- A replace writes to the vault the item was found in, even if a later lookup doesn't find it there. If that vault's next list leaves the item out, nothing is replaced.<br>- A request or `put` replaces only the revision it checked, in either vault. An old item in the second vault that changes after the new one is made, but before its delete, is kept, and the new one is taken back or the error says a copy may be there. One that can't be checked then isn't deleted.<br>- A failed save deletes only an item that shows that save's own tag, even if `op` gave another item's ID. If no answer shows the tag, the error says a copy may be there, and gives its name. If no list ever showed the item, its delete reporting success isn't proof that it is gone.<br>- An item deleted during a save counts as gone only if a later list lacks it, whatever `op` reported.<br>- An answer that can't be decoded, nests too deeply, or has an ID, tags, label or value of the wrong type is a failure with a page and a log line, and the first vault's items still show. So is an answer from the first vault's tool that can't be decoded, and the vault page still opens.<br>- An add replaces no item in either vault when a lookup fails.<br>- An empty answer before a save leads to no second item with that name and replaces nothing. The first save into an empty vault works whether its list is `[]` or empty.<br>- A save or delete that worked but whose records couldn't be written is reported and logged as that, not as a failure.<br>- Clearing several items with one name never leaves only an older one.<br>- An outage there neither hides nor blocks deleting the first vault's items. | I6, 8.1 | `keydrop-autofill-test` |
 | C-38 | With a second vault named but its access token missing, a save that goes to the first vault instead says so, and the vault page says the second one's items are missing; a failed read in the first vault never returns the second one's value for that name; an item in the second vault with two filled-in fields of one name is an error, not a guess; no error quotes a field name from there that doesn't match the field id pattern | I6, 8.1 | `keydrop-autofill-test` |
 | C-39 | A card's `network` is right at both ends of every range in 5.7, is `Other` outside them without refusing the card, sets the length of `csc`, reads back from every vault, is refused when a form sends it, and a stored one that isn't a name in 5.7 is refused without being quoted, also when the item's type record is missing; the network and last four digits are in the reply to the submit that stored the card and in no header, title, log, state file, `list`, later page or vault page | I5, I8, 5.7 | `keydrop-autofill-test` |
 | C-40 | Each autofill form submits and stores without its script; every spelling in 5.7 is stored in its one form and other countries' values as typed; a refused submit has every error beside its field and no typed value. The script stops nothing the server would take. The script's bytes are the same for every request and match the policy's hash, every other page has no script and the plain policy, and typed, pasted, edited and autofilled input all end up formatted with the cursor in place. The script gives the end time in the phone's own zone, also where the UTC date is already the next day; without it, every page gives the time with its zone | 5.7, 7.1, 7.3 | `keydrop-autofill-test` |
+| C-41 | In a vault where a write replaces the old value at once (the keychain), a save whose list fails before the write changes nothing and says so. One that fails after the write has started, whether at the write's own answer or in the read-back, says the new value may have been saved and to check the item, unless the old value is read back unchanged | I6, 8.1 | `keydrop-autofill-test` |
 
 ### 10.3 Manual round trip
 
@@ -1279,9 +1281,9 @@ The reference differs from the spec in the following ways.
   one known just by the ID `op` gave, nor the item being replaced. `op`'s exit
   status can't tell a refusal from a lost answer, so unless that item is found
   and deleted the error says `1Password may still have saved an unchecked copy of
-  <name>. Look in 1Password for an item named <name> before trying again.` A new
-  item is never deleted once verified, so a replace whose delete
-  isn't confirmed can leave both. The request page then says `Stored, but the old
+  <name>. Look in 1Password for an item named <name> before trying again.` A
+  verified new item is never deleted once `op` has been asked to delete the old
+  one, so a replace whose delete isn't confirmed can leave both. The request page then says `Stored, but the old
   copy may still be there. Tell whoever sent you the link.`, the vault page and
   `put` say `<name> was stored, but 1Password didn't confirm deleting the old
   one`, and the log says `stored, but the old copy may remain`. The pages answer
@@ -1455,10 +1457,46 @@ The reference differs from the spec in the following ways.
   a copy may be there if it can't confirm that it's gone. An item that
   turns up after the caller found the name free is never replaced, in either
   vault: in the keychain, such a write leaves out `-U`, so `security` refuses it.
+- **Replaces.** A save is told which vault the item was found in, and for
+  `request` and `put --replace` the revision that was checked. Each vault lists
+  its items just before it writes. If that list leaves the item out, or is blank, the
+  save stops with `<name> was found in <vault>, but its list doesn't show it now.
+  Nothing was replaced. Try again.` If it shows another revision, the save stops with
+  `<name> changed while keydrop was saving it. Nothing was replaced.` In
+  1Password, each time before the reference asks `op` to delete the old item, it gets
+  that item by ID and compares its version with the one listed before the
+  create. If it changed before any delete was asked for, the new item is taken back and
+  the error is the same, plus the warning about a copy if that can't be
+  confirmed. If it changed after a delete that didn't take, both are kept and the
+  error says so. If the get gives no readable answer, the old item isn't deleted, and
+  the save ends as stored with an old copy that may remain. It counts as gone
+  without a delete only if `op` exits with an error for its ID and a list lacks it.
+  An item listed with no version isn't replaced. A change made outside keydrop
+  between the last check and the delete, or the keychain write, isn't seen. A
+  rotate on the vault page hands over no revision, so only a change after the
+  save's own first list is noticed, and only in 1Password.
+- **Keychain saves.** `security -U` overwrites the old value for good, and the
+  read-back needs `dump-keychain`. So the reference lists the keychain first, and if
+  that fails it stops with `The keychain couldn't be listed, so nothing was
+  changed.` After the write has started, only the refusal of a duplicate means
+  that nothing was saved. After any other failure, or an answer that can't be
+  decoded, the reference reads the item again. If the list entry is the same as before and the
+  value isn't the new one, the error ends with `The old value of <name> is still
+  there.` Otherwise it ends with `The new value of <name> may have been saved. Check
+  <name> before trying again.` That is also what a failed add says, as it has no
+  old value to find. All of these are logged as `failed`.
 - **Deletes during a save.** After `op` is asked to delete the old item of a
   replace, or a new item that is being taken back, the item counts as gone only
   once a list that isn't blank lacks its ID and has no entry without a readable ID
-  that wasn't there before the save. Otherwise the error says a copy may be there.
+  that wasn't there before the save. If no list ever showed the new item, the delete
+  must also have reported success, and `op` must exit with an error when asked for that ID
+  afterwards; a timeout or an unreadable answer doesn't count. Otherwise the error says a
+  copy may be there.
+- **Letter case of the tag.** The reference compares tags exactly, so an entry
+  tagged `Keydrop` but not `keydrop` can't be read under the rule above. Whether
+  `op item list --tags` ignores letter case, and so lists such an item, is
+  unchecked. If it does, one such item makes every 1Password delete end with
+  the message about an entry keydrop can't read, until its tag is changed.
 - **Answers that can't be read.** Output from `op` that isn't UTF-8 is a failed
   call, whatever its exit status. So is JSON the reference has to read that has the
   wrong shape or nests more than 50 deep, such as an item whose ID, tags, label or
@@ -1466,8 +1504,7 @@ The reference differs from the spec in the following ways.
   a value may be left out. A blank list is handled as above, and
   what a delete prints isn't used. Output from `security` that isn't UTF-8 is a failed
   call too. If the failed call was the delete itself, the keychain is asked whether the
-  item is gone, as above. If it was the write itself, the page says
-  `Couldn't store <name>.`, though the value may have been saved. A vault page
+  item is gone, as above. If it came during a save, see **Keychain saves**. A vault page
   that can't list 1Password shows the keychain's items
   and logs `1Password couldn't be listed`, once until a list works again. One that
   can't list the keychain opens with no items and `Couldn't read the keychain.`, and logs
