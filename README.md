@@ -491,8 +491,9 @@ What changes:
   copy, the page and `put` say the new value was stored, and the log says
   `stored, but the old copy may remain`. The new value is the one to use. Delete
   the older copy in 1Password only if `keydrop get <name>` or `keydrop run <name>`
-  fails with `1Password has more than one item named <name>`. If 1Password shows
-  only one item with that name, delete nothing: it's the new one.
+  fails with `1Password has more than one item named <name>`. For any other
+  error, try again later. If 1Password shows only one item with that name, delete
+  nothing: it's the new one.
 - After most failed saves keydrop can't be sure 1Password kept nothing, so the
   error says a copy may still turn up. Check the vault page before trying again.
 - If `put` is stopped by SIGTERM, SIGHUP or Ctrl-C, it first takes back an item
