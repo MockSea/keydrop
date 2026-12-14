@@ -584,6 +584,75 @@ class StopOnAFullDisk(PageTest):
                     self.assertIn("the home page is stopped, but the stop wasn't saved", err.getvalue())
                     self.assertNotIn("flag set", err.getvalue())
 
+    @contextlib.contextmanager
+    def refused(self, *what):
+        """chmod, or opening lock files (all of them, or one by name), fails."""
+        real_open = KD.os.open
+
+        def no_chmod(*args, **kw):
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+        def no_open(path, flags, *args, **kw):
+            if str(path).startswith(KD.STATE_DIR) and any(str(path).endswith(w) for w in what):
+                raise OSError(errno.EIO, "Input/output error")
+            return real_open(path, flags, *args, **kw)
+        with patch.object(KD.os, "open", no_open), \
+                patch.object(KD.os, "chmod", no_chmod if "chmod" in what else KD.os.chmod):
+            yield
+
+    def test_stop_works_when_the_folder_or_a_lock_cannot_be_changed(self):
+        pid = 999999
+        for what, saved in ((("chmod",), True), (("serve.lock",), True), (("home.lock",), False),
+                            (("chmod", ".lock"), False)):
+            with self.subTest(what):
+                self.reset()
+                self.state.update(route(KD.HOME_PORT))
+                KD.ledger_set(KD.HOME_PORT, {"local": KD.HOME_PORT, "plain_http": False, "created": time.time()})
+                KD.write_pending({"id": "0000000b", "name": KD.HOME, "kind": "home", "pid": pid,
+                                  "tailnet_port": KD.HOME_PORT, "local_port": KD.HOME_PORT, "plain_http": False,
+                                  "created": time.time(), "expires": None})
+                killed, out, err = [], io.StringIO(), io.StringIO()
+                with self.refused(*what), patch.object(KD, "alive", lambda p: p == pid and not killed), \
+                        patch.object(KD.os, "kill", lambda p, s: killed.append((p, s))), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = KD.main(["home", "--stop", "--force"])
+                self.assertEqual(killed, [(pid, KD.signal.SIGTERM)])
+                self.assertEqual(self.state, {}, "the route is taken down")
+                self.assertEqual(bool(KD.read_home().get("stopped")), saved)
+                self.assertEqual(code, 0 if saved else 1)
+                self.assertEqual("the stop wasn't saved" in err.getvalue(), not saved)
+
+    def test_stop_takes_the_route_down_when_the_records_cannot_be_read(self):
+        self.state.update(route(KD.HOME_PORT))
+        out = io.StringIO()
+        with patch.object(KD.os, "listdir", side_effect=PermissionError(errno.EACCES, "Permission denied")), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(KD.main(["home", "--stop", "--force"]), 0)
+        self.assertEqual(self.state, {})
+
+    def test_a_page_takes_its_route_down_without_the_lock(self):
+        srv = types.SimpleNamespace(refusal=lambda: None, listen=lambda: None, server_close=lambda: None,
+                                    deadline=time.monotonic() + 60)
+        rec = {"id": "cafef00f", "name": "no-lock", "pid": os.getpid(), "tailnet_port": PORT, "local_port": PORT,
+               "plain_http": False, "created": time.time(), "expires": time.time() + 60}
+        self.state.update(route(PORT))
+        locked = self.refused("serve.lock")
+        started = []
+
+        def done(srv, deadline):
+            locked.__enter__()
+            started.append(1)
+            return "stored"
+        try:
+            with patch.object(KD, "serve_on"), patch.object(KD, "run_until_done", done), \
+                    patch.object(KD.signal, "signal"):
+                self.assertEqual(KD.serve_child(srv, rec, os.open(os.devnull, os.O_WRONLY)), "stored")
+        finally:
+            if started:
+                locked.__exit__(None, None, None)
+        self.assertEqual(self.state, {})
+        self.assertNotIn("no-lock", [r["name"] for r in KD.read_pending()])
+
     def test_stop_with_neither_the_flag_nor_the_route_confirmed(self):
         err = io.StringIO()
         with full_disk("write"), patch.object(KD, "serve_status", return_value=None), \
@@ -649,6 +718,60 @@ class StopOnAFullDisk(PageTest):
                 self.assertEqual("the stop couldn't be saved" in said, not saved)
                 self.assertEqual("the stop couldn't be saved" in err, not saved)
                 self.assertEqual(self.state, {}, "the route is taken down")
+
+
+class Cancel(PageTest):
+    """keydrop cancel against a process that stands in for the page's."""
+
+    def page(self, name, code):
+        p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+        alive = patch.object(KD, "alive", lambda pid: pid == p.pid and p.poll() is None)
+        alive.start()
+        self.addCleanup(alive.stop)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        p.stdout.readline()   # its signal handling is in place
+        rec = {"id": "cafe0043", "name": name, "kind": "vault" if name == KD.VAULT else "request", "pid": p.pid,
+               "tailnet_port": PORT, "local_port": PORT, "plain_http": False, "created": time.time(),
+               "expires": time.time() + 60}
+        KD.write_pending(rec)
+        self.addCleanup(KD.drop_pending, rec)
+        return p, rec
+
+    def cancel(self, name, listening=True):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(KD, "keydrop_listening", return_value=listening), patch.object(KD, "CANCEL_WAIT", 0.5,
+                          create=True), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = KD.main(["cancel", name])
+        return code, out.getvalue(), err.getvalue()
+
+    BUSY = "import signal, time\nsignal.signal(15, lambda *a: None)\nprint(1, flush=True)\nwhile 1: time.sleep(1)"
+
+    def test_cancel_says_when_the_page_is_still_finishing_a_change(self):
+        for name in ("busy-page", KD.VAULT):
+            with self.subTest(name):
+                p, rec = self.page(name, self.BUSY)
+                asked = "vault" if name == KD.VAULT else name
+                code, out, err = self.cancel(asked)
+                self.assertEqual((code, out), (0, ""))
+                self.assertIn(f"the page for {asked} is still finishing a change, so its route is still up", err)
+                p.kill()
+                p.wait()
+                KD.drop_pending(rec)
+
+    def test_cancel_says_when_the_route_is_not_confirmed_gone(self):
+        self.page("half-closed", self.BUSY)
+        code, _, err = self.cancel("half-closed", listening=False)
+        self.assertEqual(code, 0)
+        self.assertIn("the page for half-closed has stopped, but its route isn't confirmed gone", err)
+
+    def test_cancel_is_quiet_once_the_page_has_closed(self):
+        path = os.path.join(KD.PENDING_DIR, "cafe0043.json")
+        self.page("tidy", "import os, signal, time\ndef end(*a):\n os.unlink(%r)\n os._exit(0)\n"
+                          "signal.signal(15, end)\nprint(1, flush=True)\nwhile 1: time.sleep(1)" % path)
+        self.assertEqual(self.cancel("tidy"), (0, "", ""))
+        self.assertEqual(self.cancel("tidy"), (1, "", "keydrop: nothing pending for tidy\n"))
 
 
 # ---------- 4. High: operations not pinned to the login keychain ----------

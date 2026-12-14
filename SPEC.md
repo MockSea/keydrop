@@ -444,7 +444,8 @@ inputs carry the `autocomplete` token below instead of the no-save attributes
   `Other`, and never a reason to refuse a card. Someone with the vault could type
   any `network` there, so a read refuses one that isn't a name in this table, and
   the error doesn't quote it. The same check covers an item whose type isn't
-  recorded, as that item may be a card.
+  recorded, as that item may be a card. The error then says how to record the
+  type, for a card and for an item with a `network` field of its own.
 
   | `network` | First digits |
   |---|---|
@@ -482,7 +483,7 @@ are part of the contract so that one skill can drive any implementation.
 | `get <name> [--field F]` | prints one value on stdout, adding a newline only when stdout is a terminal; a value's own trailing newlines are kept |
 | `list` | prints names, types and times; never values |
 | `status` | prints pending requests and sessions |
-| `cancel <name>` | ends a pending request (`cancel vault` ends all pending vault sessions in the configured state directory) |
+| `cancel <name>` | ends a pending request (`cancel vault` ends all pending vault sessions in the configured state directory); says so on stderr if the page is still finishing a change and its route is still up |
 | `config` | prints settings in effect, including policy and chosen adapters |
 | `vault [--ttl D]` | OPTIONAL. opens a vault session |
 | `home [--new-link \| --stop \| --unlock]` | OPTIONAL. the always-on page |
@@ -1128,7 +1129,7 @@ the worked example for each check, listed in the last column.
 | C-34 | Home: the owner's strike-eligible wrong token or method gets S-BAD-LINK with the strike count, and the locking strike says it locked; strangers, requests without Fetch Metadata and auto-fetch paths still get S-REFUSED | 7.2, I10 | `test_bad_link`, `test_lockout` |
 | C-35 | Each autofill type renders exactly its fields with the tokens in 5.7 and no no-save attributes, stores and reads back each field, and is refused until policy names it; other types keep the no-save attributes | 5.7, 7.3 | `keydrop-autofill-test` |
 | C-36 | With a second vault set up, a new name goes there, a failed write there reports failure and leaves nothing in the first vault, and the access token is in no argv, log or state file, and `get` and `run` refuse its item, whatever prefix or item name the environment sets | I5, I6, 8.2 | `keydrop-autofill-test` |
-| C-37 | With a second vault set up, a create there that takes effect but times out, fails or is cancelled (a page, or `put` ended by SIGTERM, SIGHUP or SIGINT) leaves no second item, or the error says one may be there (for a cancelled page, the log does, in fixed words); a page cancelled once the value is saved, even by two different signals, still records it, its note and that it was stored; a replace whose old item may be left is reported and logged as stored, not as a failure; a page cancelled during a delete logs what became of the item; a delete that failed is checked, and is logged as deleted, with its records cleared, if the item is gone, and as not confirmed if that can't be told, which includes an empty or unreadable answer; a save or delete that worked but whose records couldn't be written is reported and logged as that, not as a failure; clearing several items with one name never leaves only an older one; a replace never deletes a verified new item, whatever the old one's delete reports, and the item's recorded type is the new one's; an outage there neither hides nor blocks deleting the first vault's items | I6, 8.1 | `keydrop-autofill-test` |
+| C-37 | With a second vault set up, a create there that takes effect but times out, fails or is cancelled (a page, or `put` ended by SIGTERM, SIGHUP or SIGINT) leaves no second item, or the error says one may be there (for a cancelled page, the log does, in fixed words); a page cancelled once the value is saved, even by two different signals, still records it, its note and that it was stored; a replace whose old item may be left is reported and logged as stored, not as a failure; a page cancelled during a delete logs what became of the item; a delete that failed is checked, and is logged as deleted, with its records cleared, if the item is gone, and as not confirmed if that can't be told, which includes an empty or unreadable answer, also after a delete that reported success; one list entry that can't be read doesn't stop the delete of another item; a delete that was never sent says nothing was deleted; an empty answer before a save leads to no second item with that name and replaces nothing, and the first save into an empty vault works whether its list is `[]` or empty; a save or delete that worked but whose records couldn't be written is reported and logged as that, not as a failure; clearing several items with one name never leaves only an older one; a replace never deletes a verified new item, whatever the old one's delete reports, and the item's recorded type is the new one's; an outage there neither hides nor blocks deleting the first vault's items | I6, 8.1 | `keydrop-autofill-test` |
 | C-38 | With a second vault named but its access token missing, a save that goes to the first vault instead says so, and the vault page says the second one's items are missing; a failed read in the first vault never returns the second one's value for that name; an item in the second vault with two filled-in fields of one name is an error, not a guess; no error quotes a field name from there that doesn't match the field id pattern | I6, 8.1 | `keydrop-autofill-test` |
 | C-39 | A card's `network` is right at both ends of every range in 5.7, is `Other` outside them without refusing the card, sets the length of `csc`, reads back from every vault, is refused when a form sends it, and a stored one that isn't a name in 5.7 is refused without being quoted, also when the item's type record is missing; the network and last four digits are in the reply to the submit that stored the card and in no header, title, log, state file, `list`, later page or vault page | I5, I8, 5.7 | `keydrop-autofill-test` |
 | C-40 | Each autofill form submits and stores without its script; every spelling in 5.7 is stored in its one form and other countries' values as typed; a refused submit has every error beside its field and no typed value. The script stops nothing the server would take. The script's bytes are the same for every request and match the policy's hash, every other page has no script and the plain policy, and typed, pasted, edited and autofilled input all end up formatted with the cursor in place. The script gives the end time in the phone's own zone, also where the UTC date is already the next day; without it, every page gives the time with its zone | 5.7, 7.1, 7.3 | `keydrop-autofill-test` |
@@ -1339,7 +1340,9 @@ The reference differs from the spec in the following ways.
 - **Home stop.** The Stop button writes the stop flag, then answers, before
   teardown. If the flag can't be written, the page answers 500, says so and still
   ends; `home --stop` still ends the process and tries to remove the route, then
-  says the stop wasn't saved and exits 1. The serving
+  says the stop wasn't saved and exits 1. It does the same when the state
+  folder's permissions can't be set or a lock file can't be opened. A page's own
+  teardown goes ahead without the route lock too. The serving
   process checks route removal but exits 0 even when it cannot confirm it.
   `home --stop` also checks the route directly. It removes a route to the
   home backend on the same port in the mode recorded in `home.json`
@@ -1408,13 +1411,27 @@ The reference differs from the spec in the following ways.
 - **Deletes that fail.** When a delete fails or times out, the reference asks the
   same vault whether the item is still there: 1Password up to three times over
   three seconds, as a delete can land late, plus however long `op` takes to
-  answer. From 1Password, only a JSON list in which every entry can be read, and
-  the item isn't one, means gone; `[]` is such a list and a blank answer isn't.
+  answer. From 1Password, only a JSON list without the item means gone; `[]` is
+  such a list and a blank answer isn't. Each entry needs a readable ID, title and
+  tags, unless the same entry was already unreadable before the delete. A delete
+  that reports success is checked the same way. A delete that stops before
+  anything is sent says `nothing was deleted` and logs `delete failed`. A name in
+  both vaults goes from the keychain only; if 1Password then can't say whether it
+  has one, the page says it couldn't be checked.
   Gone counts as deleted, and the item's records are cleared. Still there says `Couldn't delete <name>.` and logs `delete failed`.
   If the vault can't say, the page says `<vault> didn't confirm deleting <name>,
   so it may or may not be there.`, the log says `delete not confirmed`, and the
   records are kept. The page answers 500 to a delete that failed or wasn't
   confirmed.
+- **Saves after a blank list.** `op` may print `[]` or nothing for an empty
+  vault; which isn't known. If the list before a save is blank, the reference
+  creates the item, then lists again, up to three times over three seconds,
+  until the list shows it. If another item has that name, or no list
+  shows the new one, it deletes the new one by ID and the save fails. An item that
+  turns up after the caller found the name free is never replaced.
+- **Cancel.** `cancel` waits up to three seconds for the page to close, then says
+  on stderr if it is still finishing a change, or if its route isn't confirmed
+  gone. It exits 0 either way, as the page has the signal.
 - **Records that can't be written.** If the value is saved and its type, note,
   dates or `stored` log line then can't be written, the request page says
   `Stored, but its records weren't. Tell whoever sent you the link.`, the vault

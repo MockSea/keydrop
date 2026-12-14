@@ -239,6 +239,11 @@ button, after five bad requests or 400 requests (counted as for `request`),
 or when its serve route disappears. `keydrop cancel vault` ends all pending
 vault sessions in the configured state directory.
 
+`keydrop cancel` waits up to three seconds for the page to close. A page that has
+started a change finishes it first. If it is still doing that, `cancel` says so on
+stderr and that the route is still up, and still exits 0. `keydrop status` lists
+the page until it has closed.
+
 ### Storing a value from this machine
 
 `request` is for a value a person has. When the tool or agent on the Mac makes
@@ -442,7 +447,9 @@ Express, 3 for the other named networks, and either for `Other`.
   that field without showing what it says. Rotate the card to set it again.
   The same goes for a field named `network` on any item whose type isn't
   recorded on this Mac, since it may be a card. If it is one, save it again with
-  `keydrop request <name> --type card`.
+  `keydrop request <name> --type card`. If it isn't, save it again with its own
+  fields, `keydrop request <name> --schema <file.json>`, and `network` can then be
+  read.
 
 A phone matches a saved login to the page's own website, which is keydrop's,
 so it can't suggest the right one. The login page says to open the passwords
@@ -508,11 +515,19 @@ What changes:
   `stored, but the old copy may remain`, or `stored, but its records weren't`.
 - If a delete fails or times out, keydrop checks whether the item is still there.
   If it's gone, its note and rotate-by date are cleared and the log says
-  `deleted`. For 1Password, only a list that can be read in full, without the
-  item, counts as gone; a blank or unreadable answer doesn't. If it's still there,
+  `deleted`. For 1Password, only a list without the item counts as gone; a blank
+  or unreadable answer doesn't. If it's still there,
   the log says `delete failed`; 1Password can still finish a slow delete after
   that. If keydrop can't tell, the page says so, the log says `delete not
   confirmed`, and the note and date are kept.
+- If keydrop can't read one entry in 1Password's list, such as an item with no
+  title, you can still delete the others. An item whose name shows but that
+  can't be read otherwise has to be fixed or deleted in 1Password.
+- If a delete stops before 1Password is asked to delete anything, the page says
+  nothing was deleted.
+- If 1Password gives a blank answer when keydrop checks whether a name is taken,
+  keydrop saves the item and then checks the list again. If the name turns out to
+  be taken, it removes the new item, keeps the old one, and says the save failed.
 - A page cancelled during a delete finishes the delete first. The log then says
   `deleted`, `delete failed`, `delete not confirmed`, or `deleted, but its
   records weren't`.
@@ -864,11 +879,11 @@ button sends its "Stopped" page before teardown starts, and
 the `keydrop home` process exits 0 after a Stop even if removing the route
 failed. The pending record stays marked `teardown_failed` and a later
 reap retries. Run `keydrop home --stop` to confirm.
-The flag lives in the state directory. If it can't be written (a full disk,
-say), keydrop still stops the page and tries to remove its route, but the page may
+The flag lives in the state directory. If it can't be written (a full disk, or
+a folder or lock file that can't be changed or opened), keydrop still stops the page and tries to remove its route, but the page may
 start again by itself, at the next login for example. The Stop button's page
-then says the stop couldn't be saved, and `--stop` says so and exits 1. Free up
-space and run `keydrop home --stop` again.
+then says the stop couldn't be saved, and `--stop` says so and exits 1. Fix the
+cause and run `keydrop home --stop` again.
 
 Keep `KEYDROP_*` overrides unset in
 both the job and your shell so both processes use the same configuration.
