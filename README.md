@@ -242,7 +242,8 @@ vault sessions in the configured state directory.
 `keydrop cancel` waits up to three seconds for the page to close. A page that has
 started a change finishes it first. If it is still doing that, `cancel` says so on
 stderr and that the route is still up, and still exits 0. `keydrop status` lists
-the page until it has closed.
+the page until it has closed. If a page died without closing, `cancel` takes down
+the route it left.
 
 ### Storing a value from this machine
 
@@ -521,13 +522,25 @@ What changes:
   that. If keydrop can't tell, the page says so, the log says `delete not
   confirmed`, and the note and date are kept.
 - If keydrop can't read one entry in 1Password's list, such as an item with no
-  title, you can still delete the others. An item whose name shows but that
-  can't be read otherwise has to be fixed or deleted in 1Password.
+  title, you can still delete the others. That entry may be another item with the
+  same name, so the page says `Deleted the <name> keydrop could read` and to check
+  in 1Password. The log says `deleted, but 1Password has an entry keydrop can't
+  read`, and the note and rotate-by date are kept. An item whose name shows but
+  that can't be read otherwise has to be fixed or deleted in 1Password.
 - If a delete stops before 1Password is asked to delete anything, the page says
   nothing was deleted.
 - If 1Password gives a blank answer when keydrop checks whether a name is taken,
   keydrop saves the item and then checks the list again. If the name turns out to
-  be taken, it removes the new item, keeps the old one, and says the save failed.
+  be taken, it keeps the old item, deletes the new one, and says the save failed.
+- When keydrop deletes an item during a save (the old one of a replace, or a new
+  one it takes back), it lists again to see that the item is gone. If the list
+  doesn't show that, it says a copy may still be there.
+- If `op` prints something keydrop can't read, that counts as a failure. The page
+  says so, the log has a line for it, and keychain items are still listed.
+  `1Password couldn't be listed` in the log means a page opened without
+  1Password's items.
+- Adding an item never replaces one that is already there, in either vault, even
+  if keydrop couldn't look the name up first.
 - A page cancelled during a delete finishes the delete first. The log then says
   `deleted`, `delete failed`, `delete not confirmed`, or `deleted, but its
   records weren't`.

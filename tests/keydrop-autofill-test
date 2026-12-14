@@ -1979,6 +1979,15 @@ class VaultPages(KindTest):
     ODD = (None, 7, {}, {"id": "oddentry000001", "tags": ["keydrop"]}, {"title": "other", "tags": ["keydrop"]},
            {"id": "oddentry000001", "title": "other"}, {"id": "oddentry000001", "title": ["x"], "tags": 7})
 
+    def assertDeletedButUnreadable(self, name, r):
+        self.assertEqual(r.status, 500, r.text)
+        text = KD.html.unescape(r.text)
+        self.assertIn(f"Deleted the {name} keydrop could read. 1Password also has an entry keydrop can't read, which "
+                      f"may be another {name}: check there.", text)
+        self.assertNotIn(f"Deleted {name}.", text)
+        self.assertEqual(self.log_events()[-1], (name, "vault deleted, but 1Password has an entry keydrop can't read"))
+        self.assertRecords(name, kept=True)
+
     def test_one_unreadable_entry_does_not_block_other_deletes(self):
         self.use_op()
         for odd in self.ODD:
@@ -1990,10 +1999,169 @@ class VaultPages(KindTest):
                     with self.op_lists(lambda out, _: json.dumps(json.loads(out) + [odd])):
                         r = self.delete(srv, "plain")[1]
                     self.op_mode()
-                    self.assertEqual(r.status, 303, r.text)
                     self.assertEqual(self.op_items(), [])
-                    self.assertEqual(self.log_events()[-1], ("plain", "vault deleted"))
-                    self.assertRecords("plain", kept=False)
+                    self.assertDeletedButUnreadable("plain", r)
+
+    def test_a_delete_beside_an_untitled_copy_is_not_a_plain_deleted(self):
+        """Two items named dup, the older listed without its title throughout."""
+        self.use_op()
+
+        def add_older(items):
+            older = json.loads(json.dumps(items[0]))
+            older.update(id="olderitem001", created_at="2026-01-01T00:00:00Z")
+            older["fields"][0]["value"] = "old-fixture"
+            items.append(older)
+
+        def untitled(out, _):
+            return json.dumps([{k: v for k, v in i.items() if k != "title" or i["id"] != "olderitem001"}
+                               for i in json.loads(out)])
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.recorded("dup", "new-fixture")
+                self.edit_op(add_older)
+                srv = R.make_page("vault")
+                self.op_mode(late=late)
+                with self.op_lists(untitled):
+                    r = self.delete(srv, "dup")[1]
+                self.op_mode()
+                self.assertEqual(self.op_items(), [("dup", "old-fixture")])
+                self.assertDeletedButUnreadable("dup", r)
+                self.edit_op(lambda items: items.clear())
+
+    def test_a_new_item_op_only_claims_to_delete_is_reported(self):
+        """The list is blank before an add, the name turns out to be taken,
+        and op exits 0 for the delete of the new item without doing it."""
+        self.use_op()
+        KD.STORE.store("wd", "old-fixture")
+        self.op_mode(claim=True)
+        with self.op_lists(lambda out, writes: out if writes else ""):
+            saved, said = self.save_by("add", "wd")
+        self.op_mode()
+        self.assertFalse(saved)
+        self.assertEqual(sorted(self.op_items()), [("wd", "new-fixture"), ("wd", "old-fixture")])
+        self.assertIn("1Password already has an item named wd. Nothing was replaced. 1Password may still have saved an "
+                      "unchecked copy of wd", said)
+        self.assertEqual(self.log_events()[-1], ("wd", "vault add failed"))
+
+    def test_an_old_item_op_only_claims_to_delete_is_reported(self):
+        self.use_op()
+        self.recorded("rt", "old-fixture")
+        self.op_mode(claim=True)
+        with patch.object(KD.time, "sleep"):
+            r = self.act(R.make_page("vault"), "rotate", name="rt", value="new-fixture")
+        self.op_mode()
+        self.assertEqual(r.status, 500)
+        self.assertIn("rt was stored, but 1Password didn't confirm deleting the old one", KD.html.unescape(r.text))
+        self.assertEqual(self.log_events()[-1], ("rt", "vault rotate " + OLD_COPY))
+        self.assertEqual(sorted(self.op_items()), [("rt", "new-fixture"), ("rt", "old-fixture")])
+
+    def test_an_unreadable_entry_does_not_trouble_a_rotate(self):
+        """It was listed before, and the old item could be read beside it."""
+        self.use_op()
+        for odd in self.ODD:
+            with self.subTest(odd=odd):
+                KD.STORE.op.store("turn", "old-fixture")
+                with self.op_lists(lambda out, _: json.dumps(json.loads(out) + [odd])):
+                    KD.STORE.op.store("turn", "new-fixture")
+                self.assertEqual(self.op_items(), [("turn", "new-fixture")])
+                KD.STORE.op.delete("turn")
+
+    BAD_ANSWERS = ("undecodable", "nested")
+
+    def test_a_list_that_cannot_be_decoded_fails_plainly(self):
+        self.use_op()
+        KD.STORE.keychain.store("local", "kc-fixture")
+        self.addCleanup(KD.STORE.keychain.delete, "local")
+        self.recorded("remote")
+        for bad in self.BAD_ANSWERS:
+            with self.subTest(bad):
+                srv = R.make_page("vault")
+                page = self.form_page(srv)
+                logged = len(self.log_events())
+                self.op_mode(**{bad: ["list"]})
+                for _ in range(2):
+                    page = KD.html.unescape(self.form_page(srv))
+                    self.assertIn("<b>local</b>", page)
+                    self.assertNotIn("<b>remote</b>", page)
+                    self.assertIn("1Password is unavailable, so only keychain items are listed.", page)
+                self.assertEqual(self.log_events()[logged:], [(KD.VAULT, "vault 1Password couldn't be listed")])
+                for act in ("delete", "rotate", "add"):
+                    r = self.act(srv, act, name="remote", value="new-fixture")
+                    self.assertEqual(r.status, 500)
+                    self.assertIn("<b>local</b>", r.text)
+                    self.assertEqual(self.log_events()[-1], ("remote", f"vault {act} failed"))
+                r = self.submit("remote", None, {"value": "new-fixture"})
+                self.assertEqual((r[1].status, r[2].outcome), (500, "store-failed"))
+                self.op_mode()
+                self.assertEqual(self.op_items(), [("remote", "v-fixture")])
+                self.assertRecords("remote", kept=True)
+
+    def test_other_answers_that_cannot_be_decoded_fail_plainly(self):
+        self.use_op()
+        for bad in self.BAD_ANSWERS:
+            with self.subTest(bad), patch.object(KD.time, "sleep"):
+                # What a delete prints isn't read. The list is what counts.
+                self.recorded("gone")
+                srv = R.make_page("vault")
+                self.op_mode(**{bad: ["delete"]})
+                r = self.delete(srv, "gone")[1]
+                self.assertEqual(r.status, 303, r.text)
+                self.assertEqual(self.log_events()[-1], ("gone", "vault deleted"))
+                self.assertRecords("gone", kept=False)
+                self.op_mode()
+                KD.STORE.store("spun", "old-fixture")
+                self.op_mode(**{bad: ["delete"]})
+                r = self.act(R.make_page("vault"), "rotate", name="spun", value="new-fixture")
+                self.assertEqual(r.status, 303, r.text)
+                self.assertEqual(self.log_events()[-1], ("spun", "vault rotate stored"))
+                for cmd in ("create", "get"):
+                    self.op_mode(**{bad: [cmd]})
+                    r = self.act(R.make_page("vault"), "add", name="fresh", value="new-fixture")
+                    self.assertEqual(r.status, 500)
+                    self.assertIn("Couldn't store fresh.", KD.html.unescape(r.text))
+                    self.assertEqual(self.log_events()[-1], ("fresh", "vault add failed"))
+                self.op_mode()
+                self.assertEqual(self.op_items(), [("spun", "new-fixture")])
+                KD.STORE.op.delete("spun")
+
+    def test_an_entry_nested_deeply_is_never_compared(self):
+        """Deep enough to parse, and to raise RecursionError where it's used."""
+        self.use_op()
+        self.recorded("level")
+        with self.op_lists(lambda out, _: out.rstrip()[:-1] + ', {"tags": ' + "[" * 900 + "]" * 900 + "}]"):
+            r = self.act(R.make_page("vault"), "delete", name="level")
+        self.assertEqual(r.status, 500)
+        self.assertEqual(self.op_items(), [("level", "v-fixture")])
+
+    def test_an_add_never_replaces_a_keychain_item_when_a_lookup_fails(self):
+        """One keychain call at a time fails, or says wrongly that it's not there."""
+        KD.STORE.store("kcdup", "old-fixture")
+        self.addCleanup(KD.STORE.keychain.delete, "kcdup")
+        real = KD.subprocess.run
+        for how in ("add", "put", "request"):
+            for code in (36, 44):
+                for at in range(8):
+                    calls = []
+
+                    def run(cmd, *args, **kw):
+                        # Reads only (-i is the write), and not those that fetch a value.
+                        if cmd[0] == KD.SECURITY and cmd[1] in ("find-generic-password", "dump-keychain") \
+                                and "-g" not in cmd:
+                            calls.append(cmd)
+                            if len(calls) == at + 1 or (code == 44 and len(calls) <= at + 1):
+                                return R.types.SimpleNamespace(returncode=0 if code == 44 and cmd[1][0] == "d" else code,
+                                                               stdout="", stderr="")
+                        return real(cmd, *args, **kw)
+                    with self.subTest(how=how, code=code, at=at):
+                        with patch.object(KD.subprocess, "run", run):
+                            saved, said = self.save_by(how, "kcdup")
+                        self.assertFalse(saved, said)
+                        self.assertEqual(KD.keychain_get("kcdup"), "old-fixture")
+        with self.assertRaises(KD.VaultTrouble) as e:
+            KD.STORE.store("kcdup", "new-fixture", new=True)
+        self.assertEqual(str(e.exception), "The keychain already has an item named kcdup. Nothing was replaced.")
+        KD.STORE.store("kcdup", "new-fixture")   # a rotate still replaces
+        self.assertEqual(KD.keychain_get("kcdup"), "new-fixture")
 
     def test_an_item_that_turns_unreadable_is_not_deleted(self):
         """op reports a delete it didn't do, and then lists the item badly."""

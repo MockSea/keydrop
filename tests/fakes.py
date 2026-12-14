@@ -314,6 +314,18 @@ def summary(it):
     return {k: v for k, v in it.items() if k != "fields"}
 
 
+def spoil():
+    """Answer, at exit 0, with something other than the JSON asked for."""
+    if cmd in mode.get("undecodable", []):
+        sys.stdout.buffer.write(b"\xff\n")
+    elif cmd in mode.get("nested", []):
+        print("[" * 100000 + "]" * 100000)
+    else:
+        return
+    sys.stdout.flush()
+    sys.exit(0)
+
+
 def cancel():
     hit = cmd in ([mode["cancel"]] if isinstance(mode.get("cancel"), str) else mode.get("cancel", []))
     if hit:
@@ -356,14 +368,18 @@ else:
             fail("timed out")
         if len(items) <= mode.get("keep", 0):
             fail("failed")
+        if mode.get("claim"):
+            sys.exit(0)
         items.remove(found[0])
         save()
         cancel()
         if mode.get("late"):
             fail("deleted, but the answer was lost")
+        spoil()
         sys.exit(0)
     else:
         fail("unsupported")
+spoil()
 print(json.dumps(out))
 '''
 
@@ -384,6 +400,10 @@ def fake_op(base):
                           "queue" it signals and fails. A list names several
     {"keep": 1}           delete fails once only that many items are left
     {"late": true}        delete works but reports failure
+    {"claim": true}       delete reports success but does nothing
+    {"undecodable": ["list"]}  the command works, then prints a byte that isn't
+                          UTF-8 in place of its answer
+    {"nested": ["list"]}  the same, with JSON nested 100,000 deep
     {"queue": true}       delete fails and lists go on showing the item; its ID
                           goes in fake-op.json.queue (fake_op_land applies it)"""
     path = os.path.join(base, "op")

@@ -720,6 +720,103 @@ class StopOnAFullDisk(PageTest):
                 self.assertEqual(self.state, {}, "the route is taken down")
 
 
+class OtherUsersProcess(PageTest):
+    """A page died without closing, and its process ID is now another user's."""
+    PID = 424242
+
+    def setUp(self):
+        super().setUp()
+        for rec in KD.read_pending():
+            KD.drop_pending(rec)
+        self.routes, self.killed, self.command = {}, [], "/usr/libexec/otherd"
+        real_run, real_kill = KD.subprocess.run, KD.os.kill
+
+        def kill(pid, sig):
+            if pid == self.PID:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            if pid != self.live:
+                return real_kill(pid, sig)
+            if sig == 0 and self.killed:
+                raise ProcessLookupError(errno.ESRCH, "No such process")
+            if sig:
+                self.killed.append((pid, sig))
+                self.routes.pop(str(PORT + 1), None)
+                KD.drop_pending({"id": "ffff0002"})
+
+        def run(cmd, *args, **kw):
+            if cmd[0] == "ps":
+                return types.SimpleNamespace(returncode=0, stderr="", stdout=(
+                    self.command if cmd[2] == str(self.PID) else "python3 keydrop vault") + "\n")
+            return real_run(cmd, *args, **kw)
+
+        def status():
+            return {"TCP": {p: {"HTTPS": True} for p in self.routes},
+                    "Web": {f"{HOST}:{p}": {"Handlers": {"/": {"Proxy": f"http://127.0.0.1:{p}"}}} for p in self.routes}}
+
+        def ts(*args, **kw):
+            if "off" in args:
+                self.routes.pop(args[1].split("=")[1], None)
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        self.live = 434343
+        for p in (patch.object(KD.os, "kill", kill), patch.object(KD.subprocess, "run", run),
+                  patch.object(KD, "serve_status", status), patch.object(KD, "ts", ts),
+                  patch.object(KD, "keydrop_listening", return_value=False)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def page(self, ident, name, kind, pid, port):
+        rec = {"id": ident, "name": name, "kind": kind, "pid": pid, "tailnet_port": port, "local_port": port,
+               "plain_http": False, "created": time.time(), "expires": time.time() + 60}
+        KD.write_pending(rec)
+        KD.ledger_set(port, {"local": port, "plain_http": False, "created": time.time()})
+        self.routes[str(port)] = 1
+        self.addCleanup(KD.drop_pending, rec)
+        self.addCleanup(KD.ledger_drop, port)
+
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            return KD.main(list(argv)), out.getvalue(), err.getvalue()
+
+    def test_alive_is_about_keydrop(self):
+        self.assertFalse(KD.alive(self.PID))
+        self.command = "/usr/bin/python3 /opt/keydrop home"
+        self.assertTrue(KD.alive(self.PID))
+
+    def test_cancel_goes_on_to_the_next_page(self):
+        # The second command is keydrop too, but not ours to signal.
+        for self.command in ("/usr/libexec/otherd", "python3 keydrop vault"):
+            with self.subTest(self.command):
+                self.killed.clear()
+                self.page("ffff0001", KD.VAULT, "vault", self.PID, PORT)
+                self.page("ffff0002", KD.VAULT, "vault", self.live, PORT + 1)
+                code, _, err = self.main("cancel", "vault")
+                self.assertEqual(code, 0)
+                self.assertEqual(self.killed, [(self.live, KD.signal.SIGTERM)])
+                if "keydrop" in self.command:
+                    self.assertEqual(list(self.routes), [str(PORT)])
+                    self.assertIn("its route isn't confirmed gone", err)
+                else:
+                    self.assertEqual((self.routes, KD.read_pending(), err), ({}, [], ""))
+
+    def test_cancel_clears_a_page_that_is_only_a_record(self):
+        self.page("ffff0001", "stale", "request", self.PID, PORT)
+        self.assertEqual(self.main("cancel", "stale"), (0, "", ""))
+        self.assertEqual((self.routes, KD.read_pending()), ({}, []))
+        self.assertEqual(self.main("cancel", "stale")[0], 1)
+
+    def test_home_stop_still_takes_the_route_down(self):
+        for self.command in ("/usr/libexec/otherd", "python3 keydrop home"):
+            with self.subTest(self.command):
+                self.page("ffff0001", KD.HOME, "home", self.PID, KD.HOME_PORT)
+                code, _, _ = self.main("home", "--stop", "--force")
+                self.assertEqual((code, self.routes), (0, {}))
+                self.assertTrue(KD.read_home().get("stopped"))
+                if "keydrop" not in self.command:
+                    self.assertEqual(KD.read_pending(), [])
+        KD.update_home(lambda st: {})
+
+
 class Cancel(PageTest):
     """keydrop cancel against a process that stands in for the page's."""
 
