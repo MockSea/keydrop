@@ -1296,7 +1296,8 @@ def envelope_field(raw, selected, name):
                 raise KeydropError(f"The network stored for {name} isn't one keydrop uses. " + (
                     "Rotate the card on the vault page to set it again." if schema else
                     "keydrop has no record of its type here. If it's a card, save it again: "
-                    f"keydrop request {name} --type card"))
+                    f"keydrop request {name} --type card. If it isn't, save it again with its own fields, and "
+                    f"network can then be read: keydrop request {name} --schema <file.json>"))
         return value
     except (ValueError, KeyError, TypeError, AttributeError):
         raise KeydropError("Field is absent or the item is invalid.")
@@ -1348,12 +1349,13 @@ def vault_keychain():
     return _VAULT_KEYCHAIN[0]
 
 
-def store_command(name, value, typed=False, revision="0" * 32):
+def store_command(name, value, typed=False, revision="0" * 32, new=False):
     """The `security -i` line. Goes to stdin, never argv. Hex means no quoting
-    rules to get wrong, whatever the value contains."""
+    rules to get wrong, whatever the value contains. new: without -U, so
+    `security` itself refuses to replace an item."""
     if not (valid_name(name) and ACCOUNT_RE.fullmatch(ACCOUNT) and PREFIX_RE.fullmatch(SERVICE_PREFIX)):
         raise KeydropError("bad name or config")
-    line = (f"add-generic-password -U -a {ACCOUNT} -s {service(name)} "
+    line = (f"add-generic-password {'' if new else '-U '}-a {ACCOUNT} -s {service(name)} "
             f"-l {service(name) + ('.credential-v1' if typed else '')}.rev-{revision} -X {value.encode('utf-8').hex()} "
             f"{vault_keychain()}")
     if len(line) >= SECURITY_LINE_MAX:
@@ -1380,16 +1382,22 @@ def keychain_fits(name, value, typed=False):
         return False
 
 
-def keychain_store(name, value, typed=False):
+DUPLICATE_ITEM = 45   # the low 8 bits of errSecDuplicateItem, -25299
+
+
+def keychain_store(name, value, typed=False, new=False):
     """`security -i` does exit with the inner command's status, but only its
     low 8 bits (errSecDuplicateItem, -25299, exits 45), so an OSStatus that is
     a multiple of 256 would exit 0. The exit code alone can't be trusted to
-    mean stored: read the item back and compare digests."""
+    mean stored: read the item back and compare digests. new: the caller found
+    no such item, so one that is there after all isn't replaced."""
     if not valid_name(name):
         raise KeydropError("bad name")
     revision = secrets.token_hex(16)
-    r = subprocess.run([SECURITY, "-i"], input=store_command(name, value, typed, revision),
+    r = subprocess.run([SECURITY, "-i"], input=store_command(name, value, typed, revision, new),
                        capture_output=True, text=True, timeout=30)
+    if new and r.returncode == DUPLICATE_ITEM:
+        raise VaultTrouble(f"The keychain already has an item named {name}. Nothing was replaced.")
     if r.returncode != 0:
         # security echoes the failing command name and a code, never the input line.
         raise KeydropError(f"security exited {r.returncode}")
@@ -1476,18 +1484,9 @@ def keychain_list():
 
 def keychain_exists(name):
     """Attributes only: without -g or -w, find-generic-password never reads
-    the secret, so this can't prompt or put a value in memory."""
-    if not valid_name(name):
-        raise KeydropError("bad name")
-    r = subprocess.run([SECURITY, "find-generic-password", "-a", ACCOUNT, "-s", service(name),
-                        vault_keychain()], capture_output=True, text=True, timeout=30)
-    return r.returncode == 0
-
-
-def keychain_has(name):
-    """keychain_exists, but only 44 (errSecItemNotFound) means no. Any other
-    failure raises: choosing a vault on a wrong no would put a value in the
-    one the owner didn't choose."""
+    the secret, so this can't prompt or put a value in memory. Only 44
+    (errSecItemNotFound) means no. Any other failure raises: on a wrong no, an
+    add would replace an item, or go to a vault the owner didn't choose."""
     if not valid_name(name):
         raise KeydropError("bad name")
     r = subprocess.run([SECURITY, "find-generic-password", "-a", ACCOUNT, "-s", service(name),
@@ -1504,7 +1503,7 @@ def keychain_delete(name):
         raise KeydropError("bad name")
     subprocess.run([SECURITY, "delete-generic-password", "-a", ACCOUNT, "-s", service(name),
                     vault_keychain()], capture_output=True, text=True, timeout=30)
-    if keychain_has(name):   # not keychain_exists: a lookup that failed isn't proof it's gone
+    if keychain_exists(name):
         raise KeydropError("security didn't delete it")
 
 
@@ -1521,8 +1520,8 @@ class KeychainVault:
     def fits(self, name, value, typed=False):
         return keychain_fits(name, value, typed)
 
-    def store(self, name, value, typed=False):
-        return keychain_store(name, value, typed)
+    def store(self, name, value, typed=False, new=False):
+        return keychain_store(name, value, typed, new)
 
     def get(self, name):
         return keychain_get(name)
@@ -1536,9 +1535,9 @@ class KeychainVault:
     def delete(self, name):
         keychain_delete(name)
 
-    def gone(self, name):
+    def gone(self, name, seen=()):
         """After a delete that failed: whether name is gone. Raises if that can't be told."""
-        return not keychain_has(name)
+        return not keychain_exists(name)
 
 
 class OpNotRun(KeydropError):
@@ -1582,11 +1581,21 @@ CANCELLED_FAILED = "cancelled, the save failed or couldn't be checked"
 NOT_RECORDED = "stored, but its records weren't"
 DELETE_NOT_RECORDED = "deleted, but its records weren't"
 DELETE_UNCONFIRMED = "delete not confirmed"
+DELETED_UNREADABLE_LEFT = "deleted, but 1Password has an entry keydrop can't read"
 
 
 class DeleteUnconfirmed(VaultTrouble):
     """A delete that failed, where the vault then couldn't say whether the
     item is still there."""
+
+
+class DeletedButUnreadable(VaultTrouble):
+    """Every item keydrop could read under the name is deleted. 1Password also
+    lists an entry keydrop can't read, which may be another one."""
+
+
+class NothingDeleted(VaultTrouble):
+    """A delete that stopped before any vault was asked to delete anything."""
 
 
 class NotRecorded(StoredBut):
@@ -1707,6 +1716,7 @@ class OpVault:
     OP_WRITE = OP_TAG + "/write-"   # nested, so 1Password's tag list shows them under keydrop
     SETTLE = (0, 1, 2)   # seconds before each look for an item a failed create may have made
     MAX_BYTES = 16 * 1024   # keydrop's own cap
+    MAX_DEPTH = 50   # of op's JSON, whose items nest only a few deep
     ENV_KEPT = ("HOME", "PATH", "TMPDIR", "USER", "LANG")
 
     def __init__(self, keychain):
@@ -1715,7 +1725,7 @@ class OpVault:
     def active(self):
         """Whether pages save here: a vault is named and its token is stored.
         Attributes only, so this reads no value. Raises if that can't be told."""
-        return bool(OP_VAULT) and keychain_has(OP_TOKEN_ITEM)
+        return bool(OP_VAULT) and keychain_exists(OP_TOKEN_ITEM)
 
     def _op(self, *args, stdin=None):
         binary = find_op()
@@ -1733,11 +1743,15 @@ class OpVault:
             # --cache=false: a read-back from op's cache would prove nothing.
             # With no input stdin is closed: op treats a pipe as an item.
             r = subprocess.run([binary, "item", *args, f"--vault={OP_VAULT}", "--format=json", "--cache=false"],
-                               env=env, capture_output=True, text=True, timeout=30,
+                               env=env, capture_output=True, encoding="utf-8", timeout=30,
                                **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
         except subprocess.TimeoutExpired:
             # Its own message would be safe, but the exception holds op's output.
             raise KeydropError("1Password didn't answer in time") from None
+        except UnicodeDecodeError:
+            # op ran, and may have worked. Not decoded with replacements: a
+            # value or a title changed that way would pass for the real one.
+            raise KeydropError("couldn't read op's answer") from None
         except OSError:
             raise OpNotRun("couldn't run op") from None
         finally:
@@ -1746,32 +1760,102 @@ class OpVault:
             raise KeydropError(f"op item {args[0]} exited {r.returncode}")
         return r.stdout
 
-    @staticmethod
-    def _parse(text, shape):
+    @classmethod
+    def _parse(cls, text, shape):
         try:
             data = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             data = None
-        if not isinstance(data, shape):
+        if not isinstance(data, shape) or not cls._shallow(data):
             raise KeydropError("couldn't read op's answer")
         return data
 
-    def _items(self, proof=False):
-        """{name: [op's item summaries]} for this vault's keydrop items. With
-        proof, for a caller about to take a missing item as gone, an empty
-        answer or an entry without an ID, title and tags raises: only a list
-        that can be read in full shows that something isn't in it."""
-        out = {}
-        for item in self._parse(self._op("list", f"--tags={self.OP_TAG}").strip() or ("" if proof else "[]"), list):
-            if not isinstance(item, dict) or proof and not (
-                    isinstance(item.get("id"), str) and re.fullmatch(r"[a-z0-9]{10,64}", item["id"])
-                    and isinstance(item.get("title"), str) and isinstance(item.get("tags"), list)):
-                raise KeydropError("couldn't read op's answer")
+    @classmethod
+    def _shallow(cls, data):
+        """Whether data nests at most MAX_DEPTH deep. Comparing or printing
+        anything much deeper can raise RecursionError where nothing expects it."""
+        level = [data]
+        for _ in range(cls.MAX_DEPTH):
+            level = [v for x in level if isinstance(x, (list, dict))
+                     for v in (x.values() if isinstance(x, dict) else x)]
+            if not level:
+                return True
+        return False
+
+    @staticmethod
+    def _ident(item):
+        """The entry's ID, or None if it can't be read."""
+        ident = item.get("id") if isinstance(item, dict) else None
+        return ident if isinstance(ident, str) and re.fullmatch(r"[a-z0-9]{10,64}", ident) else None
+
+    @classmethod
+    def _readable(cls, item):
+        return (cls._ident(item) is not None and isinstance(item.get("title"), str)
+                and isinstance(item.get("tags"), list) and all(isinstance(t, str) for t in item["tags"]))
+
+    @staticmethod
+    def _odd_named(odd, name):
+        return any(isinstance(i, dict) and i.get("title") == name for i in odd)
+
+    def _entries(self):
+        """One `op item list`: (its entries as they came, whether op printed nothing)."""
+        text = self._op("list", f"--tags={self.OP_TAG}").strip()
+        return self._parse(text or "[]", list), not text
+
+    def _look(self):
+        """One `op item list`: ({name: [op's item summaries]} for this vault's
+        keydrop items, the odd entries, whether op printed nothing). An entry
+        is odd if its ID, title or tags can't be read. A readable entry shows
+        that its item is there, whatever the others look like. Only a list
+        that isn't blank and has no odd entry shows that an item isn't."""
+        entries, blank = self._entries()
+        items, odd = {}, []
+        for item in entries:
+            if not self._readable(item):
+                odd.append(item)
             # --tags also matches nested tags (keydrop/x), which aren't ours.
-            if (self.OP_TAG in (item.get("tags") or []) and valid_name(item.get("title"))
-                    and re.fullmatch(r"[a-z0-9]{10,64}", str(item.get("id")))):
-                out.setdefault(item["title"], []).append(item)
-        return out
+            elif self.OP_TAG in item["tags"] and valid_name(item["title"]):
+                items.setdefault(item["title"], []).append(item)
+        return items, odd, blank
+
+    def _items(self):
+        return self._look()[0]
+
+    @staticmethod
+    def _unseen(odd, seen):
+        """odd without the entries also in seen, matched one for one."""
+        new = list(odd)
+        for item in seen:
+            if item in new:
+                new.remove(item)
+        return new
+
+    def has(self, name, seen=()):
+        """True if the list has name, also as the title of an odd entry. False
+        if it isn't blank and has neither name nor an odd entry. seen: the odd
+        entries listed before a delete of name's items. Raises
+        DeletedButUnreadable if every odd entry is in seen, as one may be
+        another item with that name, and KeydropError if the list is blank or
+        has a new odd entry."""
+        items, odd, blank = self._look()
+        if name in items or self._odd_named(odd, name):
+            return True
+        if blank or self._unseen(odd, seen):
+            raise KeydropError("couldn't read op's answer")
+        if odd:
+            raise DeletedButUnreadable(
+                f"Deleted the {name} keydrop could read. 1Password also has an entry keydrop can't read, which may be "
+                f"another {name}: check there. Any note or rotate-by date was kept, so a new {name} may start with it.")
+        return False
+
+    def _shows_gone(self, idents, seen):
+        """Whether one list shows that none of these IDs is in this vault: it
+        isn't blank, has none of them, and every entry without a readable ID
+        is in seen, the odd entries listed while these IDs could be read or
+        before they were made."""
+        entries, blank = self._entries()
+        unknown = self._unseen([i for i in entries if self._ident(i) is None], seen)
+        return not blank and not unknown and not idents & {self._ident(i) for i in entries}
 
     @staticmethod
     def _revision(item):
@@ -1816,13 +1900,18 @@ class OpVault:
         return self.list().get(name)
 
     def exists(self, name):
-        return name in self._items()
+        items, odd, _ = self._look()
+        return name in items or self._odd_named(odd, name)
 
     def _one(self, name):
-        items = self._items().get(name, [])
+        """(name's item or None, the list's odd entries, whether op printed nothing)."""
+        items, odd, blank = self._look()
+        items = items.get(name, [])
         if len(items) > 1:
             raise VaultTrouble(copies_message(name))
-        return items[0] if items else None
+        if self._odd_named(odd, name):
+            raise VaultTrouble(f"1Password has an item named {name} that keydrop can't read. Fix or delete it there.")
+        return items[0] if items else None, odd, blank
 
     def _read(self, name, ident):
         """(item, {field: value}) for one item ID. name is for the error."""
@@ -1846,7 +1935,8 @@ class OpVault:
     def _decode(value, typed):
         return json.loads(value)["fields"] if typed else {"value": value}
 
-    def store(self, name, value, typed=False):
+    def store(self, name, value, typed=False, new=False):
+        """new: the caller found no such item, so one found here isn't replaced."""
         if not valid_name(name):
             raise KeydropError("bad name")
         if not self.fits(name, value, typed):
@@ -1861,16 +1951,21 @@ class OpVault:
              **({"purpose": purpose[k][1]} if k in purpose else {})} for k, v in fields.items()]}
         with signals_held():
             with signals_let_in():
-                old = self._one(name)
-            revision = self._create(name, template, fields, mark)
-            trouble = self._retire(name, old["id"]) if old else None
+                old, odd, blank = self._one(name)
+            if new and old:
+                raise VaultTrouble(f"1Password already has an item named {name}. Nothing was replaced.")
+            revision = self._create(name, template, fields, mark, odd, blank)
+            trouble = self._retire(name, old["id"], odd) if old else None
         if trouble:
             raise OldCopyLeft(trouble, revision)
         return revision
 
-    def _create(self, name, template, fields, mark):
+    def _create(self, name, template, fields, mark, seen=(), unsure=False):
         """Make the item and check it; returns its revision. After a failure
-        or a cancel the item is taken back, or the error says it may be there."""
+        or a cancel the item is taken back, or the error says it may be there.
+        seen: the odd entries op listed before this (_shows_gone).
+        unsure: op's list was blank, which may or may not mean an empty vault,
+        so the new item has to turn out to be the only one with its name."""
         new = None
         try:
             with signals_let_in():
@@ -1888,65 +1983,85 @@ class OpVault:
             revision = self._revision(item)
             if not revision:
                 raise KeydropError("1Password gave the item no version")
+            if unsure:
+                with signals_let_in():
+                    self._check_alone(name, new)
             return revision
         except BaseException as e:   # a cancel (Terminated) isn't an Exception
             with signals_held():
-                clear = (new is None and isinstance(e, OpNotRun)) or self._withdraw(mark, new)
+                clear = (new is None and isinstance(e, OpNotRun)) or self._withdraw(mark, new, seen)
             if clear:
                 raise
             left = (f"1Password may still have saved an unchecked copy of {name}: look for it on the vault page "
                     "before trying again.")
             if isinstance(e, KeydropError):
-                raise VaultTrouble(f"{e}. {left}") from None
+                raise VaultTrouble(f"{str(e).rstrip('.')}. {left}") from None
             if isinstance(e, Terminated):
                 e.detail = left
             raise
 
-    def _withdraw(self, mark, ident):
-        """Take back the item a failed write made. ident is its ID if op gave
-        one; otherwise mark, the write's own tag, finds it. True only if there
-        was one and it is gone. Looks more than once, because a create that op
-        gave up on can land late; for the same reason, never seeing one proves
-        nothing."""
-        known, seen = {ident} if ident else set(), False
+    def _check_alone(self, name, ident):
+        """Raises unless a list that shows the item just made (ident) shows no
+        other with its name. The vault isn't empty now, so a blank answer or
+        one without that item is asked for again."""
         for wait in self.SETTLE:
             time.sleep(wait)
-            try:
-                found = {i["id"] for items in self._items(proof=True).values()
-                         for i in items if mark in i["tags"]}
-            except (KeydropError, OSError, subprocess.TimeoutExpired):
-                found = None
-            if found == set() and seen:
-                return True   # a delete that reported failure had worked
-            if found:
-                seen, known = True, known | found
-            try:
+            with contextlib.suppress(KeydropError):
+                items, odd, _ = self._look()
+                ids = [i["id"] for i in items.get(name, [])]
+                if ident in ids:
+                    break
+        else:
+            raise VaultTrouble("1Password's list came back empty, so keydrop couldn't check whether it already has "
+                               f"an item named {name}. Nothing was replaced.")
+        if len(ids) > 1 or self._odd_named(odd, name):
+            raise VaultTrouble(f"1Password already has an item named {name}. Nothing was replaced.")
+
+    def _withdraw(self, mark, ident, seen=()):
+        """Take back the item a failed write made. ident is its ID if op gave
+        one; otherwise mark, the write's own tag, finds it. True only if there
+        was one and a list shows it gone: op's exit status isn't evidence.
+        Looks more than once, because a create that op gave up on can land
+        late; for the same reason, never seeing one proves nothing."""
+        known, there = {ident} if ident else set(), False
+        for wait in self.SETTLE:
+            time.sleep(wait)
+            with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
+                found = {i["id"] for same in self._look()[0].values() for i in same if mark in i["tags"]}
+                known, there = known | found, there or bool(found)
+            if not known:
+                continue
+            with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
                 for i in sorted(known):
                     self._op("delete", i)
-                if known:
+                there = True
+            # Until the item was listed, or op said it deleted it, a list
+            # without it may only be slow to show it.
+            with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
+                if there and self._shows_gone(known, seen):
                     return True
-            except (KeydropError, OSError, subprocess.TimeoutExpired):
-                pass
         return False
 
-    def _retire(self, name, old):
+    def _retire(self, name, old, seen=()):
         """Delete the item a verified new one replaces. A delete that reports
-        failure may have worked or may land later, so it is asked for again,
-        which is safe by ID, and the new item is kept whatever happens.
-        Returns None, or what to tell the owner if the old one may be left."""
-        for _ in range(2):
+        failure may have worked, and one that reports success may not have, so
+        only a list without the old item counts. Until there is one the delete
+        is asked for again, which is safe by ID, and the new item is kept
+        whatever happens. Returns None, or what to tell the owner if the old
+        one may be left."""
+        for wait in self.SETTLE[:2]:
+            time.sleep(wait)
             with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
                 self._op("delete", old)
-                return None
             with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
-                if old not in [i["id"] for i in self._items(proof=True).get(name, [])]:
+                if self._shows_gone({old}, seen):
                     return None
         return (f"{name} was stored, but 1Password didn't confirm deleting the old one, so both may be "
                 f"there. Delete the older one in 1Password only if reading {name} says 1Password has more than one "
                 "item with that name.")
 
     def get(self, name):
-        item = self._one(name) if valid_name(name) else None
+        item = self._one(name)[0] if valid_name(name) else None
         if item is None:
             return None
         fields = self._read(name, item["id"])[1]
@@ -1957,27 +2072,47 @@ class OpVault:
     def delete(self, name):
         if not valid_name(name):
             raise KeydropError("bad name")
+        try:
+            found, odd, blank = self._look()
+        except (KeydropError, OSError, subprocess.TimeoutExpired):
+            raise NothingDeleted("1Password's list couldn't be read, so nothing was deleted.") from None
+        if self._odd_named(odd, name):
+            raise NothingDeleted(f"1Password has an item named {name} that keydrop can't read, so nothing was deleted. "
+                                 "Delete it in 1Password.")
         # Oldest first, stopping at a failure: if one copy is left, get returns
         # it, so it has to be the newest. An undated one counts as oldest.
-        items = sorted(self._items(proof=True).get(name, []), key=lambda i: self._epoch(i.get("created_at")) or 0)
+        items = sorted(found.get(name, []), key=lambda i: self._epoch(i.get("created_at")) or 0)
+        if not items and (odd or blank):
+            raise NothingDeleted(f"1Password's list doesn't show {name} and couldn't be read in full, so nothing was "
+                                 "deleted.")
+        asked = False
         try:
             for item in items:
-                self._op("delete", item["id"])
-            if self.exists(name):
+                try:
+                    self._op("delete", item["id"])
+                except OpNotRun:
+                    if asked:
+                        raise
+                    raise NothingDeleted("The 1Password command couldn't be run, so nothing was deleted.") from None
+                asked = True
+            if self.has(name, odd):
                 raise KeydropError("1Password didn't delete it")
-        except KeydropError:
-            if len(items) < 2:
-                raise
-            raise VaultTrouble(f"Some copies of {name} may be gone and others left. The newest is deleted last. "
-                               "Check the list, then choose Delete again.") from None
+        except (NothingDeleted, DeletedButUnreadable):
+            raise
+        except KeydropError as e:
+            if len(items) > 1:
+                e = VaultTrouble(f"Some copies of {name} may be gone and others left. The newest is deleted last. "
+                                 "Check the list, then choose Delete again.")
+            e.seen = odd   # for gone
+            raise e from None
 
-    def gone(self, name):
+    def gone(self, name, seen=()):
         """After a delete that failed: whether every copy of name is gone.
         Looks more than once, because a delete op gave up on can land late.
-        Raises if that can't be told."""
+        Raises if that can't be told, or DeletedButUnreadable. seen: see has."""
         for wait in self.SETTLE:
             time.sleep(wait)
-            if name not in self._items(proof=True):
+            if not self.has(name, seen):
                 return True
         return False
 
@@ -1998,7 +2133,7 @@ class Vaults:
 
     def _home(self, name):
         """The vault a write to name belongs in."""
-        if name == OP_TOKEN_ITEM or not self.op.active() or keychain_has(name):
+        if name == OP_TOKEN_ITEM or not self.op.active() or keychain_exists(name):
             return self.keychain
         return self.op
 
@@ -2010,7 +2145,7 @@ class Vaults:
     def keychain_instead(self, name):
         """What to tell the owner once name is saved, if it is about to go to
         the keychain only because the token is missing; otherwise ""."""
-        if name == OP_TOKEN_ITEM or not self.token_missing() or keychain_has(name):
+        if name == OP_TOKEN_ITEM or not self.token_missing() or keychain_exists(name):
             return ""
         return f"The 1Password token is missing, so {name} was saved in this Mac's keychain instead."
 
@@ -2024,8 +2159,10 @@ class Vaults:
     def fits(self, name, value, typed=False):
         return self._home(name).fits(name, value, typed)
 
-    def store(self, name, value, typed=False):
-        return self._home(name).store(name, value, typed)
+    def store(self, name, value, typed=False, new=False):
+        """new: the caller found no such item, so one that does turn up isn't
+        replaced."""
+        return self._home(name).store(name, value, typed, new)
 
     def get(self, name):
         """What get and run hand out, so never the 1Password token: only op may
@@ -2037,7 +2174,7 @@ class Vaults:
         value = self.keychain.get(name)
         if value is not None or not valid_name(name) or not self.op.active():
             return value
-        if keychain_has(name):
+        if keychain_exists(name):
             # 1Password may hold another value under this name.
             raise KeydropError(f"Couldn't read {name} from the keychain.")
         return self.op.get(name)
@@ -2067,18 +2204,32 @@ class Vaults:
     def exists(self, name):
         return self.keychain.exists(name) or (self.op.active() and self.op.exists(name))
 
+    def absent(self, name):
+        """True only if every vault in use shows that it doesn't have name,
+        where exists() also says no to a blank answer. Raises if one can't say."""
+        return not keychain_exists(name) and not (self.op.active() and self.op.has(name))
+
     def delete(self, name):
         """From the one vault that name is read from. 1Password may hold the
-        same name behind a keychain item, so callers check exists() after.
+        same name behind a keychain item, so callers check absent() after.
         A delete that reports failure may have worked, so that vault is asked:
         this returns if the item is gone, raises DeleteUnconfirmed if the vault
-        can't say, and raises the failure itself if the item is still there."""
-        vault = self._home(name)
+        can't say, and raises the failure itself if the item is still there,
+        NothingDeleted if no vault was asked to delete anything, or
+        DeletedButUnreadable."""
+        try:
+            vault = self._home(name)
+        except (KeydropError, OSError, subprocess.TimeoutExpired):
+            raise NothingDeleted("The keychain couldn't be read, so nothing was deleted.") from None
         try:
             vault.delete(name)
+        except (NothingDeleted, DeletedButUnreadable):
+            raise
         except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
             try:
-                gone = vault.gone(name)
+                gone = vault.gone(name, getattr(e, "seen", ()))
+            except DeletedButUnreadable:
+                raise
             except (KeydropError, OSError, subprocess.TimeoutExpired):
                 where = "1Password" if vault is self.op else "The keychain"
                 raise DeleteUnconfirmed(
@@ -2093,16 +2244,17 @@ STORE = Vaults(KeychainVault())
 NO_TOKEN_READ = "The 1Password token is missing, so only the keychain was checked."
 
 
-def save_item(name, value, schema, rotate_by, by_put=False):
+def save_item(name, value, schema, rotate_by, by_put=False, new=False):
     """Store a value and record its schema and rotate-by date. Callers hold
     store_lock. Returns (trouble, notice). trouble is None, or an OldCopyLeft
     for the caller to raise once its own records are written: the new value is
-    saved, so they must describe it. notice is for the owner, or "". Raises
+    saved, so they must describe it. notice is for the owner, or "". new: there
+    was no such item, so one that turns up isn't replaced (Vaults.store). Raises
     NotRecorded if the value is saved and recording it fails."""
     notice, trouble = STORE.keychain_instead(name), None
     with signals_held():
         try:
-            revision = STORE.store(name, value, typed=bool(schema))
+            revision = STORE.store(name, value, typed=bool(schema), new=new)
         except OldCopyLeft as e:
             trouble, revision = e, e.revision
         with records_of(name, trouble, notice):
@@ -2308,6 +2460,22 @@ class serve_lock:
         os.close(self.fd)   # releases the flock
 
 
+@contextlib.contextmanager
+def serve_lock_if_possible():
+    """serve_lock for a teardown, which goes ahead without it if the lock file
+    can't be opened or locked: a route left up is worse than a missed lock."""
+    lock = serve_lock()
+    try:
+        lock.__enter__()
+    except OSError:
+        lock = None
+    try:
+        yield
+    finally:
+        if lock:
+            lock.__exit__()
+
+
 class meta_lock(serve_lock):
     FILE = "meta.lock"
 
@@ -2454,9 +2622,18 @@ def alive(pid):
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        pass   # another user's process, which may have a dead page's number
     r = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True)
     return "keydrop" in r.stdout
+
+
+def end_page(pid):
+    """SIGTERM a page's process. False if it has gone or isn't ours to signal."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    return True
 
 
 def keydrop_listening(local_port):
@@ -3511,7 +3688,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     try:
                         # A one-shot store keeps whatever rotate-by date the owner set.
                         trouble, notice = save_item(self.server.name, value, schema,
-                                                    read_items().get(self.server.name, {}).get("rotate_by", ""))
+                                                    read_items().get(self.server.name, {}).get("rotate_by", ""),
+                                                    new=current is None)
                         with records_of(self.server.name, trouble, notice):
                             if self.server.note:
                                 write_note(self.server.name, self.server.note)
@@ -3563,6 +3741,11 @@ class VaultHandler(Handler):
         try:
             entries, notice = STORE.list_available()
             error = " ".join(filter(None, (error, notice)))
+            if notice and not srv.unlisted and code == 200:   # a failure has its own log line
+                self._audit_anyway(srv.name, "1Password couldn't be listed")
+                srv.unlisted = True
+            elif not notice:
+                srv.unlisted = False
         except (KeydropError, OSError, subprocess.TimeoutExpired):
             entries, error = {}, error or "Couldn't read the keychain."
         self._send(code, render_vault(path, srv.issue_csrf(), entries, read_notes(), srv.expires,
@@ -3646,10 +3829,11 @@ class VaultHandler(Handler):
             try:
                 entry = STORE.entry(name)
             except (KeydropError, OSError, subprocess.TimeoutExpired):
-                self._page(path, 500, "Couldn't read the keychain.")
+                self._audit_anyway(name, "delete failed")
+                self._page(path, 500, "Couldn't read the keychain. Nothing was deleted.")
                 return
             if entry is None:
-                self._page(path, 404, f"There's no {name}.")
+                self._page(path, *self._missing(act, name))
                 return
             revision = entry.get("revision") or entry.get("copies_revision")
             if not revision:
@@ -3696,6 +3880,15 @@ class VaultHandler(Handler):
         self.server.audit(name, f"{act} rate-limited")
         return True
 
+    def _missing(self, act, name):
+        """(code, message) for act on a name that wasn't found."""
+        with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
+            if STORE.absent(name):
+                return 404, f"There's no {name}."
+        self._audit_anyway(name, f"{act} failed")
+        return 500, (f"Couldn't tell whether {name} is still there. Nothing was "
+                     + ("deleted." if act == "delete" else "changed."))
+
     def _check_target(self, act, name):
         """Under store_lock: the (code, message) refusing act on name, or None.
         Checked inside the lock so two pages (or a page and put) can't both
@@ -3703,11 +3896,12 @@ class VaultHandler(Handler):
         try:
             exists = STORE.exists(name)
         except (KeydropError, OSError, subprocess.TimeoutExpired):
-            return 500, "Couldn't read the keychain."
+            self._audit_anyway(name, f"{act} failed")
+            return 500, "Couldn't read the keychain." + (" Nothing was deleted." if act == "delete" else "")
         if act == "add" and exists:
             return 409, f"{name} already exists. Use Rotate on it instead."
         if act != "add" and not exists:
-            return 404, f"There's no {name}."
+            return self._missing(act, name)
         return None
 
     def _delete(self, path, name, offer):
@@ -3724,7 +3918,8 @@ class VaultHandler(Handler):
                     try:
                         entry = STORE.entry(name) if revision else None
                     except (KeydropError, OSError, subprocess.TimeoutExpired):
-                        refusal = 500, "Couldn't read the keychain."
+                        self._audit_anyway(name, "delete failed")
+                        refusal = 500, "Couldn't read the keychain. Nothing was deleted."
                     else:
                         if entry is None or (entry.get("revision") or entry.get("copies_revision")) != revision:
                             refusal = stale
@@ -3751,8 +3946,10 @@ class VaultHandler(Handler):
         (code, message) to show."""
         try:
             STORE.delete(name)
-        except DeleteUnconfirmed as e:
-            self._audit_anyway(name, DELETE_UNCONFIRMED)
+        except (DeleteUnconfirmed, DeletedButUnreadable) as e:
+            # The records are kept: an item they describe may still be there.
+            self._audit_anyway(name, DELETE_UNCONFIRMED if isinstance(e, DeleteUnconfirmed) else
+                               DELETED_UNREADABLE_LEFT)
             return 500, str(e)
         except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
             self._audit_anyway(name, "delete failed")
@@ -3781,13 +3978,13 @@ class VaultHandler(Handler):
             if entry.get("vault") == OpVault.name or name == OP_TOKEN_ITEM:
                 return f"Deleted {name}."
             unknown = STORE.token_missing()
-            if not unknown and not STORE.exists(name):
+            if not unknown and STORE.absent(name):
                 return f"Deleted {name}."
         except (KeydropError, OSError, subprocess.TimeoutExpired):
             unknown = True
         if unknown:
-            return (f"Deleted {name} from the keychain. 1Password is unavailable, so it isn't known whether it has "
-                    "an item with that name too.")
+            return (f"Deleted {name} from the keychain. 1Password couldn't be checked, so it isn't known whether it "
+                    "has an item with that name too.")
         return (f"Deleted {name} from the keychain. 1Password still has an item with that name: choose Delete again "
                 "to remove that one too.")
 
@@ -3817,7 +4014,7 @@ class VaultHandler(Handler):
         notice. Called in page_save, so a cancel waits for the log line."""
         try:
             clear_put_origin(name)
-            trouble, notice = save_item(name, value, schema, rotate_by)
+            trouble, notice = save_item(name, value, schema, rotate_by, new=act == "add")
             with records_of(name, trouble, notice):
                 if note or act == "add":
                     write_note(name, note or None)
@@ -4004,6 +4201,7 @@ class Vault(Server):
         super().__init__(self.handler, token, name, "", pin, port)
         self.expires = expires
         self.flash = ""
+        self.unlisted = False   # the log says 1Password couldn't be listed, and no list has worked since
         self.delete_offers = {}   # VaultHandler._offer_delete
 
     def finish(self):
@@ -4091,7 +4289,7 @@ def serve_child(srv, rec, report_fd):
         srv.server_close()
         with contextlib.suppress(OSError):   # a log that can't be written mustn't leave the route up
             log(rec["name"], outcome)
-        with serve_lock():
+        with serve_lock_if_possible():
             # serve_off leaves a route that is gone or someone else's now
             # (route-gone, say) alone, and counts that as done.
             if serving and not serve_off(rec["tailnet_port"], rec["plain_http"], rec["local_port"]):
@@ -4350,7 +4548,8 @@ def put(name, value, username=None, note="", replace=False, url=None):
                 try:
                     # A replace keeps the rotate-by date, as the page does.
                     trouble, outcome["notice"] = save_item(
-                        name, item, schema, previous.get("rotate_by", "") if exists else "", by_put=True)
+                        name, item, schema, previous.get("rotate_by", "") if exists else "", by_put=True,
+                        new=not exists)
                     with records_of(name, trouble, outcome["notice"]):
                         if note or not exists:
                             write_note(name, note or None)
@@ -4675,15 +4874,40 @@ def launch(srv, token, rec_fields, ttl, host, plain_http, expires=None):
     return f"{scheme}://{host}:{tailnet_port}/{token}"
 
 
+CANCEL_WAIT = 3   # seconds cancel waits for the page to close before it says so
+
+
 def cancel(name):
-    hit = False
-    for rec in read_pending():
-        mine = rec.get("kind") == "vault" if name == "vault" else (
-            rec["name"] == name and rec.get("kind") != "vault")
-        if mine and alive(rec["pid"]):
-            os.kill(rec["pid"], signal.SIGTERM)
-            hit = True
-    return hit
+    """SIGTERM the pages for name. Returns None if no pending record has that
+    name, "" if all its records clear, or else what to tell the caller about
+    those that don't. A record whose page can't be signalled, such as one that
+    died without closing, is left to reap, which tries to clear it and its
+    route."""
+    recs = [rec for rec in read_pending() if (
+        rec.get("kind") == "vault" if name == "vault" else rec["name"] == name and rec.get("kind") != "vault")]
+    if not recs:
+        return None
+    pids = [rec["pid"] for rec in recs if alive(rec["pid"]) and end_page(rec["pid"])]
+    end = time.monotonic() + CANCEL_WAIT
+    while time.monotonic() < end and any(alive(pid) for pid in pids):
+        time.sleep(0.1)
+    if len(pids) < len(recs):
+        with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
+            reap()
+    said = []
+    for rec in recs:
+        # A page drops its record once its route is confirmed gone.
+        if not any(r.get("id") == rec["id"] for r in read_pending()):
+            continue
+        # Its listener closes before its route does, so one that is still
+        # listening hasn't got that far: a change it had started holds the signal.
+        if alive(rec["pid"]) and keydrop_listening(rec["local_port"]):
+            said.append(f"the page for {name} is still finishing a change, so its route is still up. It closes when "
+                        "the change is done; keydrop status lists it until then")
+        else:
+            said.append(f"the page for {name} has stopped, but its route isn't confirmed gone; keydrop status "
+                        "checks again")
+    return "\n".join(dict.fromkeys(said))
 
 
 def status_lines():
@@ -5092,28 +5316,32 @@ def home_stop():
     whether the flag was written (the rest happens either way), and whether
     serve status confirms the home port has no route at all.
     The flag and the process lookup both live in this config's state dir: a
-    page started with another one is only reached through its route."""
-    ensure_state()
-    with serve_lock():
+    page started with another one is only reached through its route. So is one
+    whose record can't be read: it ends when it next sees that its route is gone."""
+    with contextlib.suppress(OSError):
+        ensure_state()
+    with serve_lock_if_possible():
         # A starting page writes its record, then reads this flag; we write
         # the flag, then read records. Either it sees the flag and refuses,
         # or we see its record and SIGTERM it. That ordering is what makes a
         # stop during start-up safe; the lock only narrows the window further.
         saved = mark_stopped("home --stop")
-    pids = [r["pid"] for r in read_pending()
-            if r.get("kind") == "home" and not r.get("teardown_failed") and alive(r["pid"])]
-    for pid in pids:
-        os.kill(pid, signal.SIGTERM)
+    pids = []
+    with contextlib.suppress(OSError):
+        pids = [r["pid"] for r in read_pending()
+                if r.get("kind") == "home" and not r.get("teardown_failed") and alive(r["pid"])]
+    pids = [pid for pid in pids if end_page(pid)]
     end = time.time() + 15
     while time.time() < end and any(alive(p) for p in pids):
         time.sleep(0.1)
-    reap()
+    with contextlib.suppress(OSError):
+        reap()
     st = read_home()
     # No port in this state dir's home.json doesn't mean nothing is serving:
     # a page run under another config (the launchd job, say) wrote its own.
     # So check HOME_PORT anyway, and only report stopped once serve agrees.
     port = st.get("port") or HOME_PORT
-    with serve_lock():
+    with serve_lock_if_possible():
         status = serve_status()
         if status is None:
             return saved, False
@@ -5228,8 +5456,8 @@ def home_cli(rest):
                   + " confirm the serve route is gone (is tailscaled up?); run --stop again", file=sys.stderr)
         if not saved:
             print(("keydrop: the home page is stopped, but the" if gone else "keydrop: the")
-                  + f" stop wasn't saved in {STATE_DIR} (is the disk full?), so the page may start again by "
-                  "itself. Free up space, then run --stop again", file=sys.stderr)
+                  + f" stop wasn't saved in {STATE_DIR} (is the disk full, or the folder not writable?), so the "
+                  "page may start again by itself. Fix that, then run --stop again", file=sys.stderr)
         if not (saved and gone):
             return 1
         print(f"home page stopped; bring it back with {HOME_BACK}")
@@ -5363,9 +5591,12 @@ def main(argv):
             print("\n".join(lines) if lines else "no pending requests")
             return 0
         if cmd == "cancel" and len(rest) == 1:
-            if not cancel(rest[0]):
+            said = cancel(rest[0])
+            if said is None:
                 print(f"keydrop: nothing pending for {rest[0]}", file=sys.stderr)
                 return 1
+            for line in said.splitlines():
+                print(f"keydrop: {line}", file=sys.stderr)
             return 0
         print(USAGE, file=sys.stderr)
         return 2
