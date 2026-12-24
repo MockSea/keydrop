@@ -367,6 +367,7 @@ CSRF_MAX_AGE = 12 * 3600      # a home form older than this asks for a reload
 MAX_BODY = 16 * 1024   # a urlencoded body: the buttons and the schema editor
 MAX_UPLOAD_BODY = MAX_BODY + 8 * 1024   # multipart: the same fields, plus a file of at most 8 KB
 REQUEST_TIMEOUT = 10   # per-connection socket timeout; one slow client can't hold the link
+SECOND_TAP = 2         # seconds a finished request page stays to answer a second tap on Store
 REQUEST_DEADLINE = 20  # seconds for a whole request, however slowly its bytes arrive
 SERVE_TIMEOUT = 20     # `tailscale serve` blocks forever if serve isn't enabled
 PORT_PICK_TRIES = 32   # loopback ports tried before claim_port gives up
@@ -546,7 +547,7 @@ KINDS = {
         schema_field("line2", required=False, label="Address line 2", max=256),
         schema_field("city", label="City", max=128),
         schema_field("state", required=False, label="State or region", max=128),
-        schema_field("postal_code", label="Postal code", max=32),
+        schema_field("postal_code", required=False, label="Postal code", max=32),   # but see needed()
         schema_field("country", label="Country", max=64),
         schema_field("tel", required=False, label="Phone", max=64),
         schema_field("email", required=False, label="Email", max=254),
@@ -557,6 +558,16 @@ KINDS = {
         schema_field("password"),
     ],
 }
+
+
+# An address saved while every country needed a postal code still has this definition.
+OLD_ADDRESS = [dict(f, required=True) if f["name"] == "postal_code" else f for f in KINDS["address"]]
+
+
+def needed(f, us):
+    """Whether a field can't be blank. Some countries have no postal codes, so
+    only an address in the United States needs one."""
+    return f["required"] or us and f["name"] == "postal_code"
 
 
 def kind_schema(kind):
@@ -608,15 +619,24 @@ def csc_fits(network, csc):
     return network == OTHER_NETWORK or len(csc) == (4 if network == "American Express" else 3)
 
 
-def stored_message(schema, value):
-    """What the request page says once value is saved: (heading, detail). A
-    card's network and last four digits are the only part of any value a page
-    shows, and only in the reply to the submit that saved it (SPEC I8)."""
+def card_shown(schema, value):
+    """"Visa ending in 4242" for a card, else "". A card's network and last
+    four digits are the only part of any value a page shows, and only in the
+    reply to the submit that saved it (SPEC I8)."""
     if schema_kind(schema) != "card":
-        return "Stored. You can close this.", ""
+        return ""
     card = json.loads(value)["fields"]
     network = "Card" if card["network"] == OTHER_NETWORK else card["network"]
-    return f"Stored. {network} ending in {card['number'][-4:]}.", "You can close this."
+    return f"{network} ending in {card['number'][-4:]}"
+
+
+def stored_message(card, notice):
+    """What the request page says once the value is saved: (heading, detail).
+    "You can close this." is always last."""
+    close = "You can close this."
+    if not card and not notice:
+        return f"Stored. {close}", ""
+    return "Stored." + (f" {card}." if card else ""), " ".join(filter(None, (notice, close)))
 
 
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
@@ -889,6 +909,8 @@ def validate_schema(data):
                            **({"input": "file"} if f.get("input") == "file" else {})))
     if not any(f["kind"] == "secret" for f in result):
         raise fail
+    if data["service"] == "address" and result == OLD_ADDRESS:
+        result = [dict(f) for f in KINDS["address"]]
     normalized = {"service": data["service"], "fields": result}
     if len(json.dumps(normalized, ensure_ascii=False).encode("utf-8")) > 8192:
         raise fail
@@ -1038,8 +1060,10 @@ def field_value(f, kind, fields, us):
                 raise FieldError(f"{label} doesn't look right. {kind_advice(f['name'], typed, us)}", control)
         elif kind:
             v = ""
-        v = one_value(v, b"", f["max"], f"{label} is too long.", control)
-    if f["required"] and not v.strip():
+        # Characters, as the input's maxlength counts. STORE.fits has the limit in bytes.
+        if len(v) > f["max"]:
+            raise FieldError(f"{label} is too long.", control)
+    if needed(f, us) and not v.strip():
         raise FieldError(f"Nothing was entered for {label}.", control)
     if v and f["kind"] == "url":
         try:
@@ -1271,6 +1295,13 @@ def item_typed(name):
     return entry.get("type") == "credential" or bool(read_items().get(name, {}).get("schema"))
 
 
+def field_names(fields):
+    """An item's field names, for an error. Only those that look like a
+    schema's: in 1Password anyone with the vault can type any label."""
+    known = [f for f in fields if FIELD_RE.fullmatch(f)]
+    return ", ".join(known + (["others not named here"] if len(known) < len(fields) else [])) or "no fields"
+
+
 def envelope_field(raw, selected, name):
     try:
         data = json.loads(raw)
@@ -1278,12 +1309,8 @@ def envelope_field(raw, selected, name):
             raise ValueError()
         fields = data["fields"]
         if selected not in fields:
-            # Name the fields the item has, but only those that look like a
-            # schema's: in 1Password anyone with the vault can type any label.
             # The --field argument itself isn't echoed, as no argument is.
-            known = [f for f in fields if FIELD_RE.fullmatch(f)]
-            others = ["others not named here"] if len(known) < len(fields) else []
-            raise KeydropError(f"Field is absent: {name} has {', '.join(known + others) or 'no fields'}.")
+            raise KeydropError(f"Field is absent: {name} has {field_names(fields)}.")
         value = fields[selected]
         if not isinstance(value, str):
             raise ValueError()
@@ -1309,7 +1336,12 @@ def item_value(name, raw, selected=None):
             raise KeydropError("Unknown field.")
         return raw
     if not selected:
-        raise KeydropError("Credentials require get <name> --field <name>.")
+        kind = schema_kind(read_items().get(name, {}).get("schema")) or "credential"
+        try:
+            names = field_names(json.loads(raw)["fields"])
+        except (ValueError, KeyError, TypeError):
+            raise KeydropError("The item is invalid.") from None
+        raise KeydropError(f"{name} is {'an' if kind == 'address' else 'a'} {kind}. Add --field with one of: {names}.")
     return envelope_field(raw, selected, name)
 
 
@@ -1540,6 +1572,15 @@ class KeychainVault:
         return not keychain_exists(name)
 
 
+class OpFailed(KeydropError):
+    """op ran and exited with an error. The message may be shown on a page, so
+    what it was running is kept apart, for the command line."""
+
+    def __init__(self, action, status):
+        super().__init__("1Password returned an error: it may be unreachable, or have refused the token")
+        self.ran = f"op item {action} exited {status}"
+
+
 class OpNotRun(KeydropError):
     """op never started, so it did nothing. After any other failure, what it
     did isn't known: op's exit status can't tell a refusal from a lost answer."""
@@ -1547,7 +1588,7 @@ class OpNotRun(KeydropError):
 
 class StoredBut(VaultTrouble):
     """The value is saved, and something after that went wrong. event is the
-    fixed words the logs say for it, and heading is the request page's title."""
+    fixed words the logs say for it."""
 
 
 class OldCopyLeft(StoredBut):
@@ -1600,11 +1641,11 @@ class NothingDeleted(VaultTrouble):
 
 class NotRecorded(StoredBut):
     """The value is saved, but its type, dates, note or log line isn't. copy:
-    an old copy may be there too."""
-    heading = "Stored, but its records weren't."
+    an old copy may be there too. also: what else the save had to say."""
 
-    def __init__(self, message, copy):
+    def __init__(self, message, copy, also):
         super().__init__(message)
+        self.also = also
         self.event = NOT_RECORDED + (", and a copy may remain" if copy else "")
 
 
@@ -1617,7 +1658,8 @@ def records_of(name, trouble, notice):
     except (KeydropError, OSError, subprocess.TimeoutExpired):
         said = (f"{name} was saved, but its records weren't. Its type, note or rotate-by date may be wrong until "
                 "it is rotated on the vault page.")
-        raise NotRecorded(" ".join(filter(None, (said, str(trouble or ""), notice))), bool(trouble)) from None
+        also = " ".join(filter(None, (str(trouble or ""), notice)))
+        raise NotRecorded(f"{said} {also}".rstrip(), bool(trouble), also) from None
 
 
 @contextlib.contextmanager
@@ -1757,7 +1799,7 @@ class OpVault:
         finally:
             token = env = None
         if r.returncode != 0:
-            raise KeydropError(f"op item {args[0]} exited {r.returncode}")
+            raise OpFailed(args[0], r.returncode)
         return r.stdout
 
     @classmethod
@@ -2117,6 +2159,10 @@ class OpVault:
         return False
 
 
+# Said on pages too, where "this Mac" would mean nothing to someone on a phone.
+THE_KEYCHAIN = "the keychain on the Mac that runs keydrop"
+
+
 class Vaults:
     """Where everything looks an item up and saves it: the keychain, plus 1Password once it is set up (OpVault.active).
 
@@ -2142,12 +2188,19 @@ class Vaults:
         nothing can be read from it or saved there."""
         return bool(OP_VAULT) and not self.op.active()
 
+    def falls_back(self, name):
+        """Whether a save of name goes to the keychain only because the
+        1Password token is missing."""
+        return name != OP_TOKEN_ITEM and self.token_missing() and not keychain_exists(name)
+
+    def keychain_ahead(self, name):
+        """What to tell the owner before name is saved there, or ""."""
+        return f"1Password isn't available, so this will be saved in {THE_KEYCHAIN}." if self.falls_back(name) else ""
+
     def keychain_instead(self, name):
-        """What to tell the owner once name is saved, if it is about to go to
-        the keychain only because the token is missing; otherwise ""."""
-        if name == OP_TOKEN_ITEM or not self.token_missing() or keychain_exists(name):
-            return ""
-        return f"The 1Password token is missing, so {name} was saved in this Mac's keychain instead."
+        """The same once it is saved. Asked before the save, which settles it."""
+        return (f"The 1Password token is missing, so {name} was saved in {THE_KEYCHAIN} instead."
+                if self.falls_back(name) else "")
 
     def capabilities(self):
         """The page shows one size limit before it knows the vault: the smaller."""
@@ -2190,7 +2243,7 @@ class Vaults:
         if not OP_VAULT:
             return entries, ""
         if not self.op.active():
-            return entries, out + " Its token is missing, so new items are saved in this Mac's keychain."
+            return entries, out + " Its token is missing, so new items are saved in " + THE_KEYCHAIN + "."
         try:
             return dict(self.op.list(), **entries), ""
         except (KeydropError, OSError, subprocess.TimeoutExpired):
@@ -2911,6 +2964,7 @@ PAGE_SCRIPT = r"""
   function place() {
     placeState();
     zip.setAttribute('inputmode', inUS() ? 'numeric' : 'text');
+    zip.required = inUS();
     [zip, tel].forEach(function (el) {
       var last = came.get(el), given = last && last.shown === el.value ? last.given : el.value;
       show(el, given, TYPED.test(given) && inUS());
@@ -2949,8 +3003,7 @@ PAGE_SCRIPT = r"""
     if (ends.textContent !== text) ends.textContent = text;
   }
 
-  // The page ends with the first submit, so a second tap would replace
-  // "Stored" with a connection error.
+  // The link takes one submit, so a second tap can only repeat its reply.
   function busy(on) {
     if (!store) return;
     store.disabled = on;
@@ -3023,7 +3076,7 @@ AUTOFILL = {
 
 # Password managers match a login to the page's own website, which here is
 # keydrop's, so they can't suggest the right one.
-LOGIN_HINT = "Your phone can't tell which site this is for. Open its passwords list and search for the login."
+LOGIN_HINT = "Your phone can't tell which site this is for. Open your phone's passwords list and search for the login."
 
 UPLOAD = "multipart/form-data"
 
@@ -3084,7 +3137,8 @@ def kind_control(kind, f, problems, focus):
             f'<select id="f_exp_{part}" name="f_exp_{part}" autocomplete="cc-exp-{part}"{extra(f"f_exp_{part}")}>'
             f'{options(choices)}</select></div>' for part, choices in (("month", months), ("year", years))) + '</div>')
     label = (f'<label for="{ident}"{" id=" + chr(34) + "label_state" + chr(34) if name == "state" else ""}>'
-             f'{html.escape(f["label"])}' + ("" if f["required"] else " (optional)") + '</label>' + beside(ident))
+             f'{html.escape(f["label"])}' + ("" if f["required"] else " (optional outside the US)"
+                                             if name == "postal_code" else " (optional)") + '</label>' + beside(ident))
     if name == "country":
         return (label + f'<select id="{ident}" name="{ident}" autocomplete="country"{extra(ident)}>'
                 + options(COUNTRIES.items(), "US") + '</select>')
@@ -3142,8 +3196,7 @@ def credential_inputs(schema, focus=False, carry_schema=True, problems=None):
     return out
 
 
-# A second tap gets no answer, since the page ends with the first, and would
-# hide the "Stored" screen. The script turns the button off as well.
+# A second tap saves nothing (_second_tap). The script turns the button off as well.
 SAVING_HINT = "Saving can take a few seconds. Tap Store once."
 
 
@@ -3157,7 +3210,7 @@ def link_ends(expires):
             f'{day}at {html.escape(time.strftime("%-I:%M %p %Z", end))}</time>.')
 
 
-def render_form(name, note, action, error="", schema=None, expires=None, csrf="", problems=None):
+def render_form(name, note, action, error="", schema=None, expires=None, csrf="", problems=None, notice=""):
     """The request page: exactly the requester's fields. There is no field
     editor here: what the requester asked for is what gets stored."""
     kind = schema_kind(schema)
@@ -3167,6 +3220,7 @@ def render_form(name, note, action, error="", schema=None, expires=None, csrf=""
     body = (f'<div class="entry"><p class="meta">{heading}</p><h1>{html.escape(name)}</h1>'
             + (f"<p>{html.escape(note)}</p>" if note else "")
             + f'<p>It goes straight into the vault. {shown}</p>'
+            + (f"<p>{html.escape(notice)}</p>" if notice else "")
             + (f"<p>{LOGIN_HINT}</p>" if kind == "login" else "")
             + error_line(error, problems, schema)
             + f'<form method="post" action="{html.escape(action)}" autocomplete="{"on" if kind else "off"}" enctype="{UPLOAD}">'
@@ -3246,6 +3300,7 @@ def render_entry(action, csrf, name="", schema=None, act="add", rotate_by="", er
                + html.escape(rotate_by) + '"' + invalid("rotate_by", problems) + '>'
                + credential_inputs(schema, problems=problems))
     return PAGE.format(body='<div class="entry"><p class="meta">KEY MANAGEMENT</p><h1>' + html.escape(title) + '</h1><p>Rotation replaces the complete credential. Update the service first, then store all new fields here.</p>'
+        + (f"<p>{LOGIN_HINT}</p>" if schema_kind(schema) == "login" else "")
         + error_line(error, problems, schema)
         + vault_form(action, csrf, act, fields, "Rotate credential" if rotating else "Store", enctype=UPLOAD)
         + schema_editor(action, csrf, name, schema, act="rotate" if rotating else "add")
@@ -3634,14 +3689,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send(403, render_message("That form is stale. Reload the page.").encode())
         return True
 
+    def _finish(self, code, text, detail, digest):
+        """The reply to the submit that uses the link up. Kept, before it is
+        sent, for a second tap on Store (_second_tap)."""
+        body = render_message(text, detail).encode()
+        self.server.final = digest, code, body
+        self._send(code, body)
+
+    def _digest(self, value):
+        """Tells the same submission from another without keeping its value."""
+        return hmac.digest(self.server.csrf.encode(), value.encode("utf-8", "surrogatepass"), "sha256")
+
+    def _used(self):
+        """S-USED: the link has had its submit."""
+        self._send(410, render_message("This link has already been used.").encode())
+
+    def _second_tap(self, fields):
+        """A submit after the one that used the link up. The browser shows
+        this reply in place of the first one's, so the same submission gets
+        the same reply. Any other gets S-USED, and nothing is ever saved."""
+        digest, code, body = self.server.final
+        try:
+            same = hmac.compare_digest(
+                self._digest(submitted_item(fields, self.server.schema, form_schema=False)[0]), digest)
+        except (KeydropError, ValueError):
+            same = False
+        if same:
+            self._send(code, body)
+        else:
+            self._used()
+
     def _form_page(self, path, error="", problems=None, code=200):
         srv = self.server
+        try:
+            notice = STORE.keychain_ahead(srv.name)
+        except (KeydropError, OSError, subprocess.TimeoutExpired):
+            notice = ""   # the keychain can't be read, so a save would fail and say so
         self._send_form(code, render_form(srv.name, srv.note, path, error, srv.schema,
-                                          getattr(srv, "expires", None), srv.issue_csrf(), problems), srv.schema)
+                                          getattr(srv, "expires", None), srv.issue_csrf(), problems, notice), srv.schema)
 
     def do_GET(self):
         path = self._authorised()
-        if path:
+        if path and self.server.final:
+            self._used()
+        elif path:
             self._form_page(path)
 
     def do_POST(self):
@@ -3653,12 +3744,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if self._csrf_refused(fields):
             return
+        if self.server.final:
+            self._second_tap(fields)
+            return
         try:
             # The requester's schema, never one from the form (SPEC 6).
             value, schema = submitted_item(fields, self.server.schema, form_schema=False)
             if not STORE.fits(self.server.name, value, bool(schema)):
                 raise FieldError(TOO_LONG, None)
-            heading, detail = stored_message(schema, value)
+            card, digest = card_shown(schema, value), self._digest(value)
         except BadForm:
             self._bad_form()
             return
@@ -3679,7 +3773,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if ((expected is None and current is not None) or
                         (expected is not None and (current or {}).get("revision") != expected)):
                     self.server.outcome = "store-failed"
-                    self._send(409, render_message("The item changed. Ask for a new link.").encode())
+                    self._finish(409, "The item changed. Ask for a new link.", "", digest)
                     return
                 clear_put_origin(self.server.name, self.server.deadline)
                 if self._past_deadline():
@@ -3703,16 +3797,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._expired()
             return
         except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
-            if isinstance(e, StoredBut):
-                said = e.heading
+            detail = str(e) if isinstance(e, VaultTrouble) else ""
+            if isinstance(e, NotRecorded):
+                said, detail = f"Stored. {card + '. ' if card else ''}Its note or type may be wrong.", e.also
+            elif isinstance(e, StoredBut):
+                said, detail = e.heading, (f"Card saved: {card}. " if card else "") + detail
             else:
                 self.server.outcome, said = "store-failed", "Couldn't store it."
-            self._send(500, render_message(f"{said} Tell whoever sent you the link.",
-                                           str(e) if isinstance(e, VaultTrouble) else "").encode())
+            self._finish(500, f"{said} Tell whoever sent you the link.", detail, digest)
             return
         finally:
             value = fields = None
-        self._send(200, render_message(heading, " ".join(filter(None, (notice, detail)))).encode())
+        self._finish(200, *stored_message(card, notice), digest)
 
     def _reject(self):
         if self._screened():
@@ -4114,6 +4210,7 @@ class Server(http.server.HTTPServer):
         self.token, self.name, self.note, self.pin = token, name, note, pin
         self.bad = self.requests = 0
         self.outcome = None
+        self.final = None   # a request page's last reply: (digest of its submission, status, body)
         self.csrf = secrets.token_urlsafe(32)
         # The link's end on the monotonic clock, so a wall-clock change can't
         # stretch it; request() and vault() set it, home has none.
@@ -4228,7 +4325,28 @@ def run_until_done(srv, deadline):
         if why:
             return why
         srv.handle_request()
+    if srv.final:
+        answer_second_tap(srv)
     return srv.outcome
+
+
+def answer_second_tap(srv):
+    """The page is done, but a second tap on Store may be waiting or on its
+    way. With no answer, the browser would show a connection error in place of
+    "Stored". Every check still runs and nothing can be saved (_second_tap).
+    It lasts SECOND_TAP at most, never past the link's end, and leaves the
+    outcome as it was."""
+    outcome = srv.outcome
+    srv.deadline = min(srv.deadline, time.monotonic() + SECOND_TAP)
+    try:
+        while srv.outcome == outcome and srv.bad < MAX_BAD and srv.requests < srv.max_requests:
+            left = srv.deadline - time.monotonic()
+            if left <= 0:
+                break
+            srv.timeout = min(0.5, left)
+            srv.handle_request()
+    finally:
+        srv.outcome = outcome
 
 
 class Refused(Exception):
@@ -4272,8 +4390,8 @@ def serve_child(srv, rec, report_fd):
         report_fd = None
         outcome = run_until_done(srv, srv.deadline)
     except Terminated as e:
-        # Already "stored...": the signal came once a request's value was saved.
-        outcome = (srv.outcome if (srv.outcome or "").startswith("stored") else
+        # The signal came once the page had its last reply, or a value was saved.
+        outcome = (srv.outcome if srv.final or (srv.outcome or "").startswith("stored") else
                    f"{e.event or 'cancelled'} ({e})")
     except Refused as e:
         outcome = f"refused ({e})"
@@ -4409,6 +4527,14 @@ def request(name, note, ttl, plain_http=False, schema=None, *, warn=False):
             raise RefusedError(copies_message(name))
         if current is not None and not revision:
             raise RefusedError(f"{name} has no write revision. Rotate it before requesting a replacement.")
+        fallback = STORE.falls_back(name)
+    if warn and fallback:
+        print(f"keydrop: 1Password isn't available: its token is missing. {name} will be saved in this Mac's keychain, "
+              f"and stay there. To save it in 1Password: keydrop cancel {name}, keydrop request {OP_TOKEN_ITEM}, "
+              "then this request again", file=sys.stderr)
+    if warn and schema_kind(schema) == "login" and not note:
+        print("keydrop: with no note, the page can't say which site's login to look for. To say it: "
+              f'keydrop cancel {name}, then this request again with --note "the site this is for"', file=sys.stderr)
     if warn and revision:
         print(f"keydrop: {name} already exists: a value stored through this link "
               "replaces it, and the old one can't be got back (keydrop cancel "
@@ -5600,6 +5726,10 @@ def main(argv):
             return 0
         print(USAGE, file=sys.stderr)
         return 2
+    except OpFailed as e:
+        print(f"keydrop: {e} ({e.ran}). " + ("" if cmd == "put" else "Nothing was changed. ")
+              + f"To replace the token: keydrop request {OP_TOKEN_ITEM}", file=sys.stderr)
+        return e.exit_code
     except KeydropError as e:
         print(f"keydrop: {e}", file=sys.stderr)
         return e.exit_code

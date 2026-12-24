@@ -141,7 +141,9 @@ machine MUST refuse to run there and say which one.
 
 **I1. One-shot link.** A request link accepts exactly one successful
 submission. After it, the listener shuts down and teardown attempts route
-removal under I7. A replayed link gets no form.
+removal under I7. A replayed link gets no form. The listener MAY first stay up
+for a second tap on `Store` (7.2), for 2 seconds at most and never past the TTL.
+It stores nothing in that time.
 
 **I2. Bounded lifetime.** Every request link has a TTL. The default is 15
 minutes and the maximum is 1 hour. At expiry the listener shuts down
@@ -203,7 +205,8 @@ The vault and home pages are write-only.
 
 There is one exception. When a `card` request (5.7) is stored, the reply to
 that submit names the card's network and shows the last four digits of its
-number, so the owner can see which card went in. Nothing else of the card is
+number, so the owner can see which card went in. A second tap on `Store` gets
+that reply again (7.2). Nothing else of the card is
 shown, and those two appear nowhere else: not in a header, URL, page title,
 log, state file, `list`, a later page, or the vault and home pages.
 
@@ -281,7 +284,7 @@ Every field has:
 | `label` | exact text shown above the input |
 | `kind` | `secret`, `text`, `url` or `select` (one of a fixed `options` list) |
 | `required` | whether the submit is refused without it |
-| `max` | maximum length in bytes after UTF-8 encoding |
+| `max` | maximum length: in characters for a typed value, in bytes for a file. The vault's `max_bytes` (8.1) limits the whole item |
 | `check` | optional validation, applied server-side |
 | `input` | optional, `text` (the default) or `file`; see below |
 
@@ -410,7 +413,7 @@ inputs carry the `autocomplete` token below instead of the no-save attributes
 | | `line2` | Address line 2 | no | `address-line2` | text |
 | | `city` | City | yes | `address-level2` | text |
 | | `state` | State or region | no | `address-level1` | text |
-| | `postal_code` | Postal code | yes | `postal-code` | text |
+| | `postal_code` | Postal code | only in the US | `postal-code` | text |
 | | `country` | Country | yes | `country` | picker |
 | | `tel` | Phone | no | `tel` | tel, tel |
 | | `email` | Email | no | `email` | email, email |
@@ -422,7 +425,8 @@ inputs carry the `autocomplete` token below instead of the no-save attributes
   It is the only judge; the page's script (7.1) is a convenience.
   - `number` is stored as digits only, 12 to 19 of them, and must pass the Luhn
     check. Its input has no `maxlength`, which would cut a spaced number short.
-  - `exp` is stored as `MM/YYYY`; a month in the past is refused. The page has a
+  - `exp` is stored as `MM/YYYY`; a month in the past, or a year more than 30
+    ahead, is refused. The page has a
     month picker (`01 - January`) and a year picker that starts at this year,
     sent as `exp_month` and `exp_year`. One `exp` (`1/29`, `01/2029`) is
     accepted in their place, never beside them.
@@ -436,6 +440,12 @@ inputs carry the `autocomplete` token below instead of the no-save attributes
     `(555) 555-5555`, with ` x12` for an extension; an area code that starts with
     0 or 1 is refused. A `tel` that starts with `+` is stored as typed.
   - For any other country, `state`, `postal_code` and `tel` are stored as typed.
+    A `tel` needs at least 5 digits.
+  - `postal_code` can't be blank when `country` is `US`. Some countries have none,
+    so elsewhere it can. Its label ends `(optional outside the US)`, and only the
+    script marks the input `required`, while the country is the United States. An
+    item saved under a definition that always required it is still an `address`.
+  - `email` needs an `@` with text on both sides and no spaces.
   - Other values are trimmed, except `password`, which is stored exactly.
 - A stored `card` has one more field, `network`. The server works it out from the
   first digits of `number` when the card is saved, and `get --field network`
@@ -468,9 +478,10 @@ inputs carry the `autocomplete` token below instead of the no-save attributes
 - `get` and `run` need `--field`, as for a credential.
 - The transport must be HTTPS. Browsers don't offer cards on a plain page. A
   vault page served over plain HTTP neither shows nor stores these types.
-- The `login` page says `Your phone can't tell which site this is for. Open its
-  passwords list and search for the login.` Password managers match logins to
-  the page's own website.
+- The `login` page, and the vault's form to rotate one, say `Your phone can't tell
+  which site this is for. Open your phone's passwords list and search for the
+  login.` Password managers match logins to the page's own website. `request`
+  suggests a `--note` on stderr when a `login` has none.
 
 ## 6. Command interface
 
@@ -709,17 +720,17 @@ The macOS reference uses “run keydrop home --unlock on the Mac” and
 | ID | When | HTTP | Body |
 |---|---|---|---|
 | S-FORM | owner, valid token, page open | 200 | the form for the type (7.3) |
-| S-STORED | submit stored and verified | 200 | `<h1>Stored. You can close this.</h1>`; for a `card`, `<h1>Stored. {Network} ending in {last four digits}.</h1>` and `<p>You can close this.</p>`, with `Card` in place of the network when it is `Other` (I8) |
+| S-STORED | submit stored and verified | 200 | `<h1>Stored. You can close this.</h1>`; for a `card`, `<h1>Stored. {Network} ending in {last four digits}.</h1>` and `<p>You can close this.</p>`, with `Card` in place of the network when it is `Other` (I8). If the item went to another vault than the one set up, `<h1>Stored.</h1>` (or the card's heading), then where it went, then `You can close this.` |
 | S-EMPTY | a required field was blank: no typed value and no file | 400 | the form again, with `<p class="err">Nothing was entered.</p>` (for a typed item, `Nothing was entered for {Label}.`), the field's input marked `aria-invalid` and pointing at the error; the link is not used up. An autofill type's form shows its errors as in 7.3, and for a blank picker says `Choose the expiry month.`, `year` or `month and year` |
 | S-INVALID | a field failed its check, got both a typed value and a file, or got a file that isn't text (I13) | 400 | the form again, with `<p class="err">{Label} doesn't look right.</p>`, or for an upload `Paste a value or choose a file, not both.` or the file's own reason; the link is not used up. An autofill type's form shows its errors as in 7.3 |
 | S-TOO-LONG | a field or the encoded item is over its limit, after every file is read | 400 | the form again, with `<p class="err">That's too long to store in this vault.</p>`; the link is not used up |
 | S-BAD-FORM | body malformed or wrong fields: a percent-escape that isn't one or doesn't decode to UTF-8, a body shorter than its `Content-Length`, more than one `Content-Length` or any `Transfer-Encoding`, a field the form doesn't have, or a schema on a request page | 400 | `<h1>That didn't look like the form.</h1>`; counts as a bad request |
 | S-TOO-BIG | body over the fixed cap (I13), refused before it is read | 413 | `<h1>That's too long to store in this vault.</h1>`; counts as a bad request |
-| S-STORE-FAILED | vault write failed or didn't verify | 500 | `<h1>Couldn't store it. Tell whoever sent you the link.</h1>` |
+| S-STORE-FAILED | vault write failed or didn't verify | 500 | `<h1>Couldn't store it. Tell whoever sent you the link.</h1>`, then a `<p>` if there is something to know, such as that a copy may be left in the vault. It names no command and no exit status |
 | S-STALE | form token missing, wrong or aged out, or another site's Origin or Fetch Metadata (7.3) | 403 | `<h1>That form is stale. Reload the page.</h1>`; counts as a bad request unless it is a real token that aged out |
 | S-EXPIRED | TTL passed, listener still up (a request in flight when it passed) | 410 | `<h1>This link has expired. Ask for a new one.</h1>`; nothing is stored |
 | S-CANCELLED | cancelled, listener still up | 410 | `<h1>This link was cancelled. Nothing was stored.</h1>` |
-| S-USED | already stored, listener still up | 410 | `<h1>This link has already been used.</h1>` |
+| S-USED | a submit has used the link up, listener still up | 410 | `<h1>This link has already been used.</h1>` |
 | S-GONE | listener is down | none | connection refused, or the transport's own error |
 | S-REFUSED | wrong identity, wrong token, wrong Host, route not ours; any method but GET and POST, after the same checks | 404 | empty body |
 | S-BAD-LINK | home only: a wrong token, or any method but GET and POST, on a request that carries the owner's identity and is a strike under I10 | 404 | `<h1>This link isn't valid.</h1>` and `<p>It may be an old bookmark that keydrop home --new-link replaced, or mistyped. That was bad request {n} of {max} in 24 hours; at {max} this page locks until you {unlock}.</p>`; on the strike that locks it, `<p>That was bad request {max} of {max} in 24 hours, so this page is now locked. To bring it back, {unlock}, then {restart}.</p>`; counts as a bad request |
@@ -741,7 +752,16 @@ How the states fit together:
   S-EXPIRED, S-CANCELLED and S-USED are shown only when a request arrives
   between the event and the teardown, or on a surface that stays up (vault,
   home), and only to the owner holding the right token. An implementation
-  MUST NOT keep a listener up longer just to show them.
+  MUST NOT keep a listener up longer just to show them, except for a second tap.
+- **A second tap on `Store` gets the first one's reply.** A browser drops the
+  first submit when a second one starts, and shows only the second's reply. With
+  no listener, that is a connection error after the value was saved. So a request
+  page that has answered the submit that used the link up MAY listen for up to 2
+  seconds more, never past the TTL. Every check in this section still applies. A
+  submit with the form token and exactly the same values gets the same status and
+  body, whether the save worked or not. Any other submit, or a GET, gets S-USED.
+  Nothing is stored and no form is shown. To compare, the page keeps a keyed
+  digest of the submission, in memory, not the values.
 - **The form tells the owner the deadline.** On a surface with a deadline,
   S-FORM states when the link ends, in the host's local time with its
   zone (`Link ends at 10:41 PM PST.`), and with the date when that isn't today
@@ -789,8 +809,7 @@ error is between its field's label and control and says what to fix. It never
 quotes a value or names the card's network: the advice on `csc` is the same for
 every card. The first wrong control has `autofocus`.
 
-The page ends with the first good submit, so a second tap on `Store` would put a
-connection error in place of S-STORED. Below the button a request page for
+A second tap on `Store` saves nothing (7.2). Below the button a request page for
 these types says `Saving can take a few seconds. Tap Store once.` The script
 turns the button off on submit, and on again if the browser shows the page from
 its cache.
@@ -1101,7 +1120,7 @@ the worked example for each check, listed in the last column.
 | C-06 | Missing, wrong, empty, suffixed, doubled and lookalike identity headers all get S-REFUSED and store nothing | I3, T2 | `test_login_units`, `test_pin_on_request`, `test_header_spoofs` |
 | C-07 | Nothing starts without a configured owner | I3 | `test_pin_on_request` |
 | C-08 | Wrong tokens get S-REFUSED; the limit of bad requests ends the page and closes the route | I4, I7 | `test_units`, `test_lockout` |
-| C-09 | A second submit after S-STORED gets no form | I1 | `test_local_flow` |
+| C-09 | A second submit after S-STORED gets no form. The same submission again gets the same reply and is saved once; other values, a GET, a wrong form token or another identity never get that reply; the wait ends within 2 seconds and by the TTL, and the log keeps the first outcome | I1, I2, 7.2 | `test_local_flow`, `SecondTap` in `keydrop-autofill-test` |
 | C-10 | The route is closed and confirmed gone after submit, TTL, lockout, cancel and SIGKILL (by reap) | I2, I7 | `test_local_flow`, `test_expiry`, `test_lockout`, `test_cancel`, `test_sigkill_reaped_local` |
 | C-11 | A teardown the transport doesn't confirm is retried and not reported done | I7 | `test_teardown_failure` |
 | C-12 | The orphan sweep removes only ledgered routes that still point where keydrop pointed them | I7 | `test_orphan_shape`, `test_orphan_sweep`, `test_sweep_spares_other_state_dirs` |
@@ -1130,7 +1149,7 @@ the worked example for each check, listed in the last column.
 | C-35 | Each autofill type renders exactly its fields with the tokens in 5.7 and no no-save attributes, stores and reads back each field, and is refused until policy names it; other types keep the no-save attributes | 5.7, 7.3 | `keydrop-autofill-test` |
 | C-36 | With a second vault set up, a new name goes there, a failed write there reports failure and leaves nothing in the first vault, and the access token is in no argv, log or state file, and `get` and `run` refuse its item, whatever prefix or item name the environment sets | I5, I6, 8.2 | `keydrop-autofill-test` |
 | C-37 | With a second vault set up:<br>- A create there that takes effect but times out, fails or is cancelled (a page, or `put` ended by SIGTERM, SIGHUP or SIGINT) leaves no second item, or the error says one may be there. For a cancelled page the log says it, in fixed words.<br>- A page cancelled once the value is saved, even by two different signals, still records the item, its note and that it was stored.<br>- A replace whose old item may be left is reported and logged as stored, not as a failure. It never deletes a verified new item, whatever the old one's delete reports, and the item's recorded type is the new one's.<br>- A page cancelled during a delete logs what became of the item.<br>- A delete is checked, whether it failed or reported success. If the item is gone, it is logged as deleted and its records are cleared. If that can't be told, as with an empty or unreadable answer, it is logged as not confirmed.<br>- One list entry that can't be read doesn't stop the delete of another item. The page and log then say that entry is there, and the records are kept.<br>- A delete that was never sent says nothing was deleted.<br>- An item deleted during a save counts as gone only if a later list lacks it, whatever `op` reported.<br>- An answer that can't be decoded or nests too deeply is a failure with a page and a log line, and the first vault's items still show.<br>- An add replaces no item in either vault when a lookup fails.<br>- An empty answer before a save leads to no second item with that name and replaces nothing. The first save into an empty vault works whether its list is `[]` or empty.<br>- A save or delete that worked but whose records couldn't be written is reported and logged as that, not as a failure.<br>- Clearing several items with one name never leaves only an older one.<br>- An outage there neither hides nor blocks deleting the first vault's items. | I6, 8.1 | `keydrop-autofill-test` |
-| C-38 | With a second vault named but its access token missing, a save that goes to the first vault instead says so, and the vault page says the second one's items are missing; a failed read in the first vault never returns the second one's value for that name; an item in the second vault with two filled-in fields of one name is an error, not a guess; no error quotes a field name from there that doesn't match the field id pattern | I6, 8.1 | `keydrop-autofill-test` |
+| C-38 | With a second vault named but its access token missing, `request` and the form say before anything is saved that it will go to the first vault, a save that goes there says so, and the vault page says the second one's items are missing; a failed read in the first vault never returns the second one's value for that name; an item in the second vault with two filled-in fields of one name is an error, not a guess; no error quotes a field name from there that doesn't match the field id pattern | I6, 8.1 | `keydrop-autofill-test` |
 | C-39 | A card's `network` is right at both ends of every range in 5.7, is `Other` outside them without refusing the card, sets the length of `csc`, reads back from every vault, is refused when a form sends it, and a stored one that isn't a name in 5.7 is refused without being quoted, also when the item's type record is missing; the network and last four digits are in the reply to the submit that stored the card and in no header, title, log, state file, `list`, later page or vault page | I5, I8, 5.7 | `keydrop-autofill-test` |
 | C-40 | Each autofill form submits and stores without its script; every spelling in 5.7 is stored in its one form and other countries' values as typed; a refused submit has every error beside its field and no typed value. The script stops nothing the server would take. The script's bytes are the same for every request and match the policy's hash, every other page has no script and the plain policy, and typed, pasted, edited and autofilled input all end up formatted with the cursor in place. The script gives the end time in the phone's own zone, also where the UTC date is already the next day; without it, every page gives the time with its zone | 5.7, 7.1, 7.3 | `keydrop-autofill-test` |
 
@@ -1301,8 +1320,9 @@ The reference differs from the spec in the following ways.
 - **Page shell and copy.** Every page, the request and message pages
   included, uses the reference's own shell, and bare responses are
   `text/plain`. The request form labels a plain secret `Secret value`, adds
-  a `SECRET REQUEST` heading for a plain secret or `CREDENTIAL REQUEST`
-  for typed fields, and puts the deadline after the form.
+  a `SECRET REQUEST` heading for a plain secret, `CARD REQUEST`, `ADDRESS REQUEST`
+  or `LOGIN REQUEST` for an autofill type, or `CREDENTIAL REQUEST` for other
+  typed fields, and puts the deadline after the form.
   Per-field size errors read `{Label} is too long.` or `Value is too long.`
   The vault and home pages are a key-management view (search, rotation
   dates, activity), and their copy doesn't match the 7.4 table: the
@@ -1359,8 +1379,9 @@ The reference differs from the spec in the following ways.
   serve --http` inside the tailnet, which T3 and 9.4 rule out. The
   owner-identity check still applies. Home has no `--http`.
 - **States.** It answers S-EXPIRED only to a request in flight when the link
-  ends, and has no S-CANCELLED or S-USED screens. Once a page is done it is
-  S-GONE. A request whose target revision changed returns 409 with
+  ends, and S-USED only while it waits for a second tap (7.2). It has no
+  S-CANCELLED screen. After that wait a page is S-GONE. Until then `status` lists
+  the name, and another `request` or `put` for it is refused as pending. A request whose target revision changed returns 409 with
   `The item changed. Ask for a new link.`, outside the §7.2 state table.
 - **Copy.** The vault confirm text says "keychain" (`It goes from the keychain
   for good.`, `Couldn't read the keychain.`). For an item in 1Password it says
@@ -1459,7 +1480,8 @@ The reference differs from the spec in the following ways.
   again if it can't confirm that.
 - **Records that can't be written.** If the value is saved and its type, note,
   dates or `stored` log line then can't be written, the request page says
-  `Stored, but its records weren't. Tell whoever sent you the link.`, the vault
+  `Stored. Its note or type may be wrong. Tell whoever sent you the link.`, with the
+  card's network and last four digits after `Stored.` for a card, the vault
   page and `put` say `<name> was saved, but its records weren't.` with what to
   do, and the log says `stored, but its records weren't`, with `, and a copy may
   remain` if the old 1Password item may be there too. The pages answer 500 and

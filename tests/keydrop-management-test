@@ -39,7 +39,7 @@ def oneshot_handler(name, schema, fields, responses=None):
     """A request-page handler with no server or socket behind it: the form
     arrives already parsed, carrying the page's form token."""
     h = object.__new__(KD.Handler)
-    h.server = types.SimpleNamespace(name=name, note="", schema=schema, outcome=None, bad=0,
+    h.server = types.SimpleNamespace(name=name, note="", schema=schema, outcome=None, final=None, csrf="csrf", bad=0,
                                      deadline=math.inf, expected_revision=None, issue_csrf=lambda: "csrf",
                                      check_csrf=lambda given: "ok" if given == "csrf" else "bad")
     h.headers = email.message.Message()
@@ -135,7 +135,7 @@ class Management(unittest.TestCase):
                         options=[str(j)+'x'*75 for j in range(20)]) for i in range(11)]
         with self.assertRaises(KD.KeydropError):KD.validate_schema({'service':'test','fields':fields})
         with self.assertRaises(ValueError):KD.schema_json(' ' * 16385)
-        with self.assertRaises(KD.KeydropError):KD.submitted_item(self.fields(f_client_secret='😀'*3000))
+        with self.assertRaises(KD.KeydropError):KD.submitted_item(self.fields(f_client_secret='😀'*8193))
         Path(KD.POLICY_FILE).unlink(missing_ok=True)
         page=KD.render_vault('/t','csrf',{}, {},None)
         self.assertNotIn('<option>linkedin</option>',page)
