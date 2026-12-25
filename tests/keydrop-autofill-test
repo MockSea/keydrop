@@ -3071,8 +3071,9 @@ class VaultPages(KindTest):
                     self.assertEqual(self.op_items(), [("api", "edited")] + [("api", "new-fixture")] * stuck)
                 self.edit_op(lambda items: items.clear())
 
-    def test_an_old_item_that_changed_after_a_failed_delete_is_kept_too(self):
-        """op may still carry out the first delete, so the new item stays."""
+    def test_an_old_item_that_changed_after_a_failed_delete_is_not_called_kept(self):
+        """op may still carry out the first delete, so the new item stays, and
+        the page doesn't promise that the old one will."""
         self.use_op()
         KD.STORE.op.store("api", "old-fixture")
         asked = []
@@ -3085,10 +3086,14 @@ class VaultPages(KindTest):
             return call()
         saved, said = self.save("page", "api", hook)
         self.assertFalse(saved)
-        self.assertIn("api was stored, but the old one changed in 1Password before it was deleted, so it was kept.", said)
+        self.assertIn("api was stored, but the old one changed in 1Password while keydrop was deleting it. That delete "
+                      "may still go through, so check in 1Password whether both are there before you delete either.", said)
+        self.assertNotIn("kept", said)
         self.assertEqual(self.log_events()[-1], ("api", "vault rotate " + OLD_COPY))
         self.assertEqual(len(asked), 1)
         self.assertEqual(self.op_items(), [("api", "edited"), ("api", "new-fixture")])
+        self.edit_op(lambda items: items.pop(0))   # the first delete lands
+        self.assertEqual(cli("get", "api"), (0, "new-fixture", ""))
 
     def test_an_old_item_that_cannot_be_checked_is_not_deleted(self):
         self.use_op()
@@ -3107,7 +3112,7 @@ class VaultPages(KindTest):
                 self.assertEqual(asked, [])
                 self.assertEqual(self.op_items(), [("api", "old-fixture"), ("api", "new-fixture")])
 
-                # The list leaves it out as well. Only op saying no counts as gone.
+                # Every list leaves it out as well. Only op saying no each time counts as gone.
                 self.edit_op(lambda items: items.pop())
 
                 def unlisted(cmd, call):
@@ -3202,6 +3207,189 @@ class VaultPages(KindTest):
                               "named fresh before trying again.", said)
                 self.assertEqual(self.op_items(), [("fresh", "something else")] if claims else [])
             self.edit_op(lambda items: items.clear())
+
+    @staticmethod
+    def without(r, ident):
+        """The list r, as an out-of-date one that leaves ident out."""
+        r.stdout = json.dumps([i for i in json.loads(r.stdout) if i["id"] != ident])
+        return r
+
+    def test_a_stale_list_is_no_proof_that_a_failed_add_is_gone(self):
+        """A list shows the new item, its delete doesn't take, and later lists
+        leave it out. op still gets it by ID, or can't be asked."""
+        self.use_op()
+        for how in ("exit", "claim"):
+            for get in ("works", "timeout"):
+                deletes = []
+
+                def hook(cmd, call):
+                    if cmd[1:3] == ["item", "delete"]:
+                        deletes.append(cmd[3])
+                        return self.fails("exit", cmd) if how == "exit" else call()
+                    if cmd[1:3] == ["item", "get"] and deletes and get == "timeout":
+                        return self.fails("timeout", cmd)
+                    r = call()
+                    return self.without(r, deletes[0]) if cmd[1:3] == ["item", "list"] and deletes else r
+                with self.subTest(how=how, get=get):
+                    self.op_mode(lie=True, claim=how == "claim")
+                    saved, said = self.save("page", "fresh", hook)
+                    self.op_mode()
+                    self.assertFailed("page", "fresh", saved)
+                    self.assertTrue(deletes)
+                    self.assertIn("1Password may still have saved an unchecked copy of fresh.", said)
+                    self.assertEqual(self.op_items(), [("fresh", "something else")])
+                self.edit_op(lambda items: items.clear())
+
+    def test_a_new_item_op_was_never_asked_to_delete_needs_two_looks(self):
+        """op can't be run for the delete. The list leaves the item out and a
+        get fails, once or every time."""
+        self.use_op()
+        op = KD.STORE.op
+        for looks in (1, 2):
+            op.store("fresh", "v-fixture")
+            with open(OP_DB) as f:
+                item = json.load(f)[0]
+            mark = next(t for t in item["tags"] if t.startswith(op.OP_WRITE))
+            real, tries, gets = KD.OpVault._op, [], []
+
+            def _op(vault, *args, **kw):
+                if args[0] == "delete":
+                    tries.append(args)
+                    raise KD.OpNotRun("couldn't run op")
+                if args[0] == "get" and tries:
+                    gets.append(args)
+                    if len(gets) <= looks:
+                        raise KD.OpRefused("fixture")
+                if args[0] == "list" and tries:
+                    return "[]"
+                return real(vault, *args, **kw)
+            with self.subTest(looks=looks), patch.object(KD.OpVault, "_op", _op), patch.object(KD.time, "sleep"):
+                self.assertEqual(op._withdraw(mark, item["id"]), looks == 2)
+            self.edit_op(lambda items: items.clear())
+
+    def test_a_stale_list_is_no_proof_that_a_replaced_item_is_gone(self):
+        """The old item's delete doesn't take, and later lists leave it out."""
+        self.use_op()
+        for how in ("exit", "claim"):
+            for get in ("works", "timeout"):
+                KD.STORE.op.store("api", "old-fixture")
+                old, deletes = self.op_id("api"), []
+
+                def hook(cmd, call):
+                    if cmd[1:3] == ["item", "delete"]:
+                        deletes.append(cmd[3])
+                        return self.fails("exit", cmd) if how == "exit" else call()
+                    if cmd[1:3] == ["item", "get"] and deletes and get == "timeout":
+                        return self.fails("timeout", cmd)
+                    r = call()
+                    return self.without(r, old) if cmd[1:3] == ["item", "list"] and deletes else r
+                with self.subTest(how=how, get=get):
+                    self.op_mode(claim=how == "claim")
+                    saved, said = self.save("page", "api", hook)
+                    self.op_mode()
+                    self.assertFalse(saved)
+                    self.assertEqual(set(deletes), {old})
+                    self.assertIn("api was stored, but 1Password didn't confirm deleting the old one, so both may be "
+                                  "there.", said)
+                    self.assertEqual(self.log_events()[-1], ("api", "vault rotate " + OLD_COPY))
+                    self.assertEqual(self.op_items(), [("api", "old-fixture"), ("api", "new-fixture")])
+                self.edit_op(lambda items: items.clear())
+
+    def test_an_old_item_never_deleted_needs_two_looks_to_be_gone(self):
+        """op says it has no such item, so no delete is sent. In the second
+        look, either the list shows the item or a get isn't answered."""
+        self.use_op()
+        for second in ("listed", "timeout"):
+            KD.STORE.op.store("api", "old-fixture")
+            old, made, lists, gets, asked = self.op_id("api"), [], [], [], []
+
+            def hook(cmd, call):
+                if cmd[1:3] == ["item", "delete"]:
+                    asked.append(cmd[3])
+                if cmd[1:4] == ["item", "get", old]:
+                    gets.append(1)   # a look has two: before a delete, and after the list
+                    return self.fails("timeout" if second == "timeout" and len(gets) > 2 else "exit", cmd)
+                r = call()
+                if cmd[1:3] == ["item", "create"]:
+                    made.append(1)
+                if cmd[1:3] == ["item", "list"] and made:
+                    lists.append(1)
+                    if second == "timeout" or len(lists) == 1:
+                        return self.without(r, old)
+                return r
+            with self.subTest(second=second):
+                saved, said = self.save("page", "api", hook)
+                self.assertFalse(saved)
+                self.assertIn("1Password didn't confirm deleting the old one, so both may be there.", said)
+                self.assertEqual(asked, [])
+                self.assertEqual(self.op_items(), [("api", "old-fixture"), ("api", "new-fixture")])
+            self.edit_op(lambda items: items.clear())
+
+    def test_a_stale_list_is_no_proof_of_a_page_delete(self):
+        """The delete doesn't take, and later lists leave the item out. An
+        entry that can't be read doesn't make that a delete either."""
+        self.use_op()
+        for how in ("exit", "claim"):
+            for get in ("works", "timeout"):
+                for odd in ([], [{"id": "oddentry000001"}]):
+                    self.recorded("stale")
+                    ident, deletes = self.op_id("stale"), []
+
+                    def hook(cmd, call):
+                        if cmd[1:3] == ["item", "delete"]:
+                            deletes.append(cmd[3])
+                            return self.fails("exit", cmd) if how == "exit" else call()
+                        if cmd[1:3] == ["item", "get"] and get == "timeout":
+                            return self.fails("timeout", cmd)
+                        r = call()
+                        if cmd[1:3] == ["item", "list"]:
+                            r = self.without(r, ident) if deletes else r
+                            r.stdout = json.dumps(json.loads(r.stdout) + odd)
+                        return r
+                    with self.subTest(how=how, get=get, odd=odd):
+                        self.op_mode(claim=how == "claim")
+                        with self.tools(hook):
+                            r = self.delete(R.make_page("vault"), "stale")[1]
+                        self.op_mode()
+                        self.assertEqual((r.status, deletes), (500, [ident]))
+                        text = KD.html.unescape(r.text)
+                        self.assertIn("Couldn't delete stale." if get == "works" else
+                                      "1Password didn't confirm deleting stale, so it may or may not be there.", text)
+                        self.assertNotIn("Deleted", text)
+                        self.assertEqual(self.log_events()[-1], ("stale", "vault delete " + (
+                            "failed" if get == "works" else "not confirmed")))
+                        self.assertRecords("stale", kept=True)
+                    self.edit_op(lambda items: items.clear())
+
+    def test_a_copy_op_was_never_asked_to_delete_is_not_called_gone(self):
+        """The older copy's delete fails, so the newer one's is never sent.
+        Then lists leave both out and gets fail."""
+        self.use_op()
+        self.recorded("dup", "new-fixture")
+        self.add_older("dup")
+        deletes = []
+
+        def hook(cmd, call):
+            if cmd[1:3] == ["item", "delete"]:
+                deletes.append(cmd[3])
+            if deletes and cmd[1] == "item" and cmd[2] in ("get", "delete"):
+                return self.fails("exit", cmd)
+            r = call()
+            if deletes and cmd[1:3] == ["item", "list"]:
+                r.stdout = "[]"
+            return r
+        with self.tools(hook):
+            r = self.delete(R.make_page("vault"), "dup")[1]
+        self.assertEqual((r.status, deletes), (500, ["olderitem001"]))
+        self.assertIn("Some copies of dup may be gone and others left", r.text)
+        self.assertEqual(self.log_events()[-1], ("dup", "vault delete failed"))
+        self.assertRecords("dup", kept=True)
+
+    def test_a_delete_whose_own_list_lacks_the_item_deletes_nothing(self):
+        self.use_op()
+        with self.assertRaises(KD.NothingDeleted) as e:
+            KD.STORE.op.delete("never-listed")
+        self.assertIn("1Password's list doesn't show never-listed, so nothing was deleted.", str(e.exception))
 
 
 class Listener:
