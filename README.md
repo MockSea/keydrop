@@ -290,8 +290,8 @@ run` with any command has such a way, since `run` starts whatever it is
 given.
 
 `put` writes a line to the request log and to `home-audit.log` when it
-stores, replaces or fails to store, when checking whether the name exists
-errors or times out, and when the name exists but `put` didn't make it
+stores, replaces or fails to store, when checking whether the name exists, or
+which vault it belongs in, errors or times out, and when the name exists but `put` didn't make it
 (checked before `--replace`, so this applies with or without it). If it
 can't find the login keychain, the size check fails first: it says the item
 is too long for the keychain, exits 2 and writes no log line. Its other
@@ -504,15 +504,21 @@ What changes:
   fails with `1Password has more than one item named <name>`. For any other
   error, try again later. If 1Password shows only one item with that name, delete
   nothing: it's the new one.
-- After most failed saves keydrop can't be sure 1Password kept nothing, so the
-  error says a copy may still turn up. Check the vault page before trying again.
+- After a failed save, keydrop deletes an item only if 1Password shows this
+  save's own `keydrop/write-` tag on it, so a wrong ID from `op` never costs you
+  another item, or the old one in a replace. If it can't find the new item, or
+  can't confirm that it's gone, the error says `1Password may still have saved an
+  unchecked copy of <name>`. Look in 1Password for an item with that name before
+  trying again. `op` saying it deleted the new item isn't enough: a list that had
+  it must stop showing it or, if no list ever had it, `op` must also fail to get
+  it by ID.
 - If `put` is stopped by SIGTERM, SIGHUP or Ctrl-C, it first takes back an item
   it hadn't finished checking, says what was left, and exits with 128 plus the
   signal number. This can take a few seconds, or longer if 1Password is slow.
   SIGKILL can't be caught: it can leave two items under one name.
 - If a page is cancelled during a save, it can't show what was left, so
   `keydrop.log` does. `cancelled, a copy may remain` means the save didn't finish
-  and 1Password may have an unchecked copy: look at the vault page.
+  and 1Password may have an unchecked copy: look there for an item with that name.
   `cancelled, the save failed or couldn't be checked` means the value may or may
   not be there. If the value was already saved, the log says `stored`,
   `stored, but the old copy may remain`, or `stored, but its records weren't`.
@@ -523,8 +529,26 @@ What changes:
   the log says `delete failed`; 1Password can still finish a slow delete after
   that. If keydrop can't tell, the page says so, the log says `delete not
   confirmed`, and the note and date are kept.
-- If keydrop can't read one entry in 1Password's list, such as an item with no
-  title, you can still delete items that it can read. The unreadable entry may be
+- A confirmed delete removes only what the delete screen showed, from the vault it
+  showed. If the item was saved again, another one with its name turned up, or
+  the keychain turns out to have the name too, the page says nothing was deleted
+  and to choose Delete again.
+- Rotate, `request` and `put --replace` save to the vault they found the item in. If that
+  was 1Password and the keychain then has the name too, nothing is replaced and
+  the save fails.
+- In either vault, if the list keydrop reads just before saving leaves out the
+  item it found, the save stops with `Nothing was replaced. Try again.`
+- `request` and `put --replace` replace only the version of the item they checked, in
+  either vault. If it has changed, the save stops with `<name> changed while
+  keydrop was saving it. Nothing was replaced.`
+- In 1Password, keydrop checks the old item again just before deleting it, for a rotate
+  too. If someone changed it during the save, keydrop keeps it, takes the new item
+  back and gives the same error. If it can't check the old item, it doesn't
+  delete it, and says the new value was stored and both may be there.
+- If keydrop can't read one entry in 1Password's list, you can still delete items
+  that it can read. An entry is unreadable if its ID, title or tags are missing
+  or of the wrong type, its title is blank, it has neither the `keydrop` tag nor
+  one under it, or it has a `keydrop/write-` tag without `keydrop`. It may be
   another item with the same name. If it was there before the delete and hasn't
   changed, the page says `Deleted the <name> keydrop could read` and to check in
   1Password. The log says `deleted, but 1Password has an entry keydrop can't
@@ -543,6 +567,10 @@ What changes:
 - If keydrop can't list 1Password, the vault page says so and still shows the
   keychain items. The log says `1Password couldn't be listed`, once until a list
   works again.
+- If `op` answers with an ID, tags, label or value of the wrong type, or about
+  another item, the call counts as failed. A save then says `Couldn't store
+  <name>.` and the log says `failed`. `get` and `run` print `keydrop: couldn't
+  read op's answer` and exit 1.
 - Adding an item never replaces one that is already there, in either vault, even
   if keydrop couldn't look the name up first.
 - A page cancelled during a delete finishes the delete first. The log then says
@@ -556,7 +584,8 @@ What changes:
   to take down its Tailscale route.
 - If both vaults have a name, the keychain's is used, and if it can't be read,
   `get` and `run` fail. Deleting it leaves the 1Password one, and the page says
-  so.
+  so. After a delete from 1Password, the page also says if the keychain has the
+  name, or couldn't be checked.
 - If the vault name is set but the token is missing, new names are saved in the
   keychain. The page and `put` say so each time, and the vault page, `list` and
   a failed `get` or `run` say 1Password wasn't checked. Such a name stays in the
@@ -569,6 +598,24 @@ save was cut off. A login is saved as
 a Login, and everything else as a Secure Note with one hidden field per value.
 A replaced or deleted item stays in 1Password's Recently Deleted for 30 days.
 1Password syncs the vault to every device and person with access to it.
+
+The keychain can also give an answer that can't be decoded, with or without
+1Password. That counts as a failed call. The vault page still opens, says
+`Couldn't read the keychain.`, and the log says `the keychain couldn't be listed`,
+once until a list works. An add, rotate or delete says it failed and logs
+`failed`, with one exception: if the answer to the delete itself can't be
+decoded, keydrop looks again, and an item that is gone counts as deleted. `get`
+and `run` print `keydrop: Couldn't read the keychain.` and exit 1.
+
+The keychain has no copy of a value once it is replaced, so keydrop lists the
+keychain before it saves there. If that fails, the error says `The keychain
+couldn't be listed, so nothing was changed.` If something fails after the write
+has started, the error says one of two things:
+
+- `The old value of <name> is still there.` keydrop read it back.
+- `The new value of <name> may have been saved. Check <name> before trying again.`
+  keydrop couldn't tell, or it was a new name. Don't rely on the old value until
+  you have checked.
 
 This has been tested only against a stand-in for `op`. Do one request with a
 throwaway name before relying on it.

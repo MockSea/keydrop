@@ -119,7 +119,7 @@ class Management(unittest.TestCase):
         for call in spy.call_args_list:
             self.assertNotIn('private-secret-value',repr(call.args))
             self.assertNotIn('private-secret-value'.encode().hex(),repr(call.args))
-        self.assertIn(raw.encode().hex(),spy.call_args_list[0].kwargs['input'])
+        self.assertIn(raw.encode().hex(),next(c for c in spy.call_args_list if c.args[0][1]=='-i').kwargs['input'])
 
     def test_metadata_failure_does_not_report_success(self):
         with patch.object(KD, 'write_item_meta', side_effect=OSError('disk full')):
@@ -531,8 +531,13 @@ class Put(unittest.TestCase):
         """The store writes the value before its verification can fail, so a
         page write that fails partway may still have replaced put's value with
         the human's. The origin must already be gone by then."""
+        real = KD.keychain_entries
+
         def entries_fail():
-            raise KD.KeydropError("Couldn't read the keychain.")
+            """From the write on."""
+            if KD.keychain_get(name) == "human-value":
+                raise KD.KeydropError("Couldn't read the keychain.")
+            return real()
         cases = (("vault verify", "keychain_entries", entries_fail, lambda n, v, rev: self.page_store("replace", n, v, 500)),
                  ("vault meta", "write_item_meta", OSError, lambda n, v, rev: self.page_store("replace", n, v, 500)),
                  ("one-shot verify", "keychain_entries", entries_fail, lambda n, v, rev: self.assertEqual(self.oneshot_store(n, v, rev), "store-failed")),
@@ -543,9 +548,6 @@ class Put(unittest.TestCase):
                 self.assertEqual(self.run_put(name, "--stdin", stdin="agent-value")[0], 0)
                 revision = KD.keychain_entries()[name]["revision"]
                 KD.write_item_meta(name, None, "2099-01-01", put_revision=revision)
-                if label == "one-shot verify":
-                    before = KD.keychain_entries()
-                    effect = [before, KD.KeydropError("Couldn't verify the write.")]
                 with patch.object(KD, target, side_effect=effect):
                     store(name, "human-value", revision)
                 self.assertEqual(KD.keychain_get(name), "human-value")   # it did land
@@ -789,9 +791,10 @@ class ManagingStoredSecrets(unittest.TestCase):
             code = KD.main(list(argv))
         return code, out.getvalue(), err.getvalue()
 
-    def on_a_terminal(self, *args, typed_ahead=b"", at_prompt=b"\x04"):
+    def on_a_terminal(self, *args, typed_ahead=b"", at_prompt=b"\x04", limit=60):
         """keydrop on a pseudo-terminal: typed_ahead goes in before the prompt
-        appears, at_prompt once it has. Returns (exit code, what the terminal showed)."""
+        appears, at_prompt once it has. Returns (exit code, what the terminal
+        showed). One still running after limit seconds is killed and fails the test."""
         pid, fd = pty.fork()
         if pid == 0:
             try:
@@ -800,7 +803,7 @@ class ManagingStoredSecrets(unittest.TestCase):
                 os._exit(127)
         if typed_ahead:
             os.write(fd, typed_ahead)
-        shown, sent, deadline = b"", False, time.monotonic() + 60
+        shown, sent, deadline = b"", False, time.monotonic() + limit
         while time.monotonic() < deadline:
             if select.select([fd], [], [], 0.2)[0]:
                 try:
@@ -814,7 +817,15 @@ class ManagingStoredSecrets(unittest.TestCase):
                 time.sleep(0.2)
                 os.write(fd, at_prompt)
                 sent = True
-        _, status = os.waitpid(pid, 0)
+        ended, status = os.waitpid(pid, os.WNOHANG)
+        while not ended and time.monotonic() < deadline:
+            time.sleep(0.05)
+            ended, status = os.waitpid(pid, os.WNOHANG)
+        if not ended:
+            os.kill(pid, signal.SIGKILL)
+            os.close(fd)   # output nobody reads can hold up the exit
+            os.waitpid(pid, 0)
+            self.fail(f"keydrop {args[0]} was still running after {limit} seconds: {shown!r}")
         os.close(fd)
         self.assertTrue(sent, shown)
         return os.waitstatus_to_exitcode(status), shown.decode("utf-8", "replace")
@@ -922,6 +933,10 @@ class ManagingStoredSecrets(unittest.TestCase):
             os.close(master)
             os.close(slave)
 
+    def test_a_command_that_never_ends_fails_its_test(self):
+        with self.assertRaisesRegex(AssertionError, "still running after 3 seconds"):
+            self.on_a_terminal("put", "ux-waits", "--stdin", at_prompt=b"", limit=3)
+
     # F8: Ctrl-C at the prompt is a cancel, 130
     def test_ctrl_c_at_the_prompt_cancels_with_130(self):
         code, shown = self.on_a_terminal("put", "ux-cancel", "--stdin", at_prompt=b"\x03")
@@ -1015,7 +1030,7 @@ class DeleteConfirm(unittest.TestCase):
         after = KD.keychain_entries()["ux-del"]
         with patch.object(KD.STORE, "entry", return_value=dict(after, updated=before["updated"])):
             self.assertEqual(self.confirm("ux-del", offer), 409)
-        self.assertIn("out of date", self.responses[-1][1])
+        self.assertIn("out of date, so nothing was deleted. Choose Delete again.", self.responses[-1][1])
         self.assertEqual(KD.keychain_get("ux-del"), "DUMMY-KD16-rotated")
         self.assertEqual(self.confirm("ux-del", self.screen("ux-del")), 303)
         self.assertIsNone(KD.keychain_get("ux-del"))

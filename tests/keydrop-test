@@ -405,7 +405,7 @@ def test_store_argv_intercepted():
         KD.subprocess.run = real_run
     hexed = value.encode().hex()
     argv_blob = " ".join(" ".join(a) for a, _ in seen)
-    check(seen and seen[0][0] == [KD.SECURITY, "-i"], "store runs `security -i`")
+    check([KD.SECURITY, "-i"] in [a for a, _ in seen], "store runs `security -i`")
     check(value not in argv_blob and hexed not in argv_blob, "store: value absent from every argv")
     check(any(i and hexed in i for _, i in seen), "store: value travels on stdin (as hex)")
     check(KD.keychain_get(name) == value, "keychain round-trips the value exactly")
@@ -439,15 +439,15 @@ def test_store_verified():
                 check(True, f"store refuses to report success: {label}")
         # An existing item plus a silent no-op update: exit 0, item present,
         # old value. Only the digest comparison catches this one.
-        name = test_name("stale")
+        name, before, after = test_name("stale"), secret_value(), secret_value()
         KD.SECURITY = real
-        KD.keychain_store(name, "old value")
+        KD.keychain_store(name, before)
         KD.SECURITY = lying_security(0)
         try:
-            KD.keychain_store(name, "new value")
+            KD.keychain_store(name, after)
             check(False, "store catches a no-op update over an old value")
         except KD.KeydropError as e:
-            check("new value" not in str(e) and "old value" not in str(e),
+            check(before not in str(e) and after not in str(e),
                   "store catches a no-op update over an old value (and the error names neither)")
         KD.SECURITY = real
         for odd in ("back\\slash", "tab\there", 'q"uote', "tail space ", "0xdeadbeef"):

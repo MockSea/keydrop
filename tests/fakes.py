@@ -242,7 +242,13 @@ def interactive():
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    sys.exit(interactive() if args == ["-i"] else run(args))
+    code = interactive() if args == ["-i"] else run(args)
+    if os.path.exists(DB + ".undecodable"):
+        with open(DB + ".undecodable") as f:
+            if args[0] + (" -g" if "-g" in args else "") in json.load(f):
+                sys.stdout.flush()
+                sys.stdout.buffer.write(b"\xff\n")
+    sys.exit(code)
 '''
 
 
@@ -253,6 +259,14 @@ def set_keychains(base, login=None, default=None, search=None):
     login = login or os.path.join(base, "login.keychain-db")
     with open(os.path.join(base, "fake-keychain.json.keychains"), "w") as f:
         json.dump({"login": login, "default": default or login, "search": search or [login]}, f)
+
+
+def set_undecodable(base, *commands):
+    """From now on these commands work, then also print a byte that isn't
+    UTF-8. "-i" is the write, and "find-generic-password -g" the call that
+    reads a value. With none, all is well again."""
+    with open(os.path.join(base, "fake-keychain.json.undecodable"), "w") as f:
+        json.dump(commands, f)
 
 
 def fake_security(base):
