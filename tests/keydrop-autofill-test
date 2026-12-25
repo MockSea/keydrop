@@ -3259,7 +3259,7 @@ class VaultPages(KindTest):
                 if args[0] == "get" and tries:
                     gets.append(args)
                     if len(gets) <= looks:
-                        raise KD.OpRefused("fixture")
+                        raise KD.OpFailed("get", 1)
                 if args[0] == "list" and tries:
                     return "[]"
                 return real(vault, *args, **kw)
