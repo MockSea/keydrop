@@ -1668,6 +1668,11 @@ class NothingDeleted(VaultTrouble):
     """A delete that stopped before any vault was asked to delete anything."""
 
 
+class CopiesLeft(VaultTrouble):
+    """A delete of several copies that stopped before the vault was asked to
+    delete every one. A list without them wouldn't mean they are gone."""
+
+
 class ItemChanged(NothingDeleted):
     """The item isn't the one the delete screen showed."""
 
@@ -1926,18 +1931,21 @@ class OpVault:
                 new.remove(item)
         return new
 
-    def has(self, name, seen=()):
-        """True if the list has name, also as the title of an odd entry. False
-        if it isn't blank and has neither name nor an odd entry. seen: the odd
-        entries listed before a delete of name's items. Raises
-        DeletedButUnreadable if every odd entry is in seen, as one may be
-        another item with that name, and KeydropError if the list is blank or
-        has a new odd entry."""
+    def has(self, name, seen=(), idents=()):
+        """True if the list has name, also as the title of an odd entry, or if
+        a get finds one of idents, the IDs of name's items that op was asked to
+        delete. False if the list isn't blank and has neither name nor an odd
+        entry, and op has none of idents. seen: the odd entries listed before
+        that delete. Raises DeletedButUnreadable if every odd entry is in seen,
+        as one may be another item with that name, and KeydropError if the list
+        is blank or has a new odd entry, or a get gives no readable answer."""
         items, odd, blank = self._look()
         if name in items or self._odd_named(odd, name):
             return True
         if blank or self._unseen(odd, seen):
             raise KeydropError("couldn't read op's answer")
+        if any(self._peek(i) is not None for i in idents):
+            return True
         if odd:
             raise DeletedButUnreadable(
                 f"Deleted the {name} keydrop could read. 1Password also has an entry keydrop can't read, which may be "
@@ -1945,13 +1953,15 @@ class OpVault:
         return False
 
     def _shows_gone(self, idents, seen):
-        """Whether one list shows that none of these IDs is in this vault: it
-        isn't blank, has none of them, and every entry without a readable ID
-        is in seen, the odd entries listed while these IDs could be read or
-        before they were made."""
+        """Whether one list and a get of each ID both show that none of these
+        is in this vault. The list isn't blank, has none of them, and every
+        entry without a readable ID is in seen, the odd entries listed while
+        these IDs could be read or before they were made. As a list can be out
+        of date, op also has to exit with an error for each ID."""
         entries, blank = self._entries()
         unknown = self._unseen([i for i in entries if self._ident(i) is None], seen)
-        return not blank and not unknown and not idents & {self._ident(i) for i in entries}
+        return (not blank and not unknown and not idents & {self._ident(i) for i in entries}
+                and all(self._peek(i) is None for i in idents))
 
     @staticmethod
     def _revision(item):
@@ -2049,6 +2059,17 @@ class OpVault:
         if self._ident(item) != ident:
             raise KeydropError("couldn't read op's answer")
         return item
+
+    def _ask_delete(self, ident):
+        """Ask op to delete an ID. Returns whether op reported success, which
+        isn't evidence that it's gone, or None if op never ran."""
+        try:
+            self._op("delete", ident)
+        except OpNotRun:
+            return None
+        except (KeydropError, OSError, subprocess.TimeoutExpired):
+            return False
+        return True
 
     @staticmethod
     def _decode(value, typed):
@@ -2155,12 +2176,13 @@ class OpVault:
         a get shows with mark, the write's own tag, is deleted. ident, the ID op
         gave, only says where else to look, as it may be another item's. old is
         the ID of the item being replaced, which is never deleted here. True
-        only if there was one and a list shows it gone: op's exit status isn't
-        evidence. If no list ever had it, a list without it isn't either, so a
-        get of its ID has to fail too. Looks more than once, because a create
-        that op gave up on can land late; for the same reason, never seeing one
-        proves nothing."""
-        ours, listed, deleted = set(), set(), False
+        only if there was one and a list and a get both show it gone: op's exit
+        status isn't evidence. If no list ever had it, a list without it says
+        little, so op must have reported its delete done too. If op never ran
+        for its delete, two looks have to agree. Looks more than once, because
+        a create that op gave up on can land late; for the same reason, never
+        seeing one proves nothing."""
+        ours, listed, asked, reported, agreed = set(), set(), set(), set(), 0
         for wait in self.SETTLE:
             time.sleep(wait)
             with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
@@ -2172,14 +2194,17 @@ class OpVault:
                         ours = {ident}
             if not ours:
                 continue
+            for i in sorted(ours):
+                done = self._ask_delete(i)
+                if done is not None:
+                    asked.add(i)
+                if done:
+                    reported.add(i)
             with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
-                for i in sorted(ours):
-                    self._op("delete", i)
-                deleted = True
-            with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
-                there = all(i in listed or (deleted and self._peek(i) is None) for i in ours)
-                if there and self._shows_gone(ours, seen):
-                    return True
+                if ours <= listed | reported and self._shows_gone(ours, seen):
+                    agreed += 1
+                    if ours <= asked or agreed > 1:
+                        return True
         return False
 
     def _retire(self, name, old, seen=()):
@@ -2188,11 +2213,12 @@ class OpVault:
         before op was asked to delete it, this raises SaveFailed, and the new
         item can still be taken back; after that the new item is kept whatever
         happens. A delete that reports failure may have worked, and one that
-        reports success may not have, so only a list without the old item
-        counts. Until there is one the delete is asked for again, which is safe
-        by ID. Returns None, or what to tell the owner if the old one may be
-        left."""
-        asked = False
+        reports success may not have, so the old item counts as gone only if a
+        list and a get both show it. Until they do the delete is asked for
+        again, which is safe by ID. If op was never asked, as when it says it
+        has no such item, two looks have to agree. Returns None, or what to
+        tell the owner if the old one may be left."""
+        asked, agreed = False, 0
         for wait in self.SETTLE[:2]:
             time.sleep(wait)
             now, missing = None, False
@@ -2203,16 +2229,18 @@ class OpVault:
                 if self._revision(now) != self._revision(old):
                     if not asked:
                         raise SaveFailed(changed_message(name))
-                    return (f"{name} was stored, but the old one changed in 1Password before it was deleted, so it "
-                            "was kept. Compare the two in 1Password and delete the one you don't want.")
-                asked = True
-                with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
-                    self._op("delete", old["id"])
-            # Not asked, it counts as gone only if op had no such ID either.
+                    # The delete already asked for can still land.
+                    return (f"{name} was stored, but the old one changed in 1Password while keydrop was deleting it. "
+                            "That delete may still go through, so check in 1Password whether both are there before "
+                            "you delete either.")
+                if self._ask_delete(old["id"]) is not None:
+                    asked = True
             if asked or missing:
                 with contextlib.suppress(KeydropError, OSError, subprocess.TimeoutExpired):
                     if self._shows_gone({old["id"]}, seen):
-                        return None
+                        agreed += 1
+                        if asked or agreed > 1:
+                            return None
         return (f"{name} was stored, but 1Password didn't confirm deleting the old one, so both may be "
                 f"there. Delete the older one in 1Password only if reading {name} says 1Password has more than one "
                 "item with that name.")
@@ -2246,34 +2274,40 @@ class OpVault:
                                  "deleted.")
         if revision and self._shown(found.get(name, [])) != revision:
             raise ItemChanged(name)
-        asked = False
+        if not items:
+            raise NothingDeleted(f"1Password's list doesn't show {name}, so nothing was deleted.")
+        idents = [i["id"] for i in items]
+        some = (f"Some copies of {name} may be gone and others left. The newest is deleted last. "
+                "Check the list, then choose Delete again.")
         try:
-            for item in items:
+            for ident in idents:
                 try:
-                    self._op("delete", item["id"])
-                except OpNotRun:
-                    if asked:
-                        raise
-                    raise NothingDeleted("The 1Password command couldn't be run, so nothing was deleted.") from None
-                asked = True
-            if self.has(name, odd):
+                    self._op("delete", ident)
+                except KeydropError as e:
+                    unsent = isinstance(e, OpNotRun)
+                    if unsent and ident == idents[0]:
+                        raise NothingDeleted("The 1Password command couldn't be run, so nothing was deleted.") from None
+                    if unsent or ident != idents[-1]:
+                        raise CopiesLeft(some) from None
+                    raise
+            if self.has(name, odd, idents):
                 raise KeydropError("1Password didn't delete it")
-        except (NothingDeleted, DeletedButUnreadable):
+        except (NothingDeleted, CopiesLeft, DeletedButUnreadable):
             raise
         except KeydropError as e:
             if len(items) > 1:
-                e = VaultTrouble(f"Some copies of {name} may be gone and others left. The newest is deleted last. "
-                                 "Check the list, then choose Delete again.")
-            e.seen = odd   # for gone
+                e = VaultTrouble(some)
+            e.asked = odd, idents   # for gone
             raise e from None
 
-    def gone(self, name, seen=()):
+    def gone(self, name, seen=(), idents=()):
         """After a delete that failed: whether every copy of name is gone.
         Looks more than once, because a delete op gave up on can land late.
-        Raises if that can't be told, or DeletedButUnreadable. seen: see has."""
+        Raises if that can't be told, or DeletedButUnreadable. seen and idents:
+        see has."""
         for wait in self.SETTLE:
             time.sleep(wait)
-            if not self.has(name, seen):
+            if not self.has(name, seen, idents):
                 return True
         return False
 
@@ -2404,8 +2438,8 @@ class Vaults:
         A delete that reports failure may have worked, so that vault is asked:
         this returns if the item is gone, raises DeleteUnconfirmed if the vault
         can't say, and raises the failure itself if the item is still there,
-        NothingDeleted if no vault was asked to delete anything, or
-        DeletedButUnreadable."""
+        NothingDeleted if no vault was asked to delete anything, CopiesLeft if
+        it wasn't asked to delete every copy, or DeletedButUnreadable."""
         try:
             home = self._found(name, vault) if vault else self._home(name)
         except (KeydropError, OSError, subprocess.TimeoutExpired):
@@ -2416,11 +2450,11 @@ class Vaults:
                                     "happening, look for that item in Keychain Access.")
         try:
             home.delete(name, revision)
-        except (NothingDeleted, DeletedButUnreadable):
+        except (NothingDeleted, CopiesLeft, DeletedButUnreadable):
             raise
         except (KeydropError, OSError, subprocess.TimeoutExpired) as e:
             try:
-                gone = home.gone(name, getattr(e, "seen", ()))
+                gone = home.gone(name, *getattr(e, "asked", ()))
             except DeletedButUnreadable:
                 raise
             except (KeydropError, OSError, subprocess.TimeoutExpired):

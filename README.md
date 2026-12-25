@@ -509,9 +509,8 @@ What changes:
   another item, or the old one in a replace. If it can't find the new item, or
   can't confirm that it's gone, the error says `1Password may still have saved an
   unchecked copy of <name>`. Look in 1Password for an item with that name before
-  trying again. `op` saying it deleted the new item isn't enough: a list that had
-  it must stop showing it or, if no list ever had it, `op` must also fail to get
-  it by ID.
+  trying again. `op` saying it deleted the new item isn't enough: a list must
+  leave it out, and `op` must also fail to get it by ID.
 - If `put` is stopped by SIGTERM, SIGHUP or Ctrl-C, it first takes back an item
   it hadn't finished checking, says what was left, and exits with 128 plus the
   signal number. This can take a few seconds, or longer if 1Password is slow.
@@ -524,8 +523,9 @@ What changes:
   `stored, but the old copy may remain`, or `stored, but its records weren't`.
 - If a delete fails or times out, keydrop checks whether the item is still there.
   If it's gone, its note and rotate-by date are cleared and the log says
-  `deleted`. For 1Password, only a list without the item counts as gone; a blank
-  or unreadable answer doesn't. If it's still there,
+  `deleted`. In 1Password, an item counts as gone only if a list leaves it out and
+  `op` also fails to get it by ID, because a list can be out of date. A blank or
+  unreadable answer, or none, doesn't count. If it's still there,
   the log says `delete failed`; 1Password can still finish a slow delete after
   that. If keydrop can't tell, the page says so, the log says `delete not
   confirmed`, and the note and date are kept.
@@ -544,7 +544,12 @@ What changes:
 - In 1Password, keydrop checks the old item again just before deleting it, for a rotate
   too. If someone changed it during the save, keydrop keeps it, takes the new item
   back and gives the same error. If it can't check the old item, it doesn't
-  delete it, and says the new value was stored and both may be there.
+  delete it, and says the new value was stored and both may be there. If `op` says
+  there is no such item, keydrop looks a second time, and both looks have to agree
+  that it's gone.
+- If the old item changes after keydrop has asked 1Password to delete it, the page
+  says that delete may still go through. Check in 1Password whether both items are
+  there before you delete either.
 - If keydrop can't read one entry in 1Password's list, you can still delete items
   that it can read. An entry is unreadable if its ID, title or tags are missing
   or of the wrong type, its title is blank, it has neither the `keydrop` tag nor
@@ -562,8 +567,8 @@ What changes:
   already had the name is kept. Keydrop tries to delete the new one, and warns you
   if it can't confirm that it's gone.
 - When keydrop deletes an item during a save (the old one of a replace, or a new
-  one it takes back), it lists again to see that the item is gone. If the list
-  doesn't show that, it says a copy may still be there.
+  one it takes back), it lists again and asks for the item by ID to see that it's
+  gone. If either doesn't show that, it says a copy may still be there.
 - If keydrop can't list 1Password, the vault page says so and still shows the
   keychain items. The log says `1Password couldn't be listed`, once until a list
   works again.
