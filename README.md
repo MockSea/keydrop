@@ -208,11 +208,11 @@ Keep secrets out of `--note`. Request notes can appear in plaintext in the
 pending record and `meta.json`. The vault page displays stored notes,
 including notes entered on the page itself.
 
-`request` prints the link and returns; the page runs in the background. It
-stops within 2 seconds of one good submit or of a store that fails. In that time
-a second tap on **Store** saves nothing and gets the same answer as the first. It also stops after the TTL (15
-minutes by default, an hour at most; `--ttl` takes `90s`, `15m`, `1h` or
-bare seconds), after five bad requests or 50 requests
+`request` prints the link and returns; the page runs in the background. After
+one good submit, or a store that fails, it takes requests for 2 more seconds and
+then stops. In that time a second tap on **Store** saves nothing and gets the
+same answer as the first. It also stops after the TTL (15 minutes by default, an
+hour at most; `--ttl` takes `90s`, `15m`, `1h` or bare seconds), after five bad requests or 50 requests
 (requests for another host name aren't counted), when its serve route
 disappears, or on `keydrop cancel <name>`. `keydrop status` lists what's still
 pending, plus ended requests whose route teardown failed and is retried on
