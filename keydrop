@@ -3910,7 +3910,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _second_tap(self, fields):
         """A submit after the one that used the link up. The browser shows
         this reply in place of the first one's, so the same submission gets
-        the same reply. Any other gets S-USED, and nothing is ever saved."""
+        the same reply. Any other gets S-USED and ends the replies, so the page
+        never confirms a guessed value. Nothing is ever saved."""
         digest, code, body = self.server.final
         try:
             same = hmac.compare_digest(
@@ -3920,6 +3921,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if same:
             self._send(code, body)
         else:
+            self.server.final = b"", code, body   # one wrong submission and the reply can't be had again
             self._used()
 
     def _form_page(self, path, error="", problems=None, code=200):

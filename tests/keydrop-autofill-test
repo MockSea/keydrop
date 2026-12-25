@@ -3324,7 +3324,11 @@ class SecondTap(KindTest):
         blank = self.post(srv, dict(CARD, number=""))
         forged = self.post(srv, CARD, csrf="wrong")
         stranger = self.post(srv, CARD).replace(R.OWNER.encode(), b"other@example.com")
-        for raw, status in ((other, 410), (blank, 410), (R.build("GET", length=False), 410), (forged, 403), (stranger, 404)):
+        for raw, status in ((forged, 403), (stranger, 404), (R.build("GET", length=False), 410), (self.post(srv, CARD), 200)):
+            self.assertEqual(reply(listener.connect(raw)).status, status)
+        # One wrong submission, and even the right one gets no reply that confirms it.
+        for raw, status in ((other, 410), (blank, 410), (self.post(srv, CARD), 410),
+                            (R.build("GET", length=False), 410), (forged, 403), (stranger, 404)):
             r = reply(listener.connect(raw))
             self.assertEqual(r.status, status)
             self.assertEqual("This link has already been used." in r.text, status == 410)

@@ -760,6 +760,8 @@ How the states fit together:
   seconds more, never past the TTL. Every check in this section still applies. A
   submit with the form token and exactly the same values gets the same status and
   body, whether the save worked or not. Any other submit, or a GET, gets S-USED.
+  After one submit with other values, no submit gets the reply, so the page never
+  confirms a guess at the value.
   Nothing is stored and no form is shown. To compare, the page keeps a keyed
   digest of the submission, in memory, not the values.
 - **The form tells the owner the deadline.** On a surface with a deadline,
@@ -1124,7 +1126,7 @@ the worked example for each check, listed in the last column.
 | C-06 | Missing, wrong, empty, suffixed, doubled and lookalike identity headers all get S-REFUSED and store nothing | I3, T2 | `test_login_units`, `test_pin_on_request`, `test_header_spoofs` |
 | C-07 | Nothing starts without a configured owner | I3 | `test_pin_on_request` |
 | C-08 | Wrong tokens get S-REFUSED; the limit of bad requests ends the page and closes the route | I4, I7 | `test_units`, `test_lockout` |
-| C-09 | A second submit after S-STORED gets no form. The same submission again gets the same reply and is saved once; other values, a GET, a wrong form token or another identity never get that reply; the wait ends within 2 seconds and by the TTL, and the log keeps the first outcome | I1, I2, 7.2 | `test_local_flow`, `SecondTap` in `keydrop-autofill-test` |
+| C-09 | A second submit after S-STORED gets no form. The same submission again gets the same reply and is saved once; other values, a GET, a wrong form token or another identity never get that reply; after one submit with other values nothing does; the wait ends within 2 seconds and by the TTL, and the log keeps the first outcome | I1, I2, 7.2 | `test_local_flow`, `SecondTap` in `keydrop-autofill-test` |
 | C-10 | The route is closed and confirmed gone after submit, TTL, lockout, cancel and SIGKILL (by reap) | I2, I7 | `test_local_flow`, `test_expiry`, `test_lockout`, `test_cancel`, `test_sigkill_reaped_local` |
 | C-11 | A teardown the transport doesn't confirm is retried and not reported done | I7 | `test_teardown_failure` |
 | C-12 | The orphan sweep removes only ledgered routes that still point where keydrop pointed them | I7 | `test_orphan_shape`, `test_orphan_sweep`, `test_sweep_spares_other_state_dirs` |
