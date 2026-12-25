@@ -44,7 +44,9 @@ before writing anything public.
      changes to `contrib/fill-login.mjs` or a doc that shows its command,
      `tests/fill-login-test` as well. For a doc change its browser cases may
      be skipped; for a change to the filler's code, run it with Playwright
-     and Chromium installed so they run, and say so in the pull request.
+     and Chromium installed so they run, and say so in the pull request; for
+     changes to `hooks/keydrop-detect` or `skills/keydrop/SKILL.md`,
+     `tests/keydrop-detect-test`.
 
 Small fixes (typos, broken links, clearer wording) can skip the issue.
 
