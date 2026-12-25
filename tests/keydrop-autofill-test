@@ -9,7 +9,7 @@ form; those tests are skipped without Node.
     tests/keydrop-autofill-test
 """
 import base64, contextlib, hashlib, html.parser, importlib.machinery, importlib.util, io, json, os, re, shutil, signal
-import socket, subprocess, sys, time, unittest
+import math, socket, subprocess, sys, threading, time, unittest
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -815,6 +815,11 @@ class FormScript(KindTest):
             self.assertEqual([s["text"] for s in seen if s["id"] == "saving"],
                              ["This can take a few seconds. Keep this page open.", KD.SAVING_HINT])
 
+    def test_a_postal_code_is_required_while_the_country_is_the_us(self):
+        seen = self.play("address", ["see", "f_postal_code"], ["choose", "f_country", "HK"], ["see", "f_postal_code"],
+                         ["choose", "f_country", "US"], ["see", "f_postal_code"])
+        self.assertEqual([s["required"] for s in seen], [True, False, True])
+
     def test_the_password_is_hidden_until_asked_and_again_on_submit(self):
         seen = self.play("login", ["see", "f_password"], ["see", "reveal_password"], ["click", "reveal_password"],
                          ["see", "f_password"], ["see", "reveal_password"], ["click", "reveal_password"],
@@ -1060,12 +1065,12 @@ class OnePassword(KindTest):
         self.use_op(token=None)
         _, r, _ = self.submit("no-token", None, {"value": "v1-fixture"})
         self.assertEqual(r.status, 200)
-        self.assertIn("The 1Password token is missing, so no-token was saved in this Mac's keychain instead.",
+        self.assertIn("The 1Password token is missing, so no-token was saved in the keychain on the Mac that runs keydrop instead.",
                       KD.html.unescape(r.text))
         self.assertEqual(KD.keychain_get("no-token"), "v1-fixture")
         code, out, err = cli("put", "no-token-put", "--generate")
         self.assertEqual((code, out), (0, "stored no-token-put\n"))
-        self.assertIn("no-token-put was saved in this Mac's keychain instead", err)
+        self.assertIn("no-token-put was saved in the keychain on the Mac that runs keydrop instead", err)
         for args in (("list",), ("get", "not-there")):
             self.assertIn("1Password token is missing, so only the keychain was checked", cli(*args)[2])
         self.assertEqual(op_calls(), [])
@@ -1076,7 +1081,7 @@ class OnePassword(KindTest):
         self.use_op(token=None)
         self.assertEqual(KD.STORE.keychain_instead("settled"), "", "it was in the keychain already")
         self.assertEqual(KD.STORE.keychain_instead(KD.OP_TOKEN_ITEM), "", "the token belongs there")
-        self.assertIn("keychain instead", KD.STORE.keychain_instead("new-name"))
+        self.assertIn("runs keydrop instead", KD.STORE.keychain_instead("new-name"))
 
     def test_a_failed_keychain_read_never_gives_1passwords_copy(self):
         self.use_op()
@@ -1123,7 +1128,7 @@ class OnePassword(KindTest):
         self.op_mode(fail=["create"])
         with self.assertRaises(KD.KeydropError) as e:
             KD.STORE.op.store("quoted", "v-fixture-quoted")
-        self.assertTrue(str(e.exception).startswith("op item create exited 1. "))
+        self.assertTrue(str(e.exception).startswith("1Password returned an error: "))
         self.assertNotIn("v-fixture-quoted", str(e.exception))
 
     def test_a_failed_create_says_a_copy_may_turn_up(self):
@@ -1224,7 +1229,7 @@ class OnePassword(KindTest):
         self.op_mode(fail=["create"])
         code, out, err = cli("put", "made-later", "--generate")
         self.assertEqual((code, out), (1, ""))
-        self.assertIn("op item create exited 1", err)
+        self.assertIn("1Password returned an error", err)
         self.assertFalse(KD.keychain_exists("made-later"))
 
     def test_the_token_item_stays_in_the_keychain(self):
@@ -1578,7 +1583,8 @@ class Interrupted(KindTest):
                                 events = self.log_events()[before:] or [(name, srv.outcome)]
                                 text = KD.html.unescape(r.text)
                                 self.assertEqual(r.status, 500)
-                                self.assertIn(f"{name} was saved, but its records weren't", text)
+                                self.assertIn("Stored. Its note or type may be wrong." if kind == "oneshot" else
+                                              f"{name} was saved, but its records weren't", text)
                                 self.assertNotIn("Couldn't store", text)
                                 self.assertNotIn("No space", text)
                         self.assertIn((name, said if kind == "oneshot" else "vault add " + said), events)
@@ -1594,7 +1600,7 @@ class Interrupted(KindTest):
         self.op_mode(queue=True)
         with patch.object(KD, "write_item_meta", side_effect=OSError):
             r = R.exchange(srv, R.build("POST", body=R.form_body(fields), headers=[R.FORM]), wait=90)
-        self.assertIn("both-wrong was saved, but its records weren't", KD.html.unescape(r.text))
+        self.assertIn("Stored. Its note or type may be wrong.", KD.html.unescape(r.text))
         self.assertIn("didn't confirm deleting the old one", KD.html.unescape(r.text))
         self.assertEqual(srv.outcome, "stored, but its records weren't, and a copy may remain")
 
@@ -1800,7 +1806,7 @@ class VaultPages(KindTest):
         self.assertIn("1Password is unavailable, so only keychain items are listed. Its token is missing", page)
         r = self.act(srv, "add", name="added", value="v-fixture")
         self.assertEqual(r.status, 303, r.text)
-        self.assertIn("so added was saved in this Mac's keychain instead", KD.html.unescape(self.form_page(srv)))
+        self.assertIn("so added was saved in the keychain on the Mac that runs keydrop instead", KD.html.unescape(self.form_page(srv)))
         self.assertEqual(self.delete(srv, "local")[1].status, 303)
         self.assertIn("it isn't known whether", KD.html.unescape(self.form_page(srv)))
         self.assertEqual(op_calls(), [])
@@ -3196,6 +3202,328 @@ class VaultPages(KindTest):
                               "named fresh before trying again.", said)
                 self.assertEqual(self.op_items(), [("fresh", "something else")] if claims else [])
             self.edit_op(lambda items: items.clear())
+
+
+class Listener:
+    """In place of a page's listening socket: a queue of connections that the
+    server's own loop waits on and accepts from."""
+
+    def __init__(self):
+        self.ready, self.bell = socket.socketpair()
+        self.waiting = []
+
+    def connect(self, raw):
+        ours, theirs = socket.socketpair()
+        ours.sendall(raw)
+        self.waiting.append(theirs)
+        self.bell.sendall(b"x")
+        return ours
+
+    def accept(self):
+        self.ready.recv(1)
+        return self.waiting.pop(0), ("127.0.0.1", 50000)
+
+    def fileno(self):
+        return self.ready.fileno()
+
+    def gettimeout(self):
+        return None
+
+    def close(self):
+        for s in (self.ready, self.bell, *self.waiting):
+            s.close()
+
+
+def reply(sock):
+    """A browser's end of one connection: the Reply, whose status is None if
+    the page closed it with no answer."""
+    raw = b""
+    sock.settimeout(60)
+    with contextlib.suppress(OSError):
+        while got := sock.recv(65536):
+            raw += got
+    sock.close()
+    return R.Reply(raw, 0)
+
+
+class SecondTap(KindTest):
+    """Requests to a page that run_until_done, the real loop, is serving."""
+
+    SCHEMAS = {None: {"value": "v-fixture"}, "credential": {"username": "someone", "password": "p-fixture"}, **{
+        kind: typed for kind, (typed, _) in KINDS.items()}}
+
+    def serve(self, srv):
+        srv.socket.close()
+        srv.socket = listener = Listener()
+        ended = {}
+
+        def loop():
+            ended["outcome"] = KD.run_until_done(srv, srv.deadline)
+            ended["at"] = time.monotonic()
+            listener.close()
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 60)
+
+        def end():
+            t.join(60)
+            return ended["outcome"], ended["at"]
+        return listener, end
+
+    def page(self, kind=None, name=None):
+        name = name or self._testMethodName[:64]
+        schema = KD.kind_schema(kind) if kind in KINDS else KD.credential_schema(name) if kind else None
+        return R.make_page(name=name, schema=schema)
+
+    def post(self, srv, values, csrf=None):
+        """The form as a browser sends it: multipart, with a new boundary each time."""
+        prefix, edge = "f_" if srv.schema else "", "fixture" + os.urandom(6).hex()
+        sent = dict({prefix + k: v for k, v in posted(values).items()}, csrf=csrf or srv.issue_csrf())
+        body = "".join(f'--{edge}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n' for k, v in sent.items())
+        return R.build("POST", body=(body + f"--{edge}--\r\n").encode(),
+                       headers=[("Content-Type", f"multipart/form-data; boundary={edge}")])
+
+    def test_a_second_tap_gets_the_first_ones_reply(self):
+        for kind, values in self.SCHEMAS.items():
+            for late in (False, True):   # waiting while the first is saved, or sent as its reply arrives
+                with self.subTest(kind=kind, late=late):
+                    name = f"tapped-{kind}-{late}".lower()
+                    srv, saves = self.page(kind, name), []
+                    real = KD.save_item
+                    with patch.object(KD, "save_item", lambda *a, **kw: saves.append(a[0]) or real(*a, **kw)):
+                        listener, end = self.serve(srv)
+                        first = listener.connect(self.post(srv, values))
+                        if late:
+                            first = reply(first)
+                            time.sleep(0.3)
+                            second = reply(listener.connect(self.post(srv, values)))
+                        else:
+                            second = listener.connect(self.post(srv, values))
+                            first, second = reply(first), reply(second)
+                        outcome, _ = end()
+                    self.assertEqual((first.status, second.status, outcome), (200, 200, "stored"), second.text)
+                    self.assertIn("<h1>Stored.", second.text)
+                    self.assertEqual(first.text, second.text)
+                    self.assertEqual(saves, [name])
+
+    def test_a_first_reply_nobody_reads_is_still_repeated(self):
+        """A browser drops the first submit when the second one starts."""
+        srv = self.page()
+        listener, end = self.serve(srv)
+        dropped, second = (listener.connect(self.post(srv, {"value": "v-fixture"})) for _ in range(2))
+        dropped.close()
+        with contextlib.redirect_stderr(io.StringIO()):   # the server's note that the first one hung up
+            self.assertIn("Stored. You can close this.", reply(second).text)
+            self.assertEqual(end()[0], "stored")
+
+    def test_only_the_same_submission_gets_the_reply(self):
+        srv = self.page("card")
+        listener, end = self.serve(srv)
+        self.assertIn("ending in 4242", reply(listener.connect(self.post(srv, CARD))).text)
+        other = self.post(srv, dict(CARD, number="6011000990139424"))
+        blank = self.post(srv, dict(CARD, number=""))
+        forged = self.post(srv, CARD, csrf="wrong")
+        stranger = self.post(srv, CARD).replace(R.OWNER.encode(), b"other@example.com")
+        for raw, status in ((forged, 403), (stranger, 404), (R.build("GET", length=False), 410), (self.post(srv, CARD), 200)):
+            self.assertEqual(reply(listener.connect(raw)).status, status)
+        # One wrong submission, and even the right one gets no reply that confirms it.
+        for raw, status in ((other, 410), (blank, 410), (self.post(srv, CARD), 410),
+                            (R.build("GET", length=False), 410), (forged, 403), (stranger, 404)):
+            r = reply(listener.connect(raw))
+            self.assertEqual(r.status, status)
+            self.assertEqual("This link has already been used." in r.text, status == 410)
+            for never in ("<form", "ending in", "4242", "9424"):
+                self.assertNotIn(never, r.text)
+        self.assertEqual(end()[0], "stored")
+        self.assertEqual(cli("get", srv.name, "--field", "number"), (0, CARD_STORED["number"], ""))
+
+    def test_a_failed_save_says_the_same_twice_and_is_not_tried_again(self):
+        tries = []
+
+        def fails(*args, **kw):
+            tries.append(args)
+            raise KD.VaultTrouble("A copy may be there.")
+        srv = self.page()
+        with patch.object(KD, "save_item", fails):
+            listener, end = self.serve(srv)
+            both = [reply(s) for s in [listener.connect(self.post(srv, {"value": "v-fixture"})) for _ in range(2)]]
+            self.assertEqual(end()[0], "store-failed")
+        self.assertEqual([r.status for r in both], [500, 500])
+        self.assertIn("A copy may be there.", both[1].text)
+        self.assertEqual(len(tries), 1)
+
+    def test_the_wait_is_short_and_ends_with_the_link(self):
+        for left, most in ((math.inf, KD.SECOND_TAP + 1), (0.8, 1.6)):
+            with self.subTest(left=left), patch.object(KD, "SECOND_TAP", KD.SECOND_TAP):
+                srv = self.page(name=f"short-{left}")
+                listener, end = self.serve(srv)
+                srv.deadline = time.monotonic() + left
+                self.assertEqual(reply(listener.connect(self.post(srv, {"value": "v-fixture"}))).status, 200)
+                done = time.monotonic()
+                outcome, at = end()
+                self.assertEqual(outcome, "stored")
+                self.assertLess(at - done, most)
+
+    def test_a_route_that_goes_in_the_wait_ends_it_and_is_not_the_outcome(self):
+        srv = self.page()
+        listener, end = self.serve(srv)
+        self.assertEqual(reply(listener.connect(self.post(srv, {"value": "v-fixture"}))).status, 200)
+        with patch.object(srv, "route_intact", lambda: False):
+            r = reply(listener.connect(self.post(srv, {"value": "v-fixture"})))
+            self.assertEqual((r.status, r.text), (404, ""))
+            self.assertEqual(end()[0], "stored")
+
+    def test_a_cancel_in_the_wait_keeps_what_happened(self):
+        def cut(srv):
+            raise KD.Terminated("SIGTERM")
+        for outcome, saves in (("stored", KD.save_item), ("store-failed", lambda *a, **kw: self.refuse())):
+            srv = self.page(name="cut-" + outcome)
+            listener = Listener()
+            srv.socket.close()
+            srv.socket = listener
+            sock = listener.connect(self.post(srv, {"value": "v-fixture"}))
+            rec = {"id": "cafe0038", "name": srv.name, "pid": os.getpid(), "tailnet_port": None, "local_port": R.PORT,
+                   "plain_http": False, "created": time.time(), "expires": time.time() + 600}
+            before = {s: signal.getsignal(s) for s in KD.CANCELS}
+            try:
+                with patch.object(KD, "answer_second_tap", cut), patch.object(srv, "listen", lambda: None), \
+                        patch.object(KD, "save_item", saves):
+                    KD.serve_child(srv, rec, os.open(os.devnull, os.O_WRONLY))
+            finally:
+                for s, handler in before.items():
+                    signal.signal(s, handler)
+            reply(sock)
+            self.assertEqual(self.log_events()[-1], (srv.name, outcome))
+
+    def refuse(self):
+        raise KD.KeydropError("no")
+
+
+class ReviewFindings(KindTest):
+    """What KEY-37 found, by its finding numbers (reviews/key-37-autofill-request-ux.md)."""
+
+    def asked(self, *args):
+        """What `request` says on stderr, with no page started."""
+        with patch.object(KD, "tailnet_host", lambda *a: R.HOST), patch.object(KD, "serve_ports_in_use", set), \
+                patch.object(KD, "claim_port", lambda *a: R.types.SimpleNamespace()), \
+                patch.object(KD, "launch", lambda *a, **kw: "https://link"):
+            code, out, err = cli("request", *args)
+        self.assertEqual((code, out), (0, "https://link\n"), err)
+        return err
+
+    def test_4_said_before_saving_that_1password_is_not_used(self):
+        KD.STORE.keychain.store("settled", "old-fixture")
+        ahead = "1Password isn't available, so this will be saved in the keychain on the Mac that runs keydrop."
+        self.use_op(token=None)
+        for args in ((), ("--type", "card"), ("--type", "address"), ("--type", "login"), ("--type", "credential")):
+            with self.subTest(args):
+                self.assertIn("1Password isn't available: its token is missing. fresh will be saved in this Mac's keychain",
+                              self.asked("fresh", *args))
+                page = self.form_page(R.make_page(name="fresh", schema=KD.request_schema("fresh", *args[1:])))
+                self.assertIn(ahead, KD.html.unescape(page))
+        for name in ("settled", KD.OP_TOKEN_ITEM):   # these go to the keychain anyway
+            self.assertNotIn("1Password", self.asked(name))
+            self.assertNotIn("1Password", self.form_page(R.make_page(name=name)))
+
+    def test_4_nothing_is_said_when_1password_works_or_is_off(self):
+        for on in (False, True):
+            if on:
+                self.use_op()
+            self.assertEqual(self.asked("fresh"), "")
+            self.assertNotIn("1Password", self.form_page(R.make_page(name="fresh")))
+
+    def test_4_a_keychain_that_cannot_be_read_still_gives_a_form(self):
+        self.use_op(token=None)
+        with patch.object(KD.STORE, "falls_back", side_effect=KD.KeydropError("locked")):
+            self.assertIn("<form", self.form_page(R.make_page(name="fresh")))
+
+    def test_6_a_login_request_with_no_note_is_told_to_add_one(self):
+        self.assertIn('--note "the site this is for"', self.asked("x", "--type", "login"))
+        self.assertEqual(self.asked("x", "--type", "login", "--note", "the bakery"), "")
+        self.assertEqual(self.asked("x", "--type", "address"), "")
+
+    def test_6_rotating_a_login_has_the_hint(self):
+        for kind in KINDS:
+            page = KD.render_entry("/", "c", "saved", KD.kind_schema(kind), "rotate")
+            self.assertEqual("Open your phone's passwords list" in page, kind == "login")
+
+    def test_7_a_1password_failure_is_said_in_words(self):
+        self.use_op()
+        self.op_mode(fail=["list"])
+        for args in (("get", "x"), ("list",), ("request", "x", "--type", "card")):
+            code, out, err = cli(*args)
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("1Password returned an error: it may be unreachable, or have refused the token (op item list "
+                          "exited 1). Nothing was changed. To replace the token: keydrop request " + KD.OP_TOKEN_ITEM, err)
+        self.op_mode(fail=["create"])
+        _, r, _ = self.submit("on-a-phone", KD.kind_schema("card"), CARD)
+        self.assertEqual(r.status, 500)
+        self.assertIn("1Password returned an error", r.text)
+        self.assertNotIn("op item", r.text)
+        self.assertNotIn("exited", r.text)
+
+    def test_8_a_field_is_measured_in_characters(self):
+        long = "\u6771" * 100
+        self.use_op()   # the keychain holds less in all
+        _, r, _ = self.submit("tokyo", KD.kind_schema("address"), dict(ADDRESS, line1=long))
+        self.assertEqual(r.status, 200, r.text)
+        self.assertEqual(cli("get", "tokyo", "--field", "line1"), (0, long, ""))
+        _, r, _ = self.submit("tokyo-2", KD.kind_schema("address"), dict(ADDRESS, line1="\u6771" * 257))
+        self.assertEqual(r.status, 400)
+        self.assertIn("Address line 1 is too long.", r.text)
+
+    def test_8_the_whole_item_still_has_a_limit_in_bytes(self):
+        fields = {"value": ["\u6771" * 3000]}
+        with self.assertRaisesRegex(KD.KeydropError, "too long"):
+            KD.submitted_item(fields)
+        wide = {k: "\u6771" * 120 for k in ("name", "line1", "line2", "city", "state")}
+        _, r, srv = self.submit("wide", KD.kind_schema("address"), dict(ADDRESS, country="JP", **wide))
+        self.assertEqual((r.status, srv.outcome), (400, None))
+        self.assertIn("too long to store in this vault", KD.html.unescape(r.text))
+
+    def test_9_a_postal_code_is_needed_only_in_the_us(self):
+        abroad = dict(ADDRESS, country="HK", state="", postal_code="", tel="")
+        _, r, _ = self.submit("no-code", KD.kind_schema("address"), abroad)
+        self.assertEqual(r.status, 200, r.text)
+        self.assertIn("Field is absent", cli("get", "no-code", "--field", "postal_code")[2])
+        page, r, _ = self.submit("us-code", KD.kind_schema("address"), dict(ADDRESS, postal_code=" "))
+        self.assertEqual(r.status, 400)
+        self.assertIn("Nothing was entered for Postal code.", r.text)
+        self.assertIn("Postal code (optional outside the US)</label>", page)
+        self.assertNotIn("required", Inputs(page).inputs["f_postal_code"], "a page without the script can't tell")
+
+    def test_9_an_address_saved_before_is_still_an_address(self):
+        old = {"service": "address", "fields": KD.OLD_ADDRESS}
+        self.assertNotEqual(KD.OLD_ADDRESS, KD.KINDS["address"])
+        KD.ensure_state()
+        with open(KD.ITEMS_FILE, "w") as f:
+            json.dump({"older": {"schema": old, "rotate_by": ""}}, f)
+        self.assertEqual(KD.schema_kind(KD.read_items()["older"]["schema"]), "address")
+        self.assertIsNone(KD.schema_kind(KD.validate_schema(dict(old, service="borrowed"))))
+
+    def test_10_the_notice_comes_before_the_last_words(self):
+        self.use_op(token=None)
+        for kind in KINDS:
+            _, r, _ = self.submit("notice-" + kind, KD.kind_schema(kind), KINDS[kind][0])
+            text = KD.html.unescape(r.text)
+            self.assertIn("<h1>Stored.", text)
+            self.assertIn("was saved in the keychain on the Mac that runs keydrop instead. You can close this.</p>", text)
+            self.assertEqual(text.count("You can close this."), 1)
+
+    def test_11_get_without_a_field_says_what_it_is_and_has(self):
+        for kind, said in (("card", "a card"), ("address", "an address"), ("login", "a login")):
+            self.submit("bare-" + kind, KD.kind_schema(kind), KINDS[kind][0])
+            fields = ", ".join(KINDS[kind][1])
+            self.assertEqual(cli("get", "bare-" + kind),
+                             (1, "", f"keydrop: bare-{kind} is {said}. Add --field with one of: {fields}.\n"))
+
+    def test_12_a_card_whose_records_fail_is_still_named(self):
+        for kind, said in (("card", "Stored. Visa ending in 4242. Its note"), ("address", "Stored. Its note")):
+            with patch.object(KD, "write_item_meta", side_effect=OSError(28, "No space left on device")):
+                _, r, srv = self.submit("half-" + kind, KD.kind_schema(kind), KINDS[kind][0])
+            self.assertEqual((r.status, srv.outcome), (500, KD.NOT_RECORDED))
+            self.assertIn(f"<h1>{said} or type may be wrong. Tell whoever sent you the link.</h1>", r.text)
+            self.assertNotIn("records", r.text)
 
 
 if __name__ == "__main__":

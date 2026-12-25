@@ -244,8 +244,9 @@ Say so plainly and wait. Don't try to work around any of these.
   command.
 - **Refusing to save in the browser.** If the browser or a password manager
   offers to save what they typed into a keydrop page, tell them to choose
-  "Never" for that site. The page asks it not to, but browsers don't always
-  listen.
+  "Never" for that site. Most pages ask it not to, but browsers don't always
+  listen. The card, address and login pages don't ask, because that would also
+  turn autofill away.
 - **Bookmarking the home link.** `keydrop home --new-link` prints the link
   once. Have the user run it in their own terminal, or relay it over a channel
   they trust. Don't store it anywhere yourself.
@@ -271,9 +272,13 @@ When a task needs a secret you don't have:
 
        keydrop request travel-card --type card --note "to book the train"
 
-   `--type address` and `--type login` work the same way. Read one field at a
+   `--type address` and `--type login` work the same way. For a login, say which
+   site it is in `--note`: the phone can't tell. Read one field at a
    time, such as `keydrop get travel-card --field exp`. A card also has
    `--field network` (`Visa`, `Mastercard` and so on), which keydrop fills in.
+
+   If `request` warns that 1Password isn't available, tell the user before you
+   send the link: the value would go to the keychain and stay there.
 
    Send the user the printed link with one line saying what it's for. Don't
    say anything that suggests they could paste the value to you instead. For
@@ -286,7 +291,8 @@ When a task needs a secret you don't have:
    also ends on expiry, cancel or bad requests. A name shown as `teardown
    failed` has also ended; stop polling and treat it the same way. Before using a value just
    submitted, ask the user whether the page said "Stored", and carry on only
-   when they say yes. "Stored, but the old copy may still be there" counts: the
+   when they say yes. "Stored. Its note or type may be wrong" counts too. "Stored,
+   but the old copy may still be there" counts: the
    new value is saved. Ask them to delete the older copy in 1Password only if
    step 5 fails with `1Password has more than one item named`. For any other
    error, try again later. Don't run `get` just to check: it prints the value.

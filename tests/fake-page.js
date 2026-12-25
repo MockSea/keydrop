@@ -39,6 +39,7 @@ class Control {
     this.problem = '';
     this.textContent = a.text || '';
     this.disabled = false;
+    this.required = 'required' in a;
     this.options = a.options;
     this.addEventListener = on(id);
     this.held = a.options ? (a.options.find((o) => o.selected) || a.options[0]).value : '';
@@ -100,7 +101,7 @@ const play = {
   see(el) {
     seen.push({ id: el.id, value: el.value, caret: el.selectionStart, hidden: el.hidden, type: el.type,
                 tabindex: el.tabIndex, inputmode: el.attrs.inputmode, problem: el.problem, text: el.textContent,
-                disabled: el.disabled,
+                disabled: el.disabled, required: el.required,
                 label: el.id === 'f_state' || el.id === 'pick_state' ? page.label_state.htmlFor : undefined });
   },
 };

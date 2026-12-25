@@ -533,8 +533,13 @@ def test_local_flow(watch):
             code, _ = http("POST", url, data=form(value), headers=dict(LOGIN, **FORM))
             check(code == 403 and name in pending_names() and KD.keychain_get(name) is None,
                   "a POST without the page's form token is refused: the link alone isn't enough")
-        code, body = http("POST", url, data=form(value, page_csrf(url)), headers=dict(LOGIN, **FORM))
+        sent = form(value, page_csrf(url))
+        code, body = http("POST", url, data=sent, headers=dict(LOGIN, **FORM))
         if attempt == 0:
+            check(http("POST", url, data=sent, headers=dict(LOGIN, **FORM)) == (code, body),
+                  "a second tap on Store gets the same reply")
+            used, again = http("GET", url, headers=LOGIN)
+            check(used == 410 and "<form" not in again, "a stored link gets no form")
             check(code == 200 and "Stored" in body and value not in body, "POST stores and says so (via delayed security shim)")
             check(wait_gone(name), "server gone after submit")
             try:

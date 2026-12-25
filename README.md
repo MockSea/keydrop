@@ -208,10 +208,11 @@ Keep secrets out of `--note`. Request notes can appear in plaintext in the
 pending record and `meta.json`. The vault page displays stored notes,
 including notes entered on the page itself.
 
-`request` prints the link and returns; the page runs in the background. It
-stops after one good submit, after a store that fails, after the TTL (15
-minutes by default, an hour at most; `--ttl` takes `90s`, `15m`, `1h` or
-bare seconds), after five bad requests or 50 requests
+`request` prints the link and returns; the page runs in the background. After
+one good submit, or a store that fails, it takes requests for 2 more seconds and
+then stops. In that time a second tap on **Store** saves nothing and gets the
+same answer as the first. It also stops after the TTL (15 minutes by default, an
+hour at most; `--ttl` takes `90s`, `15m`, `1h` or bare seconds), after five bad requests or 50 requests
 (requests for another host name aren't counted), when its serve route
 disappears, or on `keydrop cancel <name>`. `keydrop status` lists what's still
 pending, plus ended requests whose route teardown failed and is retried on
@@ -404,16 +405,17 @@ bracket, and any you do type are fine:
 | Field | On the page | Stored as |
 |---|---|---|
 | `number` | spaces itself | digits only; must pass its check digit |
-| `exp` | month and year pickers | `MM/YYYY`; can't be in the past |
+| `exp` | month and year pickers | `MM/YYYY`; can't be in the past or more than 30 years ahead |
 | `country` | a picker, United States first | its two-letter code, such as `US` |
 | `state` | a picker for the US, text for anywhere else | `CA` for the US, otherwise as typed |
 | `postal_code` | number pad for the US | `12345` or `12345-6789` for the US, otherwise as typed |
-| `tel` | formats itself for the US, unless it starts with `+` | `(555) 555-5555` for the US, otherwise as typed |
+| `tel` | formats itself for the US, unless it starts with `+` | `(555) 555-5555` for the US, otherwise as typed, with at least 5 digits |
+| `email` | email keyboard | as typed; needs an `@` with text on both sides |
 | `password` | hidden, with a Show button | exactly as typed |
 
 Full names work too: `California` is stored as `CA`, and `United Kingdom` as
-`GB`. `line2`, `state`, `tel` and `email` are optional, and a blank one isn't
-stored.
+`GB`. `line2`, `state`, `tel` and `email` are optional, and so is `postal_code`
+outside the US. A blank one isn't stored.
 
 The page catches most mistakes before anything is sent. If the server still
 refuses something, nothing is saved: the page comes back empty, with the reason
@@ -438,7 +440,8 @@ never stops a card being saved. The security code must be 4 digits for American
 Express, 3 for the other named networks, and either for `Other`.
 
 - Once the card is saved, the request page says which one it was, such as
-  `Stored. Visa ending in 4242.` (`Card ending in ...` for `Other`). This is the
+  `Stored. Visa ending in 4242.` (`Card ending in ...` for `Other`), even if its
+  note or type couldn't be written. This is the
   only time a page shows any part of a value. The network and those four digits
   aren't in a log, link, page title or `keydrop list`, and the vault page doesn't
   show them.
@@ -455,12 +458,13 @@ Express, 3 for the other named networks, and either for `Other`.
   again. `keydrop get <name> --field network` then works.
 
 A phone matches a saved login to the page's own website, which is keydrop's,
-so it can't suggest the right one. The login page says to open the passwords
-list and search. Use `--type credential` when you need a website, notes or a
+so it can't suggest the right one. The login page says to open the phone's
+passwords list and search, so say which site it is with `--note`. Use `--type credential` when you need a website, notes or a
 one-time code secret.
 
-These types need HTTPS, so `--http` is refused with them, and a vault page
-opened with `--http` won't rotate or add one.
+Start these with `request`: the vault page has no way to add one, only to rotate
+one that is saved. They need HTTPS, so `--http` is refused with them, and a vault
+page opened with `--http` won't rotate one.
 
 ### Saving in 1Password
 
@@ -577,7 +581,8 @@ What changes:
   `deleted`, `delete failed`, `delete not confirmed`, or `deleted, but its
   records weren't`.
 - If the value is saved but its type, note or dates can't be written (a full
-  disk, say), the page says it was saved and its records weren't, and the log
+  disk, say), the request page says `Stored. Its note or type may be wrong.`, the
+  vault page says it was saved and its records weren't, and the log
   says `stored, but its records weren't`. Rotate the item on the vault page once
   the cause is fixed. A full disk can also stop the log line being written, so a
   missing line doesn't mean nothing happened. When the page ends, it still tries
@@ -587,7 +592,8 @@ What changes:
   so. After a delete from 1Password, the page also says if the keychain has the
   name, or couldn't be checked.
 - If the vault name is set but the token is missing, new names are saved in the
-  keychain. The page and `put` say so each time, and the vault page, `list` and
+  keychain. `request` and the form say so before anything is saved, the page and
+  `put` say so once it is, and the vault page, `list` and
   a failed `get` or `run` say 1Password wasn't checked. Such a name stays in the
   keychain afterwards, even if 1Password has an item with the same name.
 - Until the vault name is set, everything stays in the keychain.
