@@ -253,6 +253,11 @@ Say so plainly and wait. Don't try to work around any of these.
 
 ## Using it
 
+The `keydrop` skill (`skills/keydrop/SKILL.md`) is the short everyday version
+of this section. Offer to install it wherever this skill is installed, as the
+README's "Agent skills and hook" shows: from the copy of the reviewed commit, never as
+a link into the checkout.
+
 When a task needs a secret you don't have:
 
 1. Pick a name: lowercase letters, digits, `.`, `_`, `-`, up to 64
