@@ -18,6 +18,6 @@ Of the 13 findings in the [KEY-37 review](key-37-autofill-request-ux.md), 12 are
 
 ## A second tap on Store
 
-The plain secret and credential pages have no script to turn the button off. A request page now stays up for at most 2 seconds after the submit that used its link up, and never past the link's end. The same submission again gets the same reply. Anything else gets `This link has already been used.` or the usual refusal, and nothing is saved. SPEC I1, I8 and 7.2 say so. The `SecondTap` tests run the real serving loop over an in-memory listener, and `test_local_flow` in `tests/keydrop-test` does it over a real port.
+The plain secret and credential pages have no script to turn the button off. After the submit that used its link up, a request page now takes requests for 2 more seconds, and never past the link's end. The same submission again gets the same reply. Anything else gets `This link has already been used.` or the usual refusal, and nothing is saved. SPEC I1, I8 and 7.2 say so. The `SecondTap` tests run the real serving loop over an in-memory listener, and `test_local_flow` in `tests/keydrop-test` does it over a real port.
 
 A second tap that arrives later than that, or after the link's end, still gets a connection error.
